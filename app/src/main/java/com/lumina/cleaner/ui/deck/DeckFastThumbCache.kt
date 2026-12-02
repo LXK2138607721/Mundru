@@ -1,207 +1,136 @@
 package com.lumina.cleaner.ui.deck
 
-import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.ColorSpace
-import android.graphics.drawable.Animatable
+import android.graphics.ImageDecoder
 import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
 import android.os.Build
+import coil.annotation.ExperimentalCoilApi
 import coil.decode.DataSource
+import coil.disk.DiskCache
+import coil.fetch.DrawableResult
+import coil.fetch.Fetcher
 import coil.intercept.Interceptor
 import coil.request.ImageResult
-import coil.request.Parameters
+import coil.request.Options
 import coil.request.SuccessResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.io.File
-import java.io.FileOutputStream
+import java.io.IOException
 
 internal const val FAST_THUMB_PARAM_KEY = "mundru_fast_thumb_key"
 
 /**
- * 纯本地私有缓存目录下的大体积无损 PNG 极速缩略缓存 (DeckFastThumbCache)
- *
- * 色彩与性能双保障：
- * 1. 仅针对 >= 2.5MB 的标准 sRGB 无损 PNG 启用私有缩略缓存（解决 20MB+ 4K PNG 每次冷启全流 zlib 解压慢的问题）；
- * 2. 相机 JPG / Display P3 / Ultra-HDR 照片 100% 走原生色彩管理直出，绝不剥离广色域 ICC 或 Gainmap，杜绝任何照片变色；
- * 3. 文件探测、HARDWARE 硬解与首次落盘全部严格在 Dispatchers.IO 执行，主线程耗时严格 0ms。
+ * 大 PNG 的私有 JPEG 缩略图在 Coil 内存未命中后读取。Fetcher 返回 null 时，
+ * Coil 继续从原始 Uri 加载，并对两种来源统一管理位图内存缓存。
  */
-internal class DeckFastThumbInterceptor(context: Context) : Interceptor {
-    private val appContext = context.applicationContext
-    private val cacheDir = File(appContext.cacheDir, "deck_thumbs_v2").apply { mkdirs() }
-    private val writeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+@OptIn(ExperimentalCoilApi::class)
+internal class DeckFastThumbCache(private val diskCache: DiskCache) : Interceptor {
+    private val writeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val srgb = ColorSpace.get(ColorSpace.Named.SRGB)
 
-    @Volatile
-    private var writesSinceTrim = 0
+    val fetcherFactory = Fetcher.Factory<Uri> { uri, options, _ ->
+        val key = options.parameters.value<String>(FAST_THUMB_PARAM_KEY)
+        if (key == null || uri.scheme != "content" || !options.diskCachePolicy.readEnabled) {
+            null
+        } else {
+            Fetcher { read(key, options) }
+        }
+    }
 
-    init {
-        // 清理旧版 v1 缓存目录，确保曾经缓存过的相机 JPG 立即回到原生广色域/HDR 解码管线
-        writeScope.launch {
-            runCatching {
-                val legacyDir = File(appContext.cacheDir, "deck_thumbs_v1")
-                if (legacyDir.exists()) legacyDir.deleteRecursively()
+    /** 预热超时预算使用的轻量探测，调用方在 IO 线程执行。 */
+    fun contains(key: String): Boolean = try {
+        diskCache.openSnapshot(key)?.use { it.data.toFile().length() > 256L } == true
+    } catch (_: IOException) {
+        false
+    }
+
+    private fun read(key: String, options: Options): DrawableResult? = try {
+        diskCache.openSnapshot(key)?.use { snapshot ->
+            try {
+                val isSampled = when (snapshot.metadata.toFile().readText()) {
+                    "1" -> true
+                    "0" -> false
+                    else -> throw IOException("Invalid thumbnail sampling metadata")
+                }
+                val source = ImageDecoder.createSource(snapshot.data.toFile())
+                val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    if (info.mimeType != "image/jpeg" || info.size.width !in 32..2400 ||
+                        info.size.height !in 32..2600
+                    ) {
+                        throw IOException("Invalid thumbnail image")
+                    }
+                    decoder.allocator = if (options.config == Bitmap.Config.HARDWARE) {
+                        ImageDecoder.ALLOCATOR_HARDWARE
+                    } else {
+                        ImageDecoder.ALLOCATOR_SOFTWARE
+                    }
+                    options.colorSpace?.let(decoder::setTargetColorSpace)
+                }
+                bitmap.density = options.context.resources.displayMetrics.densityDpi
+                DrawableResult(
+                    drawable = ThumbnailDrawable(options, bitmap),
+                    isSampled = isSampled,
+                    dataSource = DataSource.DISK
+                )
+            } catch (_: IOException) {
+                // Remove while this snapshot still pins the corrupt entry.
+                diskCache.remove(key)
+                null
             }
         }
+    } catch (_: IOException) {
+        null
     }
 
     override suspend fun intercept(chain: Interceptor.Chain): ImageResult {
         val request = chain.request
-        val thumbKey = request.parameters.value<String>(FAST_THUMB_PARAM_KEY)
-            ?: return chain.proceed(request)
-        val dataUri = request.data as? Uri
-        if (dataUri == null || dataUri.scheme != "content") {
-            return chain.proceed(request)
-        }
-
-        val safeName = sanitizeKey(thumbKey)
-        val cachedBitmap = withContext(Dispatchers.IO) {
-            val cachedFile = File(cacheDir, "$safeName.jpg")
-            if (!cachedFile.isFile || cachedFile.length() <= 256L) {
-                null
-            } else {
-                runCatching {
-                    val hwOpts = BitmapFactory.Options().apply {
-                        inPreferredConfig = if (request.allowHardware) {
-                            Bitmap.Config.HARDWARE
-                        } else {
-                            Bitmap.Config.ARGB_8888
-                        }
-                    }
-                    BitmapFactory.decodeFile(cachedFile.absolutePath, hwOpts)
-                        ?: BitmapFactory.decodeFile(cachedFile.absolutePath)
-                }.getOrNull()?.takeIf { it.width > 0 && it.height > 0 }
-            }
-        }
-
-        if (cachedBitmap != null) {
-            return SuccessResult(
-                drawable = BitmapDrawable(appContext.resources, cachedBitmap),
-                request = request,
-                dataSource = DataSource.DISK,
-                memoryCacheKey = request.memoryCacheKey
-            )
-        }
-
         val result = chain.proceed(request)
-        if (result is SuccessResult && result.drawable !is Animatable) {
-            val bmp = (result.drawable as? BitmapDrawable)?.bitmap
-            val isStandardSrgb = bmp != null && (
-                Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
-                    bmp.colorSpace == null ||
-                    bmp.colorSpace == ColorSpace.get(ColorSpace.Named.SRGB)
-                )
-            val hasGainmap = bmp != null &&
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
-                bmp.hasGainmap()
+        val key = request.parameters.value<String>(FAST_THUMB_PARAM_KEY) ?: return result
+        if (!request.diskCachePolicy.writeEnabled || result !is SuccessResult ||
+            result.dataSource == DataSource.MEMORY_CACHE || result.drawable is ThumbnailDrawable
+        ) return result
 
-            if (bmp != null && !bmp.isRecycled && isStandardSrgb && !hasGainmap &&
-                bmp.width in 32..2400 && bmp.height in 32..2600
-            ) {
-                writeScope.launch {
-                    var softwareCopy: Bitmap? = null
-                    try {
-                        if (bmp.isRecycled) return@launch
-                        softwareCopy = bmp.copy(Bitmap.Config.ARGB_8888, false) ?: return@launch
-                        cacheDir.mkdirs()
-                        val cachedFile = File(cacheDir, "$safeName.jpg")
-                        val tmpFile = File(cacheDir, "$safeName.tmp")
-                        FileOutputStream(tmpFile).use { out ->
-                            softwareCopy.compress(Bitmap.CompressFormat.JPEG, 90, out)
-                        }
-                        if (tmpFile.length() > 256L) {
-                            if (cachedFile.exists()) cachedFile.delete()
-                            tmpFile.renameTo(cachedFile)
-                        } else {
-                            tmpFile.delete()
-                        }
-                        if (++writesSinceTrim >= 12) {
-                            writesSinceTrim = 0
-                            trimCacheIfNeeded()
-                        }
-                    } catch (_: Exception) {
-                    } finally {
-                        softwareCopy?.recycle()
-                    }
-                }
-            }
-        }
+        val bitmap = (result.drawable as? BitmapDrawable)?.bitmap ?: return result
+        if (bitmap.isRecycled || bitmap.colorSpace != srgb || bitmap.hasAlpha() ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && bitmap.hasGainmap()) ||
+            bitmap.width !in 32..2400 || bitmap.height !in 32..2600
+        ) return result
+
+        writeScope.launch { save(key, bitmap, result.isSampled) }
         return result
     }
 
-    private fun sanitizeKey(raw: String): String {
-        val sb = StringBuilder(raw.length)
-        for (ch in raw) {
-            if (ch.isLetterOrDigit() || ch == '_' || ch == '-') sb.append(ch)
-            else sb.append('_')
-        }
-        return sb.toString()
-    }
-
-    private fun trimCacheIfNeeded() {
-        val files = cacheDir.listFiles()?.filter { it.isFile } ?: return
-        val maxBytes = 64L * 1024L * 1024L
-        var total = files.sumOf { it.length() }
-        if (total <= maxBytes) return
-        val sortedOldest = files.sortedBy { it.lastModified() }
-        for (file in sortedOldest) {
-            val len = file.length()
-            if (file.delete()) {
-                total -= len
-                if (total <= maxBytes * 8 / 10) break
+    private fun save(key: String, bitmap: Bitmap, isSampled: Boolean) {
+        try {
+            if (bitmap.isRecycled || contains(key)) return
+            val editor = diskCache.openEditor(key) ?: return
+            var softwareCopy: Bitmap? = null
+            var committed = false
+            try {
+                val encodable = if (bitmap.config == Bitmap.Config.HARDWARE) {
+                    (bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return).also { softwareCopy = it }
+                } else {
+                    bitmap
+                }
+                val jpeg = editor.data.toFile()
+                val saved = jpeg.outputStream().use { encodable.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+                if (!saved || jpeg.length() <= 256L) return
+                editor.metadata.toFile().writeText(if (isSampled) "1" else "0")
+                editor.commit()
+                committed = true
+            } finally {
+                softwareCopy?.recycle()
+                if (!committed) editor.abort()
             }
+        } catch (_: IOException) {
+            // 写盘失败时继续使用 Coil 已缓存的原图位图。
         }
     }
-}
 
-internal fun fastThumbKeyIfHeavy(
-    photoId: Long,
-    dateModified: Long,
-    sizeBytes: Long,
-    displayName: String,
-    widthPx: Int,
-    heightPx: Int
-): String? {
-    // 仅对大体积无损 PNG 启用缩略缓存；JPG / HEIC / HDR 相机原图 100% 走原生色彩管理解码，绝不变色
-    val isHeavyLosslessPng = sizeBytes >= 2_500_000L && displayName.endsWith(".png", ignoreCase = true)
-    return if (isHeavyLosslessPng) "p_${photoId}_${dateModified}_${widthPx}x${heightPx}" else null
-}
-
-/** IO 线程快速探测该重型 PNG 是否已命中私有 2.5ms 极速缩略缓存 */
-internal fun hasFastThumbOnDisk(
-    context: Context,
-    photoId: Long,
-    dateModified: Long,
-    sizeBytes: Long,
-    displayName: String,
-    widthPx: Int,
-    heightPx: Int
-): Boolean {
-    val rawKey = fastThumbKeyIfHeavy(photoId, dateModified, sizeBytes, displayName, widthPx, heightPx)
-        ?: return false
-    val sb = StringBuilder(rawKey.length)
-    for (ch in rawKey) {
-        if (ch.isLetterOrDigit() || ch == '_' || ch == '-') sb.append(ch) else sb.append('_')
-    }
-    val file = File(File(context.applicationContext.cacheDir, "deck_thumbs_v2"), "${sb}.jpg")
-    return file.isFile && file.length() > 256L
-}
-
-internal fun Parameters.Builder.enableFastThumbIfHeavy(
-    photoId: Long,
-    dateModified: Long,
-    sizeBytes: Long,
-    displayName: String,
-    widthPx: Int,
-    heightPx: Int
-): Parameters.Builder {
-    val key = fastThumbKeyIfHeavy(photoId, dateModified, sizeBytes, displayName, widthPx, heightPx)
-    if (key != null) {
-        set(FAST_THUMB_PARAM_KEY, key, memoryCacheKey = null)
-    }
-    return this
+    private class ThumbnailDrawable(options: Options, bitmap: Bitmap) :
+        BitmapDrawable(options.context.resources, bitmap)
 }

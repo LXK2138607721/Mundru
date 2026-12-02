@@ -33,6 +33,7 @@ internal object DeckIdleWorkPolicy {
     const val SECOND_CARD_FAST_THUMB_TIMEOUT_MS = 180L
     const val THIRD_CARD_PREWARM_TIMEOUT_MS = 560L
     const val THIRD_CARD_FAST_THUMB_TIMEOUT_MS = 180L
+    const val REFRESH_LIBRARY_SYNC_MIN_INTERVAL_MS = 25_000L
 
     /** 快速连滑期间（距上次切图不足 240ms）对氛围光晕施加防抖，避免叠层模糊爆炸 */
     fun shouldDebounceAmbientUpdate(elapsedSinceLastSwitchMs: Long): Boolean =
@@ -117,5 +118,18 @@ internal object DeckIdleWorkPolicy {
         } else {
             THIRD_CARD_PREWARM_TIMEOUT_MS
         }
+    }
+
+    /**
+     * 右上角手动刷新按钮节流策略：
+     * 用户连续点击刷新按钮旨在极速换批，25 秒内无需重复触发阻塞写队列的全量 MediaStore 扫描与全表同步。
+     */
+    fun shouldRefreshLibraryOnManualTap(
+        nowElapsedMs: Long,
+        lastLibraryScanElapsedMs: Long,
+        pendingReconciliation: Boolean
+    ): Boolean {
+        if (pendingReconciliation || lastLibraryScanElapsedMs <= 0L) return true
+        return (nowElapsedMs - lastLibraryScanElapsedMs) >= REFRESH_LIBRARY_SYNC_MIN_INTERVAL_MS
     }
 }

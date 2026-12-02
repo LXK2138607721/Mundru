@@ -13,8 +13,8 @@ android {
         applicationId = "com.lumina.cleaner"
         minSdk = 28
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.6.0"
+        versionCode = 9
+        versionName = "1.7.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -83,5 +83,6 @@ dependencies {
     // Testing
     testImplementation(libs.junit)
     testImplementation(libs.mockito)
+    androidTestImplementation("androidx.test:runner:1.6.2")
     debugImplementation(libs.androidx.ui.tooling)
 }

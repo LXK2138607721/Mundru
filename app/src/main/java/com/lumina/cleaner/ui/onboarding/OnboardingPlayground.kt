@@ -63,6 +63,7 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 private enum class DemoSlotRole { FOURTH, THIRD, NEXT, FRONT, PREV }
+private enum class DemoDragAxis { NONE, HORIZONTAL, VERTICAL_UP }
 private data class DemoCardSlot(val role: DemoSlotRole, val card: DemoArtCard)
 
 @Composable
@@ -93,6 +94,7 @@ internal fun OnboardingPlayground(
     var depthProgress by remember { mutableFloatStateOf(0f) }
     var trashFlyProgress by remember { mutableFloatStateOf(0f) }
     var lidProgress by remember { mutableFloatStateOf(0f) }
+    var activeDragAxis by remember { mutableStateOf(DemoDragAxis.NONE) }
     val trashBounce = remember { Animatable(1f) }
     var activeMotionJob by remember { mutableStateOf<Job?>(null) }
     val coachState = remember { DemoCoachState() }
@@ -106,6 +108,8 @@ internal fun OnboardingPlayground(
     // 让上一张回看卡静息时完全位于屏幕左侧外，拉入瞬间即以 100% 实体不透明覆盖当前卡（绝无透视叠影）
     val pullFromLeftStartX = -(screenWidthPx * 0.5f + cardWidthPx * 0.5f + with(density) { 16.dp.toPx() })
     val absPullDist = abs(pullFromLeftStartX)
+    val trashTargetXPx = with(density) { 126.dp.toPx() }
+    val trashTargetYPx = with(density) { -134.dp.toPx() }
 
     val allDone = doneLeft && doneUp && doneRight
     val remainingDirections = remember(doneLeft, doneUp, doneRight) {
@@ -209,6 +213,7 @@ internal fun OnboardingPlayground(
                             var thresholdTicked = false
                             var accX = 0f
                             var accY = 0f
+                            activeDragAxis = DemoDragAxis.NONE
 
                             try {
                                 while (true) {
@@ -221,18 +226,29 @@ internal fun OnboardingPlayground(
                                     if (!dragging) {
                                         accX += delta.x
                                         accY += delta.y
-                                        if (abs(accX) > slop * 0.7f || abs(accY) > slop * 0.7f) {
+                                        if (abs(accX) > slop * 0.42f || abs(accY) > slop * 0.42f) {
                                             dragging = true
+                                            activeDragAxis = if (accY < 0f && abs(accY) >= abs(accX) * 0.85f) {
+                                                DemoDragAxis.VERTICAL_UP
+                                            } else {
+                                                DemoDragAxis.HORIZONTAL
+                                            }
                                         }
                                     }
                                     if (dragging) {
                                         change.consume()
+                                        val lockedUp = activeDragAxis == DemoDragAxis.VERTICAL_UP
                                         val newX = offsetX + delta.x
                                         val newY = (offsetY + delta.y).let { if (it > 0f) it * 0.20f else it }
-                                        val leftPull = (-newX / (hThresholdPx * 2.1f)).coerceIn(0f, 1f)
-                                        val upPull = (-newY / (vThresholdPx * 1.6f)).coerceIn(0f, 1f)
-                                        val isUpDom = newY < -10f && abs(newY) >= abs(newX) * 0.72f
-                                        val crossed = newX < -hThresholdPx || newX > hThresholdPx || (isUpDom && newY < -vThresholdPx)
+                                        val isUpDom = lockedUp || (newY < -10f && abs(newY) >= abs(newX) * 0.72f)
+                                        val leftPull = if (!lockedUp && newX < 0f) (-newX / (hThresholdPx * 2.1f)).coerceIn(0f, 1f) else 0f
+                                        val upPull = if (isUpDom && newY < 0f) (-newY / (vThresholdPx * 1.6f)).coerceIn(0f, 1f) else 0f
+                                        val pullingRightNow = !isUpDom && newX > 1f
+                                        val crossed = if (lockedUp) {
+                                            newY < -vThresholdPx
+                                        } else {
+                                            newX < -hThresholdPx || newX > hThresholdPx || (isUpDom && newY < -vThresholdPx)
+                                        }
                                         if (crossed && !thresholdTicked) {
                                             thresholdTicked = true
                                             HapticFeedback.tick(context)
@@ -242,7 +258,7 @@ internal fun OnboardingPlayground(
                                         Snapshot.withMutableSnapshot {
                                             offsetX = newX
                                             offsetY = newY
-                                            depthProgress = maxOf(leftPull, upPull)
+                                            depthProgress = if (pullingRightNow) 0f else maxOf(leftPull, upPull)
                                             lidProgress = if (isUpDom) upPull else 0f
                                         }
                                     }
@@ -259,10 +275,11 @@ internal fun OnboardingPlayground(
                             val dy = offsetY
                             val startDepth = depthProgress
                             val startLid = lidProgress
-                            val isUpAxis = dy < -minFlickDispPx && abs(dy) >= abs(dx) * 0.72f
-                            val isUp = isUpAxis && (dy < -vThresholdPx || vel.y < -340f)
-                            val isLeft = !isUp && dx < -minFlickDispPx && (dx < -hThresholdPx || vel.x < -320f)
-                            val isRight = !isUp && dx > minFlickDispPx && (dx > hThresholdPx || vel.x > 320f)
+                            val lockedUp = activeDragAxis == DemoDragAxis.VERTICAL_UP
+                            val isUpAxis = lockedUp || (dy < -minFlickDispPx && abs(dy) >= abs(dx) * 0.72f)
+                            val isUp = isUpAxis && dy < -minFlickDispPx && (dy < -vThresholdPx || vel.y < -340f)
+                            val isLeft = !lockedUp && !isUp && dx < -minFlickDispPx && (dx < -hThresholdPx || vel.x < -320f)
+                            val isRight = !lockedUp && !isUp && dx > minFlickDispPx && (dx > hThresholdPx || vel.x > 320f)
 
                             when {
                                 isLeft -> {
@@ -282,6 +299,7 @@ internal fun OnboardingPlayground(
                                             offsetY = 0f
                                             depthProgress = 0f
                                             lidProgress = 0f
+                                            activeDragAxis = DemoDragAxis.NONE
                                             virtualCursor += 1
                                             isCommitting = false
                                         }
@@ -305,6 +323,7 @@ internal fun OnboardingPlayground(
                                             offsetY = 0f
                                             depthProgress = 0f
                                             trashFlyProgress = 0f
+                                            activeDragAxis = DemoDragAxis.NONE
                                             virtualCursor += 1
                                             demoTrashCount += 1
                                             isCommitting = false
@@ -343,6 +362,7 @@ internal fun OnboardingPlayground(
                                             offsetY = 0f
                                             depthProgress = 0f
                                             lidProgress = 0f
+                                            activeDragAxis = DemoDragAxis.NONE
                                             virtualCursor -= 1
                                             isCommitting = false
                                         }
@@ -360,6 +380,7 @@ internal fun OnboardingPlayground(
                                                 lidProgress = startLid * rem
                                             }
                                         }
+                                        activeDragAxis = DemoDragAxis.NONE
                                     }
                                 }
                             }
@@ -367,38 +388,32 @@ internal fun OnboardingPlayground(
                     },
                 contentAlignment = Alignment.Center
             ) {
-                // 单一循环 + key(card.serial)：切卡时复用原组件与离屏层，边界参数像素级严丝合缝，0 闪动
+                // 单一循环 + key(card.serial) + Snapshot 内原子 delta = serial - virtualCursor：
+                // 切卡瞬间无需等待重组即可在同一帧同步角色与坐标，彻底根治 1 帧诈尸闪烁与 HDR/LIVE 角标闪灭
                 for (slot in visibleSlots) {
                     key(slot.card.serial) {
+                        val cardSerial = slot.card.serial
                         val role = slot.role
+                        val frameStateProvider: () -> DemoCardFrameState = {
+                            OnboardingDeckMotionModel.computeFrameState(
+                                delta = cardSerial - virtualCursor,
+                                offsetX = offsetX + coachState.cardOffsetX,
+                                offsetY = offsetY + coachState.cardOffsetY,
+                                depthProgress = maxOf(depthProgress, coachState.cardDepthP),
+                                trashFlyProgress = trashFlyProgress,
+                                density = density.density,
+                                vThresholdPx = vThresholdPx,
+                                pullFromLeftStartX = pullFromLeftStartX,
+                                absPullDist = absPullDist,
+                                trashTargetXPx = trashTargetXPx,
+                                trashTargetYPx = trashTargetYPx,
+                                allowPullRight = activeDragAxis != DemoDragAxis.VERTICAL_UP
+                            )
+                        }
                         DemoArtCardView(
                             card = slot.card,
                             blurCache = blurCache,
-                            blurDpProvider = {
-                                val p = maxOf(depthProgress, coachState.cardDepthP).coerceIn(0f, 1f)
-                                val effOx = offsetX + coachState.cardOffsetX
-                                val rightFrac = if (effOx > 1f && trashFlyProgress <= 0.001f) {
-                                    (effOx / absPullDist).coerceIn(0f, 1f)
-                                } else 0f
-                                when (role) {
-                                    DemoSlotRole.FOURTH -> 6f
-                                    DemoSlotRole.THIRD -> 6f - 3f * p
-                                    DemoSlotRole.NEXT -> (3f * (1f - p)) + 3f * rightFrac
-                                    DemoSlotRole.FRONT -> 3f * rightFrac
-                                    DemoSlotRole.PREV -> 0f
-                                }
-                            },
-                            trashGlowProvider = {
-                                if (role != DemoSlotRole.FRONT) 0f
-                                else if (trashFlyProgress > 0.01f) 1f
-                                else {
-                                    val effOy = offsetY + coachState.cardOffsetY
-                                    val effOx = offsetX + coachState.cardOffsetX
-                                    if (effOy < -10f && abs(effOy) >= abs(effOx) * 0.72f) {
-                                        (-effOy / (vThresholdPx * 1.4f)).coerceIn(0f, 1f)
-                                    } else 0f
-                                }
-                            },
+                            frameStateProvider = frameStateProvider,
                             modifier = Modifier
                                 .width(188.dp)
                                 .zIndex(
@@ -411,94 +426,13 @@ internal fun OnboardingPlayground(
                                     }
                                 )
                                 .graphicsLayer {
-                                    val p = maxOf(depthProgress, coachState.cardDepthP).coerceIn(0f, 1f)
-                                    val flyP = trashFlyProgress
-                                    val effOx = offsetX + coachState.cardOffsetX
-                                    val effOy = offsetY + coachState.cardOffsetY
-                                    val pullingRight = effOx > 1f && flyP <= 0.001f
-                                    val rightFrac = if (pullingRight) (effOx / absPullDist).coerceIn(0f, 1f) else 0f
-                                    val d = density.density
-
-                                    when (role) {
-                                        DemoSlotRole.FOURTH -> {
-                                            val s = 0.82f + 0.06f * p
-                                            scaleX = s
-                                            scaleY = s
-                                            translationX = 0f
-                                            translationY = (-34f + 10f * p) * d
-                                            rotationZ = 0f
-                                            alpha = 0.72f * p * (1f - rightFrac)
-                                        }
-                                        DemoSlotRole.THIRD -> {
-                                            val s = 0.88f + 0.06f * p - 0.06f * rightFrac
-                                            scaleX = s
-                                            scaleY = s
-                                            translationX = 0f
-                                            translationY = (-24f + 11f * p - 10f * rightFrac) * d
-                                            rotationZ = 0f
-                                            alpha = (0.72f + 0.16f * p) * (1f - rightFrac)
-                                        }
-                                        DemoSlotRole.NEXT -> {
-                                            val s = 0.94f + 0.06f * p - 0.06f * rightFrac
-                                            scaleX = s
-                                            scaleY = s
-                                            translationX = 0f
-                                            translationY = (-13f + 13f * p - 11f * rightFrac) * d
-                                            rotationZ = 0f
-                                            alpha = 0.88f + 0.12f * p - 0.16f * rightFrac
-                                        }
-                                        DemoSlotRole.FRONT -> {
-                                            if (flyP > 0.001f) {
-                                                val targetX = 126.dp.toPx()
-                                                val targetY = -134.dp.toPx()
-                                                val s = (1f - 0.76f * flyP).coerceAtLeast(0.20f)
-                                                scaleX = s
-                                                scaleY = s
-                                                translationX = effOx + (targetX - effOx) * flyP
-                                                translationY = effOy + (targetY - effOy) * flyP - (1f - flyP) * flyP * 40f
-                                                rotationZ = 14f * flyP
-                                                alpha = (1f - ((flyP - 0.65f) / 0.35f).coerceIn(0f, 1f))
-                                            } else if (pullingRight) {
-                                                val s = 1f - 0.06f * rightFrac
-                                                scaleX = s
-                                                scaleY = s
-                                                translationX = 0f
-                                                translationY = -13f * rightFrac * d
-                                                rotationZ = 0f
-                                                alpha = 1f - 0.12f * rightFrac
-                                            } else {
-                                                val upPull = (-effOy / (vThresholdPx * 1.4f)).coerceIn(0f, 1f)
-                                                val isUpPull = effOy < -10f && abs(effOy) >= abs(effOx) * 0.72f
-                                                val s = if (isUpPull) (1f - 0.14f * upPull) else 1f
-                                                scaleX = s
-                                                scaleY = s
-                                                translationX = effOx
-                                                translationY = effOy
-                                                rotationZ = (effOx * 0.036f).coerceIn(-12f, 12f)
-                                                alpha = if (effOx < -210f * d) {
-                                                    (1f - ((-effOx - 210f * d) / (110f * d))).coerceIn(0f, 1f)
-                                                } else 1f
-                                            }
-                                        }
-                                        DemoSlotRole.PREV -> {
-                                            if (!pullingRight) {
-                                                scaleX = 1f
-                                                scaleY = 1f
-                                                translationX = pullFromLeftStartX
-                                                translationY = 0f
-                                                rotationZ = 0f
-                                                alpha = 0f
-                                            } else {
-                                                // 全程 100% 纯实体不透明，彻底遮盖下方当前卡，重合处绝不透视
-                                                scaleX = 1f
-                                                scaleY = 1f
-                                                translationX = pullFromLeftStartX + effOx
-                                                translationY = 0f
-                                                rotationZ = -6f * (1f - rightFrac)
-                                                alpha = 1f
-                                            }
-                                        }
-                                    }
+                                    val fs = frameStateProvider()
+                                    scaleX = fs.scale
+                                    scaleY = fs.scale
+                                    translationX = fs.translationX
+                                    translationY = fs.translationY
+                                    rotationZ = fs.rotationZ
+                                    alpha = fs.alpha
                                 }
                         )
                     }

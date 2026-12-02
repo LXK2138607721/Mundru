@@ -54,9 +54,9 @@ import androidx.compose.ui.unit.offset
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
-import coil.request.Parameters
 import coil.size.Precision
 import coil.size.Scale
+import com.lumina.cleaner.MundruApp
 import com.lumina.cleaner.core.model.PhotoDisplayAspectCache
 import com.lumina.cleaner.core.model.PhotoItem
 import com.lumina.cleaner.core.util.HapticFeedback
@@ -66,7 +66,6 @@ import com.lumina.cleaner.ui.glass.liquidBackdropSource
 import com.lumina.cleaner.ui.glass.rememberLiquidBackdropState
 import com.lumina.cleaner.ui.motion.MotionPhotoPlayer
 import com.lumina.cleaner.ui.motion.MotionScaleType
-import com.lumina.cleaner.ui.viewer.PhotoPreviewCache
 import com.lumina.cleaner.ui.viewer.PhotoTransform
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -88,7 +87,36 @@ internal fun deckCardAspectRatio(aspectRatio: Float): Float {
     return aspectRatio.coerceIn(MIN_DECK_PORTRAIT_RATIO, MAX_DECK_LANDSCAPE_RATIO)
 }
 
-internal fun deckCardMemoryCacheKey(photoId: Long): String = "deck_card_$photoId"
+internal fun deckCardTargetWidthPx(screenWidthDp: Int, density: Float): Int =
+    ((screenWidthDp - 48).coerceAtLeast(240) * density).roundToInt().coerceIn(360, 1280)
+
+private data class DeckCardImageSpec(
+    val width: Int,
+    val height: Int,
+    val cacheKey: String,
+    val useFastThumb: Boolean
+)
+
+private fun deckCardImageSpec(photo: PhotoItem, targetWidthPx: Int): DeckCardImageSpec {
+    val width = targetWidthPx.coerceIn(360, 1280)
+    // The measured display ratio can change after decoding. Keep request dimensions stable
+    // throughout prewarming, rendering and undo by sizing from the same media metadata.
+    val height = (width / deckCardAspectRatio(photo.aspectRatio)).roundToInt().coerceIn(240, 2100)
+    val useFastThumb = photo.uri.scheme == "content" && !photo.isHdr &&
+        photo.size >= 2_500_000L && photo.displayName.endsWith(".png", ignoreCase = true)
+    val prefix = if (useFastThumb) "deck_png" else "deck_card"
+    val key = "${prefix}_${photo.uri}_${photo.dateModified}_${photo.size}_${width}x${height}"
+    return DeckCardImageSpec(width, height, key, useFastThumb)
+}
+
+internal fun deckCardMemoryCacheKey(photo: PhotoItem, targetWidthPx: Int): String =
+    deckCardImageSpec(photo, targetWidthPx).cacheKey
+
+internal fun hasFastThumbOnDisk(context: Context, photo: PhotoItem, targetWidthPx: Int): Boolean {
+    val spec = deckCardImageSpec(photo, targetWidthPx)
+    return spec.useFastThumb &&
+        (context.applicationContext as? MundruApp)?.deckFastThumbCache?.contains(spec.cacheKey) == true
+}
 
 /**
  * 统一的主舞台卡片解码请求：
@@ -100,28 +128,17 @@ internal fun buildDeckCardImageRequest(
     photo: PhotoItem,
     targetWidthPx: Int
 ): ImageRequest {
-    val ratio = deckCardAspectRatio(PhotoDisplayAspectCache.resolve(photo))
-    val safeW = targetWidthPx.coerceIn(360, 1280)
-    val safeH = (safeW / ratio).roundToInt().coerceIn(240, 2100)
-    val params = Parameters.Builder()
-        .enableFastThumbIfHeavy(
-            photoId = photo.id,
-            dateModified = photo.dateModified,
-            sizeBytes = photo.size,
-            displayName = photo.displayName,
-            widthPx = safeW,
-            heightPx = safeH
-        )
-        .build()
-    val cacheKey = deckCardMemoryCacheKey(photo.id)
+    val spec = deckCardImageSpec(photo, targetWidthPx)
     return ImageRequest.Builder(context)
         .data(photo.uri)
-        .size(safeW, safeH)
+        .size(spec.width, spec.height)
         .scale(Scale.FILL)
         .precision(Precision.INEXACT)
-        .parameters(params)
-        .memoryCacheKey(cacheKey)
-        .placeholderMemoryCacheKey(cacheKey)
+        .memoryCacheKey(spec.cacheKey)
+        .placeholderMemoryCacheKey(spec.cacheKey)
+        .apply {
+            if (spec.useFastThumb) setParameter(FAST_THUMB_PARAM_KEY, spec.cacheKey, memoryCacheKey = null)
+        }
         .crossfade(false)
         .build()
 }
@@ -174,19 +191,22 @@ fun DeckCard(
     trashGlowAlpha: () -> Float = { 0f },
     smoothOutline: Boolean = false,
     cacheMovingCard: Boolean = false,
-    deferImageDuringVortex: Boolean = false,
+    deferImage: Boolean = false,
     showFileSize: Boolean = false,
     isFront: Boolean = enableGestures,
     isLivePressingExternal: Boolean = false,
-    isVortexActive: Boolean = false
+    isVortexActive: Boolean = false,
+    showLoadingSurface: Boolean = false,
+    onImageLoaded: ((succeeded: Boolean) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
     val configuration = LocalConfiguration.current
     val cardTargetWidthPx = remember(configuration.screenWidthDp, density.density) {
-        ((configuration.screenWidthDp - 48).coerceAtLeast(240) * density.density).roundToInt()
+        deckCardTargetWidthPx(configuration.screenWidthDp, density.density)
     }
-    val cardImageRequest = remember(photo.id, photo.uri, cardTargetWidthPx) {
+    val cardCacheKey = deckCardMemoryCacheKey(photo, cardTargetWidthPx)
+    val cardImageRequest = remember(context, cardCacheKey) {
         buildDeckCardImageRequest(context, photo, cardTargetWidthPx)
     }
     val scrimColor = MaterialTheme.colorScheme.surfaceVariant
@@ -387,15 +407,19 @@ fun DeckCard(
                 modifier = Modifier
                     .fillMaxSize()
                     .then(
+                        if (showLoadingSurface) {
+                            Modifier.background(
+                                Brush.verticalGradient(listOf(MaterialTheme.colorScheme.surface, scrimColor))
+                            )
+                        } else Modifier
+                    )
+                    .then(
                         if (cardBackdrop != null) {
                             Modifier.liquidBackdropSource(cardBackdrop, enabled = enableBadgeBackdrop)
                         } else Modifier
                     )
             ) {
-                // 仅对旋展期完全不可见的第 4 层地平线卡延后挂载解码；第 1/2/3 张可见景深卡始终立即挂载，
-                // 配合换批并发预解码彻底消灭「先黑卡再慢变模糊」现象。
-                val shouldMountImage = !(deferImageDuringVortex && isVortexActive)
-                if (shouldMountImage) {
+                if (!deferImage) {
                     AsyncImage(
                         model = cardImageRequest,
                         onSuccess = { state ->
@@ -415,10 +439,9 @@ fun DeckCard(
                                     }
                                 }
                             }
-                            state.result.memoryCacheKey?.let { key ->
-                                PhotoPreviewCache.put(photo.id, key)
-                            }
+                            onImageLoaded?.invoke(true)
                         },
+                        onError = { onImageLoaded?.invoke(false) },
                         contentDescription = photo.displayName,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()

@@ -3,6 +3,7 @@ package com.lumina.cleaner.domain.sampling
 import android.net.Uri
 import com.lumina.cleaner.core.model.MonthBucket
 import com.lumina.cleaner.core.model.PhotoItem
+import com.lumina.cleaner.core.model.PhotoReviewState
 import com.lumina.cleaner.core.model.SamplingMode
 import java.time.LocalDate
 import java.time.ZoneId
@@ -22,22 +23,27 @@ class SamplingEngineTest {
     private fun photo(id: Long, taken: Long = now - 200 * day, modified: Long = taken, album: String = "Camera") =
         PhotoItem(id, uri, "IMG_$id.jpg", modified, taken, 1000, 100, 100, album)
 
+    private data class Review(override val lastViewedAt: Long, override val viewCount: Int) : PhotoReviewState
+
+    private fun reviews(history: Map<Long, Long>, counts: Map<Long, Int> = emptyMap()) =
+        (history.keys + counts.keys).associateWith { Review(history[it] ?: 0L, counts[it] ?: 0) }
+
     @Test fun `24 hour cooldown is strict and expires exactly at the boundary`() {
         val photos = (1L..4L).map { photo(it) }
         val history = mapOf(1L to now - 1, 2L to now - SamplingEngine.COOLDOWN_WINDOW_MS + 1,
             3L to now - SamplingEngine.COOLDOWN_WINDOW_MS)
-        assertEquals(setOf(3L, 4L), engine.getStratifiedRandomBatch(photos, 15, history).map { it.id }.toSet())
+        assertEquals(setOf(3L, 4L), engine.getStratifiedRandomBatch(photos, 15, reviews(history)).map { it.id }.toSet())
     }
 
     @Test fun `cooling items never fill a short batch`() {
         val photos = (1L..20L).map { photo(it) }
         val history = (1L..19L).associateWith { now - 1000 }
-        assertEquals(listOf(20L), engine.getStratifiedRandomBatch(photos, 15, history).map { it.id })
-        assertTrue(engine.getStratifiedRandomBatch(photos, 15, photos.associate { it.id to now }).isEmpty())
+        assertEquals(listOf(20L), engine.getStratifiedRandomBatch(photos, 15, reviews(history)).map { it.id })
+        assertTrue(engine.getStratifiedRandomBatch(photos, 15, reviews(photos.associate { it.id to now })).isEmpty())
     }
 
     @Test fun `future review timestamps remain cooling`() {
-        assertTrue(engine.getStratifiedRandomBatch(listOf(photo(1)), 5, mapOf(1L to now + day)).isEmpty())
+        assertTrue(engine.getStratifiedRandomBatch(listOf(photo(1)), 5, reviews(mapOf(1L to now + day))).isEmpty())
     }
 
     @Test fun `all modes reject nonpositive sizes and deduplicate ids`() {
@@ -81,7 +87,7 @@ class SamplingEngineTest {
     @Test fun `album mode respects target cooldown and newest first including missing date taken`() {
         val photos = listOf(photo(1, now - 3 * day), photo(2, 0, now - day),
             photo(3, now, album = "Screenshots"), photo(4, now))
-        assertEquals(listOf(2L, 1L), engine.getAlbumCleanupBatch(photos, 15, "Camera", mapOf(4L to now)).map { it.id })
+        assertEquals(listOf(2L, 1L), engine.getAlbumCleanupBatch(photos, 15, "Camera", reviews(mapOf(4L to now))).map { it.id })
     }
 
     @Test fun `month interval includes start but excludes next month midnight`() {
@@ -90,7 +96,7 @@ class SamplingEngineTest {
         val bucket = MonthBucket(2025, 11, "2025年11月", 2, start, end)
         val photos = listOf(photo(1, start - 1), photo(2, start), photo(3, end - 1), photo(4, end))
         assertEquals(listOf(3L, 2L), engine.getMonthCleanupBatch(photos, 15, bucket).map { it.id })
-        assertEquals(listOf(2L), engine.getMonthCleanupBatch(photos, 15, bucket, mapOf(3L to now)).map { it.id })
+        assertEquals(listOf(2L), engine.getMonthCleanupBatch(photos, 15, bucket, reviews(mapOf(3L to now))).map { it.id })
     }
 
     @Test fun `large photo mode ranks bytes not dimensions across all albums and months`() {
@@ -116,11 +122,11 @@ class SamplingEngineTest {
             assertEquals((37L downTo 38L - batchSize).toList(), first.map { it.id })
 
             val justKept = first.associate { it.id to now - day + 1 }
-            val remaining = engine.getLargePhotoCleanupBatch(photos, batchSize, justKept)
+            val remaining = engine.getLargePhotoCleanupBatch(photos, batchSize, reviews(justKept))
             assertEquals(((37L - batchSize) downTo maxOf(1L, 38L - 2 * batchSize)).toList(), remaining.map { it.id })
         }
-        assertTrue(engine.getLargePhotoCleanupBatch(photos, 5, photos.associate { it.id to now }).isEmpty())
-        assertEquals(37L, engine.getLargePhotoCleanupBatch(photos, 5, mapOf(37L to now - day)).first().id)
+        assertTrue(engine.getLargePhotoCleanupBatch(photos, 5, reviews(photos.associate { it.id to now })).isEmpty())
+        assertEquals(37L, engine.getLargePhotoCleanupBatch(photos, 5, reviews(mapOf(37L to now - day))).first().id)
     }
 
     @Test fun `anniversary selection crosses month and year boundaries`() {
@@ -136,8 +142,8 @@ class SamplingEngineTest {
 
     @Test fun `time capsule keeps historical cutoff and does not bypass cooldown`() {
         val photos = listOf(photo(1, now - 180 * day), photo(2, now - 179 * day), photo(3, now - 400 * day))
-        assertEquals(listOf(1L), engine.getTimeCapsuleBatch(photos, 15, mapOf(3L to now)).map { it.id })
-        assertTrue(engine.getTimeCapsuleBatch(photos, 15, mapOf(1L to now, 3L to now)).isEmpty())
+        assertEquals(listOf(1L), engine.getTimeCapsuleBatch(photos, 15, reviews(mapOf(3L to now))).map { it.id })
+        assertTrue(engine.getTimeCapsuleBatch(photos, 15, reviews(mapOf(1L to now, 3L to now))).isEmpty())
     }
 
     @Test fun `original thirty day fallback is retained and excludes unknown timestamps`() {
@@ -166,7 +172,7 @@ class SamplingEngineTest {
         val viewCounts = mapOf(1L to 1, 2L to 2, 3L to 3, 4L to 4)
         // 经过 8 天后：viewCount=1 (24h) 与 viewCount=2 (7d) 解禁，viewCount=3 (30d) 与 4 (90d) 仍在冷却
         val history = photos.associate { it.id to (now - 8 * day) }
-        val batch = engine.getStratifiedRandomBatch(photos, 15, history, viewCountMap = viewCounts)
+        val batch = engine.getStratifiedRandomBatch(photos, 15, reviews(history, viewCounts))
         assertEquals(setOf(1L, 2L), batch.map { it.id }.toSet())
     }
 
@@ -179,8 +185,7 @@ class SamplingEngineTest {
         val batch = engine.getStratifiedRandomBatch(
             allPhotos = photos,
             batchSize = 15,
-            viewHistory = expiredHistory,
-            viewCountMap = viewCounts
+            reviewStates = reviews(expiredHistory, viewCounts)
         )
         // 第一个分层全部由未审阅照片构成，应完整入选 1..15 中相应比例且显著偏向未审阅项
         val unreviewedCount = batch.count { it.id in 1L..15L }
@@ -198,6 +203,27 @@ class SamplingEngineTest {
         assertTrue(engine.isJunkCandidate(oldWechat, emptySet(), now))
         assertFalse(engine.isJunkCandidate(normalCam, emptySet(), now))
         assertTrue(engine.isJunkCandidate(normalCam, setOf(4L), now))
+    }
+
+    @Test fun `junk partition preserves seeded results and random consumption in mixed and single pools`() {
+        val mixed = listOf(4L, 12L, 2L, 28L, 32L, 8L, 30L, 21L, 33L, 9L, 22L, 6L, 20L)
+        val single = listOf(18L, 34L, 30L, 1L, 9L, 25L, 7L, 11L, 29L, 26L, 6L, 8L, 17L)
+        val reviewStates = (1L..21L).associateWith { Review(now - 15 * day, 2) }
+        val normal = (1L..35L).map { photo(it, now - (100 - it) * day) }
+        val scenarios = listOf(
+            Triple(normal.map { if (it.id % 2L == 0L) it else it.copy(bucketName = "Screenshots") }, mixed, -2089495164),
+            Triple(normal, single, -1186691112),
+            Triple(normal.map { it.copy(bucketName = "Screenshots") }, single, -1186691112)
+        )
+        for ((photos, expected, nextInt) in scenarios) {
+            val random = object : Random() {
+                private val seeded = Random(23)
+                override fun nextBits(bitCount: Int) = seeded.nextBits(bitCount)
+            }
+            val batch = SamplingEngine({ now }, random).getStratifiedRandomBatch(photos, 13, reviewStates)
+            assertEquals(expected, batch.map { it.id })
+            assertEquals(nextInt, random.nextInt())
+        }
     }
 
     @Test fun `burst shots and dHash similar pairs are grouped strictly adjacent in random walk`() {

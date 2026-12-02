@@ -46,6 +46,19 @@ data class DeckFourthMetrics(
 )
 
 /**
+ * 最后一张照片背后「液态玻璃结算卡」随拖拽进度 p ∈ [0, 1] 实时浮现与对焦的几何参数：
+ * - p = 0: 完全隐形待命（alpha = 0f，避免在最后一张横图背后穿帮露底）；
+ * - 0 < p < 1: 随左滑/上滑丝绒般淡入、由 0.93x 推进至 1.00x、由 16dp 轻浮至 0dp 并同步对焦；
+ * - p = 1: 与正式可交互的结算卡片 100% 像素级重合，实现零跳变原地交接。
+ */
+data class DeckCompletionMetrics(
+    val scale: Float,
+    val offsetYDp: Float,
+    val blurDp: Float,
+    val alpha: Float
+)
+
+/**
  * 卡片舞台底层景深与手势决策纯函数模型
  *
  * 统一管理拖拽预览进度、松手提交裁决、以及第二/第三层卡片的几何与模糊插值。
@@ -199,6 +212,25 @@ object DeckDepthModel {
             offsetYDp = 42f - 14f * p,
             blurDp = 22f - 6f * p,
             scrimAlpha = 0.34f - 0.08f * p,
+            alpha = smoothAlpha
+        )
+    }
+
+    /**
+     * 最后一张照片底层结算卡的跟手显影插值：
+     * - p <= 0.05f 保持完全静默防微颤；
+     * - p ∈ [0.05f, 0.78f] 经 Hermite S 曲线平滑显影至 alpha = 1f；
+     * - scale / offsetYDp / blurDp 随平滑曲线一路推进至 (1f, 0dp, 0dp)，与正式结算卡 1:1 原地接管。
+     */
+    fun interpolateCompletionLayer(progress: Float): DeckCompletionMetrics {
+        val p = progress.coerceIn(0f, 1f)
+        val eased = p * p * (3f - 2f * p)
+        val alphaT = ((p - 0.05f) / 0.73f).coerceIn(0f, 1f)
+        val smoothAlpha = alphaT * alphaT * (3f - 2f * alphaT)
+        return DeckCompletionMetrics(
+            scale = 0.93f + 0.07f * eased,
+            offsetYDp = 16f * (1f - eased),
+            blurDp = 8f * (1f - eased),
             alpha = smoothAlpha
         )
     }

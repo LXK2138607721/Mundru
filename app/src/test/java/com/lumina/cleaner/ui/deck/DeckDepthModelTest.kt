@@ -122,6 +122,30 @@ class DeckDepthModelTest {
     }
 
     @Test
+    fun `completion layer stays hidden at rest and lands pixel aligned at handoff`() {
+        val rest = DeckDepthModel.interpolateCompletionLayer(0f)
+        assertEquals(0f, rest.alpha, 0.001f)
+        assertEquals(0.93f, rest.scale, 0.001f)
+        assertEquals(16f, rest.offsetYDp, 0.001f)
+        assertEquals(8f, rest.blurDp, 0.001f)
+
+        val jitter = DeckDepthModel.interpolateCompletionLayer(0.04f)
+        assertEquals(0f, jitter.alpha, 0.001f)
+
+        val mid = DeckDepthModel.interpolateCompletionLayer(0.5f)
+        assertTrue(mid.alpha in 0.4f..0.9f)
+        assertTrue(mid.scale in 0.95f..0.99f)
+        assertTrue(mid.offsetYDp in 4f..12f)
+
+        val handoff = DeckDepthModel.interpolateCompletionLayer(1f)
+        assertEquals(1f, handoff.alpha, 0.001f)
+        assertEquals(1f, handoff.scale, 0.001f)
+        assertEquals(0f, handoff.offsetYDp, 0.001f)
+        assertEquals(0f, handoff.blurDp, 0.001f)
+        assertEquals(handoff, DeckDepthModel.interpolateCompletionLayer(1.5f))
+    }
+
+    @Test
     fun `drag left and up produce monotonic progress towards target`() {
         // 左滑缓慢拖拽
         val pLeft1 = DeckDepthModel.computeTargetProgress(-35f, 0f, hThreshold, vThreshold)

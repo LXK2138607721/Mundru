@@ -3,6 +3,7 @@ package com.lumina.cleaner.core.database
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import com.lumina.cleaner.core.model.PhotoReviewState
 
 /**
  * Mundru 数据库持久化实体定义 (Room Entities)
@@ -33,10 +34,10 @@ data class PhotoEntity(
     val motionVideoOffset: Long = 0L,
     val motionVideoLength: Long = 0L,
     val isHdr: Boolean = false,
-    val viewCount: Int = 0,
-    val lastViewedAt: Long = 0L,
+    override val viewCount: Int = 0,
+    override val lastViewedAt: Long = 0L,
     val dHash: Long? = null
-)
+) : PhotoReviewState
 
 /**
  * Mundru 本地回收站暂存缓冲实体 (Local Trash)

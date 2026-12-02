@@ -1,9 +1,20 @@
 package com.lumina.cleaner.domain.album
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LibraryInventoryTest {
+    @Test fun warmSwapContinuesPendingMediaStoreReconciliation() {
+        val warmRoomSnapshot = shouldReconcileLibraryAfterSwap(false, false, false)
+        val explicitRefresh = shouldReconcileLibraryAfterSwap(true, true, false)
+        assertTrue(warmRoomSnapshot)
+        assertTrue(explicitRefresh)
+        assertTrue(shouldReconcileLibraryAfterSwap(false, true, explicitRefresh))
+        assertFalse(shouldReconcileLibraryAfterSwap(false, true, false))
+    }
+
     @Test fun externalDeleteAndPartialAccessCountOnlyTheVisibleIntersection() {
         val trash = listOf(2L, 99L)
         assertEquals(2, activeLibraryCount(setOf(1L, 2L, 3L), trash))

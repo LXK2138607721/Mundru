@@ -179,4 +179,39 @@ class DeckIdleWorkPolicyTest {
             )
         }
     }
+
+    @Test
+    fun `manual refresh throttles redundant MediaStore scans during rapid taps`() {
+        // 尚未扫描过或存在挂起对账 -> 需要扫描
+        assertTrue(
+            DeckIdleWorkPolicy.shouldRefreshLibraryOnManualTap(
+                nowElapsedMs = 10_000L,
+                lastLibraryScanElapsedMs = 0L,
+                pendingReconciliation = false
+            )
+        )
+        assertTrue(
+            DeckIdleWorkPolicy.shouldRefreshLibraryOnManualTap(
+                nowElapsedMs = 10_000L,
+                lastLibraryScanElapsedMs = 9_500L,
+                pendingReconciliation = true
+            )
+        )
+        // 连续高频按右上角刷新键（25 秒窗口内） -> 跳过阻塞式全表扫描
+        assertFalse(
+            DeckIdleWorkPolicy.shouldRefreshLibraryOnManualTap(
+                nowElapsedMs = 15_000L,
+                lastLibraryScanElapsedMs = 10_000L,
+                pendingReconciliation = false
+            )
+        )
+        // 超过 25 秒 -> 允许后台增量同步
+        assertTrue(
+            DeckIdleWorkPolicy.shouldRefreshLibraryOnManualTap(
+                nowElapsedMs = 36_000L,
+                lastLibraryScanElapsedMs = 10_000L,
+                pendingReconciliation = false
+            )
+        )
+    }
 }

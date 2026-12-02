@@ -1,5 +1,6 @@
 package com.lumina.cleaner.ui.deck
 
+import android.os.Build
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -15,6 +16,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableFloatState
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -27,6 +29,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -39,6 +42,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import com.lumina.cleaner.core.model.PhotoDisplayAspectCache
 import com.lumina.cleaner.core.model.PhotoItem
 import com.lumina.cleaner.core.util.HapticFeedback
@@ -104,7 +108,11 @@ fun CardStack(
     horizontalOnlySwipeState: MutableState<Boolean>? = null,
     ambientMotionSignal: (() -> Float)? = null,
     vortexBloomProgress: () -> Float = { 1f },
-    isVortexActive: Boolean = false
+    isVortexActive: Boolean = false,
+    completionCardPreview: (@Composable (isTrashingLastPhoto: Boolean, contentBlurModifier: Modifier) -> Unit)? = null,
+    gesturesEnabled: Boolean = true,
+    startupPlaceholderIds: Set<Long> = emptySet(),
+    onPhotoLoad: ((photoId: Long, succeeded: Boolean) -> Unit)? = null
 ) {
     if (photos.isEmpty() || currentIndex >= photos.size) {
         return
@@ -174,6 +182,7 @@ fun CardStack(
     val latestPadPx by rememberUpdatedState(padPx)
     val latestDensity by rememberUpdatedState(density.density)
     val latestVortexActive by rememberUpdatedState(isVortexActive)
+    val latestGesturesEnabled by rememberUpdatedState(gesturesEnabled)
 
     // 仅在卡片真正逼近顶栏（上滑拖拽 / 神灯吸入弧线）或顶部氛围流光渐变时驱动液态玻璃 120fps 实时折射；
     // 纯水平左/右滑卡时卡片始终位于顶栏下方，零无效顶栏 AGSL+Blur 重绘与 getImageFilter 洪峰。
@@ -306,11 +315,12 @@ fun CardStack(
         }
     }
 
+    // Start the front request first, while keeping the visual order of the depth layers.
     val layers = listOfNotNull(
-        fourthPhoto?.let { DeckRole.FOURTH to it },
-        thirdPhoto?.let { DeckRole.THIRD to it },
-        nextPhoto?.let { DeckRole.NEXT to it },
         DeckRole.FRONT to currentPhoto,
+        nextPhoto?.let { DeckRole.NEXT to it },
+        thirdPhoto?.let { DeckRole.THIRD to it },
+        fourthPhoto?.let { DeckRole.FOURTH to it },
         prevPhoto?.let { DeckRole.PREVIOUS to it }
     )
 
@@ -331,7 +341,7 @@ fun CardStack(
 
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = true)
-                    if (latestVortexActive) return@awaitEachGesture
+                    if (latestVortexActive || !latestGesturesEnabled) return@awaitEachGesture
                     val downTimeMs = down.uptimeMillis
                     val downPos = down.position
 
@@ -761,6 +771,55 @@ fun CardStack(
             .padding(horizontal = horizontalPaddingDp),
         contentAlignment = Alignment.Center
     ) {
+        // 末卡底层液态玻璃结算卡实时预显：当滑到批次最后一张 (nextPhoto == null) 时，
+        // 随左滑/上滑 1:1 跟手淡入、上浮推进，并仅在圆角玻璃容器内部对内容施加 TileMode.DECAL 柔焦对焦，
+        // 彻底杜绝 CLAMP 拉伸卡片白边造成的四边白条，卡片飞出瞬间与正式结算卡像素级零跳变原地接管
+        if (nextPhoto == null && completionCardPreview != null) {
+            val completionBlurCache = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) remember {
+                DeckBlurCache { px ->
+                    android.graphics.RenderEffect.createBlurEffect(
+                        px, px, android.graphics.Shader.TileMode.DECAL
+                    ).asComposeRenderEffect()
+                }
+            } else null
+            val isTrashingLastPhoto by remember(currentPhoto.id, motion, trashPullState) {
+                derivedStateOf {
+                    motion.trashArcStart != null || (trashPullState?.floatValue ?: 0f) > 0.35f
+                }
+            }
+            val contentBlurModifier = Modifier.graphicsLayer {
+                if (completionBlurCache == null || motion.returnStart != null || vortexBloomProgress() < 0.99f) {
+                    renderEffect = null
+                    return@graphicsLayer
+                }
+                val p = if (flushedPhotoId == currentPhoto.id) 1f else motion.depthProgress.value
+                val metrics = DeckDepthModel.interpolateCompletionLayer(p)
+                val blurPx = with(density) { metrics.blurDp.dp.toPx() }
+                renderEffect = completionBlurCache.at(
+                    if (metrics.blurDp > 0.5f && blurPx > 1f) blurPx else 0f
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .graphicsLayer {
+                        if (motion.returnStart != null || vortexBloomProgress() < 0.99f) {
+                            alpha = 0f
+                            return@graphicsLayer
+                        }
+                        val p = if (flushedPhotoId == currentPhoto.id) 1f else motion.depthProgress.value
+                        val metrics = DeckDepthModel.interpolateCompletionLayer(p)
+                        scaleX = metrics.scale
+                        scaleY = metrics.scale
+                        translationY = with(density) { metrics.offsetYDp.dp.toPx() }
+                        alpha = metrics.alpha
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                completionCardPreview(isTrashingLastPhoto, contentBlurModifier)
+            }
+        }
+
         for ((role, photo) in layers) key(photo.id) {
             // The same card moves between layers; its loaded painter stays alive at handoff.
             val isFront = role == DeckRole.FRONT
@@ -836,7 +895,7 @@ fun CardStack(
                     clip = false
                 }
             }
-            Box(Modifier.fillMaxWidth().then(layerModifier)) {
+            Box(Modifier.fillMaxWidth().zIndex(role.ordinal.toFloat()).then(layerModifier)) {
                 DeckCard(
                     photo = photo,
                     showFileSize = showFileSize,
@@ -845,7 +904,9 @@ fun CardStack(
                     isVortexActive = isVortexActive,
                     smoothOutline = isFront && !isVortexActive,
                     cacheMovingCard = !isVortexActive && (isFront && motion.returnStart == null && motion.trashArcStart == null),
-                    deferImageDuringVortex = role == DeckRole.FOURTH,
+                    deferImage = role == DeckRole.FOURTH && (isVortexActive || !gesturesEnabled),
+                    showLoadingSurface = photo.id in startupPlaceholderIds,
+                    onImageLoaded = onPhotoLoad?.let { callback -> { succeeded -> callback(photo.id, succeeded) } },
                     modifier = if (isFront) {
                         Modifier
                             .onGloballyPositioned { coords ->
@@ -871,7 +932,8 @@ fun CardStack(
                     } else Modifier,
                     // 卡片主体单击/双击/长按已由外层稳定统一手势层零延迟接管；徽标继续独立隔离交互
                     enableGestures = false,
-                    enableBadgeGestures = isFront && motion.returnStart == null && motion.trashArcStart == null,
+                    enableBadgeGestures = gesturesEnabled && photo.id !in startupPlaceholderIds &&
+                        isFront && motion.returnStart == null && motion.trashArcStart == null,
                     trashGlowAlpha = {
                         if (!isFront) {
                             0f

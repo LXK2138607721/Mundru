@@ -7,8 +7,6 @@ import androidx.annotation.RequiresApi
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -19,14 +17,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asComposeRenderEffect
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
@@ -45,7 +37,6 @@ internal const val LIQUID_VORTEX_AGSL = """
     uniform float2 resolution;
     uniform float progress;
     uniform float direction;
-    uniform float isDark;
 
     half4 evalClamped(float2 uv) {
         if (uv.x < 0.0 || uv.y < 0.0 || uv.x > resolution.x || uv.y > resolution.y) {
@@ -88,12 +79,6 @@ internal const val LIQUID_VORTEX_AGSL = """
         half alpha = clamp(max(sampleG.a, max(sampleR.a, sampleB.a)), half(0.0), half(1.0));
         half3 rgb = half3(sampleR.r, sampleG.g, sampleB.b);
 
-        // 奇点边缘极柔和的水晶高光晕染
-        float r = length(p);
-        float ringGlow = exp(-pow((r - (0.34 * (1.0 - progress * 0.55))) * 9.5, 2.0)) * progress * (1.0 - progress * 0.35);
-        half glowWeight = half(ringGlow * (isDark > 0.5 ? 0.24 : 0.16)) * alpha;
-        rgb += half3(glowWeight);
-
         return half4(rgb, alpha);
     }
 """
@@ -118,29 +103,38 @@ class LiquidVortexState {
         private set
     var isActive by mutableStateOf(false)
         private set
+    private var activeToken: Int = 0
 
     /**
      * 执行完整的「漩涡吸入 -> 毫秒级无缝换批 -> 单调丝滑旋出定格」转场。
+     * 支持高频连按无缝接力：若上一轮漩涡尚未结束即触发新一轮，不断开 [isActive]（避免中途插入 1 帧全屏离屏重录），
+     * 也不将进度硬拍回 0f，而是从当前实时旋卷度按剩余比例顺滑续吸至奇点。
      */
     suspend fun runTransition(
         onStartHaptic: () -> Unit,
         onEmergeHaptic: () -> Unit,
         prepareNextBatch: suspend () -> (() -> Unit)
     ) {
+        val myToken = ++activeToken
+        val interruptedMidFlight = isActive && vortexProgress.value > 0.02f
         isActive = true
         direction = 1f
         onStartHaptic()
 
         try {
             var commitNextBatch: (() -> Unit)? = null
-            // 阶段 1：漩涡吞噬退场 与 后台线程抽样+首 3 张预解码 严格并发执行
+            // 阶段 1：漩涡吞噬退场 与 后台线程抽样+首图预解码 严格并发执行
             coroutineScope {
                 launch {
-                    vortexProgress.snapTo(0f)
-                    bloomProgress.snapTo(1f)
+                    if (!interruptedMidFlight) {
+                        vortexProgress.snapTo(0f)
+                        bloomProgress.snapTo(1f)
+                    }
+                    val currentP = vortexProgress.value.coerceIn(0f, 1f)
+                    val inhaleDurationMs = ((1f - currentP) * 195f).toInt().coerceIn(85, 195)
                     vortexProgress.animateTo(
                         targetValue = 1f,
-                        animationSpec = tween(durationMillis = 195, easing = VortexInhaleEasing)
+                        animationSpec = tween(durationMillis = inhaleDurationMs, easing = VortexInhaleEasing)
                     )
                 }
                 launch {
@@ -148,11 +142,10 @@ class LiquidVortexState {
                 }
             }
 
-            // 奇点无感交接：在完全透明状态下提交新批次，并静默等待 2 帧完成新卡堆布局与 GPU 纹理上传后再旋出，消除旋展首帧尖峰
+            // 奇点无感交接：在完全透明状态下提交新批次，并静默等待 1 帧完成新卡堆布局与纹理绑定后再旋出
             direction = -1f
             bloomProgress.snapTo(0f)
             commitNextBatch?.invoke()
-            withFrameNanos { }
             withFrameNanos { }
             onEmergeHaptic()
 
@@ -161,20 +154,23 @@ class LiquidVortexState {
                 launch {
                     vortexProgress.animateTo(
                         targetValue = 0f,
-                        animationSpec = tween(durationMillis = 295, easing = VortexEmergeEasing)
+                        animationSpec = tween(durationMillis = 285, easing = VortexEmergeEasing)
                     )
                 }
                 launch {
                     bloomProgress.animateTo(
                         targetValue = 1f,
-                        animationSpec = tween(durationMillis = 295, easing = VortexEmergeEasing)
+                        animationSpec = tween(durationMillis = 285, easing = VortexEmergeEasing)
                     )
                 }
             }
         } finally {
-            vortexProgress.snapTo(0f)
-            bloomProgress.snapTo(1f)
-            isActive = false
+            // 仅当未被更新一轮的漩涡接管时才复位，彻底杜绝连按取消瞬间的画面跳回与离屏重录抖动
+            if (activeToken == myToken) {
+                vortexProgress.snapTo(0f)
+                bloomProgress.snapTo(1f)
+                isActive = false
+            }
         }
     }
 }
@@ -189,8 +185,7 @@ fun rememberLiquidVortexState(): LiquidVortexState = remember { LiquidVortexStat
  *   缩放严格单调 <= 1.000f，展开到最大后丝滑定格零回缩抖动。
  */
 fun Modifier.liquidVortexEffect(
-    state: LiquidVortexState,
-    isDark: Boolean
+    state: LiquidVortexState
 ): Modifier = composed {
     val perfTier = rememberDevicePerformanceTier()
     val useAgslVortex = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -223,68 +218,9 @@ fun Modifier.liquidVortexEffect(
             shader.setFloatUniform("resolution", size.width, size.height)
             shader.setFloatUniform("progress", p)
             shader.setFloatUniform("direction", state.direction)
-            shader.setFloatUniform("isDark", if (isDark) 1f else 0f)
             renderEffect = RenderEffect.createRuntimeShaderEffect(shader, "content").asComposeRenderEffect()
         } else {
             renderEffect = null
-        }
-    }
-}
-
-/**
- * 中央极简光学水晶奇点光环（仅在漩涡转场高潮期短暂浮现，Draw-Phase 零重组）。
- */
-@Composable
-fun LiquidVortexPortalRing(
-    state: LiquidVortexState,
-    accentColor: Color,
-    isDark: Boolean,
-    modifier: Modifier = Modifier
-) {
-    if (!state.isActive) return
-    Canvas(modifier = modifier.fillMaxSize()) {
-        val p = state.vortexProgress.value.coerceIn(0f, 1f)
-        if (p < 0.12f) return@Canvas
-
-        // 钟形能级脉冲：在中段到奇点处晶莹微亮，首尾自然隐去
-        val intensity = ((p - 0.12f) / 0.88f).coerceIn(0f, 1f)
-        val center = Offset(size.width * 0.5f, size.height * 0.5f)
-        val baseRadius = size.minDimension * (0.28f - 0.16f * intensity)
-        val spinDeg = state.direction * p * 140f
-
-        // 柔和中心折射微晕
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(
-                    accentColor.copy(alpha = intensity * (if (isDark) 0.22f else 0.14f)),
-                    Color.White.copy(alpha = intensity * (if (isDark) 0.10f else 0.20f)),
-                    Color.Transparent
-                ),
-                center = center,
-                radius = (baseRadius * 2.1f).coerceAtLeast(2f)
-            ),
-            radius = (baseRadius * 2.1f).coerceAtLeast(2f),
-            center = center
-        )
-
-        // 精致双弧镜面高光环（随旋涡方向缓缓流转）
-        rotate(degrees = spinDeg, pivot = center) {
-            drawCircle(
-                brush = Brush.sweepGradient(
-                    colorStops = arrayOf(
-                        0.00f to Color.Transparent,
-                        0.22f to Color.White.copy(alpha = intensity * (if (isDark) 0.55f else 0.85f)),
-                        0.42f to accentColor.copy(alpha = intensity * 0.45f),
-                        0.55f to Color.Transparent,
-                        0.76f to Color.White.copy(alpha = intensity * (if (isDark) 0.35f else 0.65f)),
-                        1.00f to Color.Transparent
-                    ),
-                    center = center
-                ),
-                radius = baseRadius.coerceAtLeast(4f),
-                center = center,
-                style = Stroke(width = (2.2f * intensity + 0.8f).dp.toPx())
-            )
         }
     }
 }

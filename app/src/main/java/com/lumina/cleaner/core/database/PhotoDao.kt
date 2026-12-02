@@ -5,6 +5,8 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
+import com.lumina.cleaner.core.model.PhotoItem
+import com.lumina.cleaner.core.model.PhotoReviewState
 import kotlinx.coroutines.flow.Flow
 
 data class MotionHdrUpdate(
@@ -14,6 +16,31 @@ data class MotionHdrUpdate(
     val length: Long,
     val isHdr: Boolean
 )
+
+data class ActivePhotoState(
+    val id: Long,
+    override val lastViewedAt: Long,
+    override val viewCount: Int,
+    val dHash: Long?,
+    val isLivePhoto: Boolean,
+    val motionVideoOffset: Long,
+    val motionVideoLength: Long,
+    val isHdr: Boolean
+) : PhotoReviewState {
+    fun applyDisplayMetadata(photo: PhotoItem): PhotoItem {
+        val hdr = isHdr || photo.isHdr
+        if (photo.isLivePhoto == isLivePhoto && photo.motionVideoOffset == motionVideoOffset &&
+            photo.motionVideoLength == motionVideoLength && photo.isHdr == hdr
+        ) return photo
+
+        return photo.copy(
+            isLivePhoto = isLivePhoto,
+            motionVideoOffset = motionVideoOffset,
+            motionVideoLength = motionVideoLength,
+            isHdr = hdr
+        )
+    }
+}
 
 /**
  * Mundru 数据库访问对象 (PhotoDao)
@@ -33,6 +60,13 @@ interface PhotoDao {
      */
     @Query("SELECT * FROM photos WHERE id NOT IN (SELECT photoId FROM local_trash) ORDER BY dateModified DESC")
     suspend fun getAllActivePhotosSync(): List<PhotoEntity>
+
+    /** 可见图库由 MediaStore 快照提供，换批只读取 Room 持有的活动状态。 */
+    @Query("""
+        SELECT id, lastViewedAt, viewCount, dHash, isLivePhoto, motionVideoOffset, motionVideoLength, isHdr
+        FROM photos WHERE id NOT IN (SELECT photoId FROM local_trash)
+    """)
+    suspend fun getActivePhotoStates(): List<ActivePhotoState>
 
     /**
      * 查询相册全量缓存照片列表

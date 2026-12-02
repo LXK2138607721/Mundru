@@ -9,14 +9,17 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.decode.GifDecoder
 import coil.decode.ImageDecoderDecoder
+import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.lumina.cleaner.core.database.MundruDatabase
 import com.lumina.cleaner.core.database.PhotoWriteQueue
 import com.lumina.cleaner.core.database.ReviewWriteCoalescer
-import com.lumina.cleaner.ui.deck.DeckFastThumbInterceptor
+import com.lumina.cleaner.ui.deck.DeckFastThumbCache
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import java.io.File
 
 /**
  * Mundru 应用程序主入口 (Application)
@@ -31,6 +34,18 @@ import kotlinx.coroutines.SupervisorJob
 class MundruApp : Application(), ImageLoaderFactory {
     // Accepted database writes outlive Activity recreation; no UI work belongs to this scope.
     private val appWriteScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    internal val deckFastThumbCache by lazy {
+        appWriteScope.launch {
+            File(cacheDir, "deck_thumbs_v1").deleteRecursively()
+            File(cacheDir, "deck_thumbs_v2").deleteRecursively()
+        }
+        DeckFastThumbCache(
+            DiskCache.Builder()
+                .directory(File(cacheDir, "deck_thumbs_v3"))
+                .maxSizeBytes(64L * 1024 * 1024)
+                .build()
+        )
+    }
     internal val photoWrites = PhotoWriteQueue(appWriteScope)
     internal val reviewCoalescer: ReviewWriteCoalescer by lazy {
         val dao = MundruDatabase.getInstance(this).photoDao()
@@ -69,7 +84,8 @@ class MundruApp : Application(), ImageLoaderFactory {
             }
             .bitmapFactoryMaxParallelism(2)
             .components {
-                add(DeckFastThumbInterceptor(this@MundruApp))
+                add(deckFastThumbCache)
+                add(deckFastThumbCache.fetcherFactory)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     add(ImageDecoderDecoder.Factory())
                 } else {

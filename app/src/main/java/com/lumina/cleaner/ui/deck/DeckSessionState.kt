@@ -74,6 +74,31 @@ data class DeckSessionState(
         return copy(visibleDeck = copyList)
     }
 
+    /**
+     * 后台静默 MediaStore 对账完成后，温和剔除「尚未浏览到、但在外部相册已被删除」的后续照片：
+     * 严禁触碰当前正在浏览的顶卡 (currentIndex) 与已浏览的历史卡 (< currentIndex)，
+     * 同时同步校准 [initialBatchCount]，确保无闪跳、无错位且后续绝不滑到已删幽灵图。
+     */
+    fun pruneMissingUpcoming(validIds: Set<Long>): DeckSessionState {
+        if (visibleDeck.isEmpty() || currentIndex >= visibleDeck.lastIndex) return this
+        var removedCount = 0
+        val filtered = ArrayList<PhotoItem>(visibleDeck.size)
+        for (i in visibleDeck.indices) {
+            val item = visibleDeck[i]
+            if (i > currentIndex && item.id !in validIds) {
+                removedCount++
+            } else {
+                filtered.add(item)
+            }
+        }
+        if (removedCount == 0) return this
+        val minCount = currentIndex + trashedInBatchCount + 1
+        return copy(
+            visibleDeck = filtered,
+            initialBatchCount = (initialBatchCount - removedCount).coerceAtLeast(minCount)
+        )
+    }
+
     companion object {
         fun startBatch(batch: List<PhotoItem>): DeckSessionState = DeckSessionState(
             visibleDeck = batch,

@@ -38,6 +38,11 @@ data class PhotoItem(
         get() = if (width > 0 && height > 0) width.toFloat() / height.toFloat() else 3f / 4f
 }
 
+interface PhotoReviewState {
+    val lastViewedAt: Long
+    val viewCount: Int
+}
+
 /**
  * 将 MediaStore 原始像素宽高与 EXIF 旋转角（0/90/180/270）规整为真实显示宽高。
  * 当旋转角为 90° 或 270°（含负角或超 360° 归一）时对调宽高，确保竖向缓冲存储的横拍/横屏截图

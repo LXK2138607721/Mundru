@@ -2,6 +2,7 @@ package com.lumina.cleaner.domain.sampling
 
 import com.lumina.cleaner.core.model.MonthBucket
 import com.lumina.cleaner.core.model.PhotoItem
+import com.lumina.cleaner.core.model.PhotoReviewState
 import com.lumina.cleaner.core.model.SamplingMode
 import java.time.Instant
 import java.time.ZoneId
@@ -64,34 +65,31 @@ class SamplingEngine(
         }
     }
 
-    /**
-     * 主分发入口（全模式接入 viewHistoryMap + viewCountMap + dHashMap 统一智能抽样与阶梯冷却）
-     */
+    /** 主分发入口，为各模式提供同一份审阅状态与感知哈希。 */
     suspend fun generateBatch(
         mode: SamplingMode,
         allPhotos: List<PhotoItem>,
         batchSize: Int,
-        viewHistoryMap: Map<Long, Long> = emptyMap(),
+        reviewStates: Map<Long, PhotoReviewState> = emptyMap(),
         targetAlbumBucket: String? = null,
         targetMonthBucket: MonthBucket? = null,
-        viewCountMap: Map<Long, Int> = emptyMap(),
         dHashMap: Map<Long, Long> = emptyMap()
     ): List<PhotoItem> = withContext(Dispatchers.Default) {
         when (mode) {
             SamplingMode.RANDOM_WALK -> getStratifiedRandomBatch(
-                allPhotos, batchSize, viewHistoryMap, viewCountMap, dHashMap
+                allPhotos, batchSize, reviewStates, dHashMap
             )
             SamplingMode.TIME_CAPSULE -> getTimeCapsuleBatch(
-                allPhotos, batchSize, viewHistoryMap, viewCountMap
+                allPhotos, batchSize, reviewStates
             )
             SamplingMode.ALBUM_CLEANUP -> getAlbumCleanupBatch(
-                allPhotos, batchSize, targetAlbumBucket, viewHistoryMap, viewCountMap
+                allPhotos, batchSize, targetAlbumBucket, reviewStates
             )
             SamplingMode.MONTH_CLEANUP -> getMonthCleanupBatch(
-                allPhotos, batchSize, targetMonthBucket, viewHistoryMap, viewCountMap
+                allPhotos, batchSize, targetMonthBucket, reviewStates
             )
             SamplingMode.LARGE_PHOTO_CLEANUP -> getLargePhotoCleanupBatch(
-                allPhotos, batchSize, viewHistoryMap, viewCountMap
+                allPhotos, batchSize, reviewStates
             )
         }
     }
@@ -102,8 +100,7 @@ class SamplingEngine(
      */
     private fun filterWithCooldown(
         candidates: List<PhotoItem>,
-        viewHistory: Map<Long, Long>,
-        viewCountMap: Map<Long, Int> = emptyMap(),
+        reviewStates: Map<Long, PhotoReviewState>,
         now: Long = clock()
     ): List<PhotoItem> {
         if (candidates.isEmpty()) return emptyList()
@@ -112,8 +109,9 @@ class SamplingEngine(
         val ids = mutableSetOf<Long>()
 
         for (photo in candidates) {
-            val lastViewed = viewHistory[photo.id] ?: 0L
-            val viewCount = viewCountMap[photo.id] ?: if (lastViewed > 0L) 1 else 0
+            val review = reviewStates[photo.id]
+            val lastViewed = review?.lastViewedAt ?: 0L
+            val viewCount = review?.viewCount ?: 0
             val requiredCooldown = cooldownWindowMs(viewCount)
             val elapsed = now - lastViewed
             if ((lastViewed <= 0L || elapsed >= requiredCooldown) && ids.add(photo.id)) {
@@ -191,7 +189,7 @@ class SamplingEngine(
     private fun sampleWithinStratum(
         stratum: List<PhotoItem>,
         quota: Int,
-        viewCountMap: Map<Long, Int>,
+        reviewStates: Map<Long, PhotoReviewState>,
         burstMemberIds: Set<Long>,
         dHashMap: Map<Long, Long>,
         now: Long
@@ -199,8 +197,8 @@ class SamplingEngine(
         if (quota <= 0 || stratum.isEmpty()) return emptyList()
         if (stratum.size <= quota) return stratum
 
-        val unreviewed = stratum.filter { (viewCountMap[it.id] ?: 0) == 0 }
-        val reviewed = stratum.filter { (viewCountMap[it.id] ?: 0) > 0 }
+        val unreviewed = stratum.filter { (reviewStates[it.id]?.viewCount ?: 0) == 0 }
+        val reviewed = stratum.filter { (reviewStates[it.id]?.viewCount ?: 0) > 0 }
 
         val picked = ArrayList<PhotoItem>(quota)
         val pickedIds = HashSet<Long>(quota * 2)
@@ -213,8 +211,9 @@ class SamplingEngine(
                 }
                 return
             }
-            val junkPool = pool.filter { isJunkCandidate(it, burstMemberIds, now) }.shuffled(random)
-            val normalPool = pool.filterNot { isJunkCandidate(it, burstMemberIds, now) }.shuffled(random)
+            val (junk, normal) = pool.partition { isJunkCandidate(it, burstMemberIds, now) }
+            val junkPool = junk.shuffled(random)
+            val normalPool = normal.shuffled(random)
 
             if (junkPool.isEmpty() || normalPool.isEmpty()) {
                 for (p in pool.shuffled(random)) {
@@ -252,7 +251,7 @@ class SamplingEngine(
 
         // 2. 若未审阅不足，按审阅次数从低到高补足
         if (picked.size < quota && reviewed.isNotEmpty()) {
-            val byCount = reviewed.groupBy { viewCountMap[it.id] ?: 1 }.toSortedMap()
+            val byCount = reviewed.groupBy { reviewStates.getValue(it.id).viewCount }.toSortedMap()
             for ((_, group) in byCount) {
                 if (picked.size >= quota) break
                 pickBalancedPool(group, quota - picked.size)
@@ -355,13 +354,12 @@ class SamplingEngine(
     fun getStratifiedRandomBatch(
         allPhotos: List<PhotoItem>,
         batchSize: Int,
-        viewHistory: Map<Long, Long>,
-        viewCountMap: Map<Long, Int> = emptyMap(),
+        reviewStates: Map<Long, PhotoReviewState> = emptyMap(),
         dHashMap: Map<Long, Long> = emptyMap()
     ): List<PhotoItem> {
         if (batchSize <= 0) return emptyList()
         val now = clock()
-        val eligiblePhotos = filterWithCooldown(allPhotos, viewHistory, viewCountMap, now)
+        val eligiblePhotos = filterWithCooldown(allPhotos, reviewStates, now)
         if (eligiblePhotos.size <= batchSize) {
             return arrangeAdjacentBurstsAndSimilar(eligiblePhotos, dHashMap)
         }
@@ -385,7 +383,7 @@ class SamplingEngine(
                 sampleWithinStratum(
                     stratum = sorted.subList(start, end),
                     quota = quota,
-                    viewCountMap = viewCountMap,
+                    reviewStates = reviewStates,
                     burstMemberIds = burstMemberIds,
                     dHashMap = dHashMap,
                     now = now
@@ -402,8 +400,7 @@ class SamplingEngine(
     fun getTimeCapsuleBatch(
         allPhotos: List<PhotoItem>,
         batchSize: Int,
-        viewHistory: Map<Long, Long> = emptyMap(),
-        viewCountMap: Map<Long, Int> = emptyMap()
+        reviewStates: Map<Long, PhotoReviewState> = emptyMap()
     ): List<PhotoItem> {
         if (batchSize <= 0) return emptyList()
         val now = clock()
@@ -422,11 +419,11 @@ class SamplingEngine(
                     val photoTime = photo.effectiveTime()
                     photoTime > 0L && (now - photoTime) >= 30L * COOLDOWN_WINDOW_MS
                 }
-                .sortedWith(compareBy<PhotoItem> { viewCountMap[it.id] ?: 0 }.thenBy { it.effectiveTime() })
-            return filterWithCooldown(olderFallback, viewHistory, viewCountMap, now).take(batchSize)
+                .sortedWith(compareBy<PhotoItem> { reviewStates[it.id]?.viewCount ?: 0 }.thenBy { it.effectiveTime() })
+            return filterWithCooldown(olderFallback, reviewStates, now).take(batchSize)
         }
 
-        val cooledHistorical = filterWithCooldown(historicalPhotos, viewHistory, viewCountMap, now)
+        val cooledHistorical = filterWithCooldown(historicalPhotos, reviewStates, now)
 
         val onThisDayPhotos = cooledHistorical.filter { photo ->
             val photoTime = photo.effectiveTime()
@@ -446,7 +443,7 @@ class SamplingEngine(
 
         val oldestHistorical = cooledHistorical
             .filter { it.id !in pickedIds }
-            .sortedWith(compareBy<PhotoItem> { viewCountMap[it.id] ?: 0 }.thenBy { it.effectiveTime() })
+            .sortedWith(compareBy<PhotoItem> { reviewStates[it.id]?.viewCount ?: 0 }.thenBy { it.effectiveTime() })
             .take(batchSize - result.size)
 
         result.addAll(oldestHistorical)
@@ -460,8 +457,7 @@ class SamplingEngine(
         allPhotos: List<PhotoItem>,
         batchSize: Int,
         targetAlbumBucket: String?,
-        viewHistory: Map<Long, Long> = emptyMap(),
-        viewCountMap: Map<Long, Int> = emptyMap()
+        reviewStates: Map<Long, PhotoReviewState> = emptyMap()
     ): List<PhotoItem> {
         if (batchSize <= 0) return emptyList()
         val filtered = if (targetAlbumBucket != null) {
@@ -471,7 +467,7 @@ class SamplingEngine(
         }
         if (filtered.isEmpty()) return emptyList()
 
-        val cooled = filterWithCooldown(filtered, viewHistory, viewCountMap)
+        val cooled = filterWithCooldown(filtered, reviewStates)
         return cooled.sortedByDescending { it.effectiveTime() }.take(batchSize)
     }
 
@@ -482,8 +478,7 @@ class SamplingEngine(
         allPhotos: List<PhotoItem>,
         batchSize: Int,
         targetMonthBucket: MonthBucket?,
-        viewHistory: Map<Long, Long> = emptyMap(),
-        viewCountMap: Map<Long, Int> = emptyMap()
+        reviewStates: Map<Long, PhotoReviewState> = emptyMap()
     ): List<PhotoItem> {
         if (batchSize <= 0) return emptyList()
         val filtered = if (targetMonthBucket != null) {
@@ -496,7 +491,7 @@ class SamplingEngine(
         }
         if (filtered.isEmpty()) return emptyList()
 
-        val cooled = filterWithCooldown(filtered, viewHistory, viewCountMap)
+        val cooled = filterWithCooldown(filtered, reviewStates)
         return cooled.sortedByDescending { it.effectiveTime() }.take(batchSize)
     }
 
@@ -506,11 +501,10 @@ class SamplingEngine(
     internal fun getLargePhotoCleanupBatch(
         allPhotos: List<PhotoItem>,
         batchSize: Int,
-        viewHistory: Map<Long, Long> = emptyMap(),
-        viewCountMap: Map<Long, Int> = emptyMap()
+        reviewStates: Map<Long, PhotoReviewState> = emptyMap()
     ): List<PhotoItem> {
         if (batchSize <= 0) return emptyList()
-        return filterWithCooldown(allPhotos.filter { it.hasKnownFileSize }, viewHistory, viewCountMap)
+        return filterWithCooldown(allPhotos.filter { it.hasKnownFileSize }, reviewStates)
             .sortedWith(compareByDescending<PhotoItem> { it.size }.thenBy { it.id })
             .take(batchSize)
     }

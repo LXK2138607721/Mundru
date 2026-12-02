@@ -36,8 +36,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -71,6 +69,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lumina.cleaner.R
 import com.lumina.cleaner.core.util.HapticFeedback
+import com.lumina.cleaner.ui.settings.SettingsGlassButton
 import com.lumina.cleaner.ui.settings.SettingsGlassCard
 import com.lumina.cleaner.ui.settings.SettingsInsetDivider
 import kotlinx.coroutines.delay
@@ -286,7 +285,12 @@ fun OnboardingScreen(
                     }
                 }
 
-                Button(
+                SettingsGlassButton(
+                    text = ctaText,
+                    isPrimary = true,
+                    isDark = isDark,
+                    height = 54.dp,
+                    cornerRadius = 18.dp,
                     onClick = {
                         HapticFeedback.click(context)
                         if (pagerState.currentPage < 2) {
@@ -297,22 +301,8 @@ fun OnboardingScreen(
                             onComplete()
                         }
                     },
-                    shape = RoundedCornerShape(18.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(54.dp)
-                ) {
-                    Text(
-                        text = ctaText,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 0.3.sp
-                    )
-                }
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         }
     }

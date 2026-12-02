@@ -3,7 +3,6 @@ package com.lumina.cleaner.ui.viewer
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
-import android.util.LruCache
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -62,7 +61,9 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
@@ -81,6 +82,8 @@ import coil.size.Precision
 import com.lumina.cleaner.core.model.PhotoDisplayAspectCache
 import com.lumina.cleaner.core.model.PhotoItem
 import com.lumina.cleaner.core.util.HapticFeedback
+import com.lumina.cleaner.ui.deck.deckCardMemoryCacheKey
+import com.lumina.cleaner.ui.deck.deckCardTargetWidthPx
 import com.lumina.cleaner.ui.deck.detectSnappyTapAndLivePress
 import com.lumina.cleaner.ui.glass.LiquidGlassSurface
 import com.lumina.cleaner.ui.glass.liquidBackdropSource
@@ -92,21 +95,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
-
-/**
- * 卡片已解码内存缓存键轻量索引：
- * 供大图查看器在 220ms 展开弹簧期间零 IO、零解码直接复用卡面已驻留显存的高清位图，
- * 落定后再静默升级至全屏原图分辨率，面向骁龙 680 等中低端机型也能保证进出全程满帧。
- */
-internal object PhotoPreviewCache {
-    private val cache = LruCache<Long, MemoryCache.Key>(24)
-
-    fun put(photoId: Long, key: MemoryCache.Key) {
-        cache.put(photoId, key)
-    }
-
-    fun get(photoId: Long): MemoryCache.Key? = cache.get(photoId)
-}
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
@@ -219,9 +207,11 @@ fun PhotoViewerOverlay(
     var isDetailPrewarmed by remember(photo.id) { mutableStateOf(false) }
 
     val isGif = remember(photo.displayName) { photo.displayName.endsWith(".gif", ignoreCase = true) }
-    val previewCacheKey = remember(photo.id) { PhotoPreviewCache.get(photo.id) }
-    val previewBitmap = remember(photo.id, previewCacheKey, isGif) {
-        if (!isGif && previewCacheKey != null) {
+    val deckWidth = deckCardTargetWidthPx(LocalConfiguration.current.screenWidthDp, LocalDensity.current.density)
+    val rawPreviewKey = deckCardMemoryCacheKey(photo, deckWidth)
+    val previewCacheKey = remember(rawPreviewKey) { MemoryCache.Key(rawPreviewKey) }
+    val previewBitmap = remember(context, previewCacheKey, isGif) {
+        if (!isGif) {
             Coil.imageLoader(context).memoryCache?.get(previewCacheKey)?.bitmap
                 ?.takeIf { !it.isRecycled && maxOf(it.width, it.height) >= 720 }
         } else null
@@ -607,15 +597,24 @@ fun PhotoViewerOverlay(
                         )
                     } else {
                         val needsUltraRes = requestedScale > 1.25f
-                        val fullResRequest = remember(photo.uri, previewCacheKey, needsUltraRes) {
+                        val fullResRequest = remember(
+                            context,
+                            photo.uri,
+                            photo.dateModified,
+                            photo.size,
+                            previewCacheKey,
+                            needsUltraRes,
+                            isGif
+                        ) {
                             ImageRequest.Builder(context)
                                 .data(photo.uri)
+                                .setParameter("viewer_file_version", "${photo.dateModified}_${photo.size}")
                                 .apply {
                                     if (!needsUltraRes && !isGif) {
                                         size(2560, 2560)
                                         precision(Precision.INEXACT)
                                     }
-                                    if (previewCacheKey != null) {
+                                    if (!isGif) {
                                         placeholderMemoryCacheKey(previewCacheKey)
                                     }
                                 }

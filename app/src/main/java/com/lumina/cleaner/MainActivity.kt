@@ -15,7 +15,6 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.Settings
-import android.widget.Toast
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -26,9 +25,12 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -51,17 +53,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Celebration
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.VerifiedUser
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -69,6 +64,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -89,6 +85,8 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import coil.Coil
 import coil.compose.AsyncImage
@@ -103,15 +101,16 @@ import com.lumina.cleaner.domain.album.ActiveLibraryCountCache
 import com.lumina.cleaner.domain.album.DeleteExecutionStrategy
 import com.lumina.cleaner.domain.album.MediaDeletePolicy
 import com.lumina.cleaner.domain.album.SettingsVisibleIdsState
+import com.lumina.cleaner.domain.album.shouldReconcileLibraryAfterSwap
 import com.lumina.cleaner.domain.album.visibleImageIds
 import androidx.lifecycle.lifecycleScope
 import androidx.room.withTransaction
+import com.lumina.cleaner.core.database.ActivePhotoState
 import com.lumina.cleaner.core.database.LocalTrashEntity
 import com.lumina.cleaner.core.database.MotionHdrUpdate
 import com.lumina.cleaner.core.database.MundruDatabase
 import com.lumina.cleaner.core.database.PhotoEntity
 import com.lumina.cleaner.core.model.MonthBucket
-import com.lumina.cleaner.core.model.PhotoDisplayAspectCache
 import com.lumina.cleaner.core.model.PhotoItem
 import com.lumina.cleaner.core.model.SamplingMode
 import com.lumina.cleaner.core.model.resolveDisplayDimensions
@@ -124,23 +123,30 @@ import com.lumina.cleaner.domain.sampling.hasKnownFileSize
 import com.lumina.cleaner.ui.album.AlbumBottomSheet
 import com.lumina.cleaner.ui.album.MonthBottomSheet
 import com.lumina.cleaner.ui.deck.CardStack
+import com.lumina.cleaner.ui.deck.ColdStartLoadPolicy
+import com.lumina.cleaner.ui.deck.ColdStartLoadPolicy.DecodeState
+import com.lumina.cleaner.ui.deck.DeckBatchCompleteCard
+import com.lumina.cleaner.ui.deck.DeckDarkroomRevealBox
+import com.lumina.cleaner.ui.deck.DeckEmptyStatusCard
+import com.lumina.cleaner.ui.deck.DeckGlassLoadingOverlay
 import com.lumina.cleaner.ui.deck.DeckIdleWorkPolicy
 import com.lumina.cleaner.ui.deck.DeckSessionState
 import com.lumina.cleaner.ui.deck.DeckShaderWarmup
 import com.lumina.cleaner.ui.deck.buildDeckCardImageRequest
-import com.lumina.cleaner.ui.deck.deckCardAspectRatio
+import com.lumina.cleaner.ui.deck.deckCardMemoryCacheKey
+import com.lumina.cleaner.ui.deck.deckCardTargetWidthPx
 import com.lumina.cleaner.ui.deck.hasFastThumbOnDisk
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.math.roundToInt
 import com.lumina.cleaner.core.util.HapticFeedback
 import com.lumina.cleaner.core.util.HapticIntensity
 import com.lumina.cleaner.core.util.formatFileSize
 import com.lumina.cleaner.ui.deck.ModePill
 import com.lumina.cleaner.ui.deck.ModeSelectionOverlay
 import com.lumina.cleaner.ui.glass.LiquidGlassSurface
+import com.lumina.cleaner.ui.glass.LiquidGlassToastHost
+import com.lumina.cleaner.ui.glass.LiquidToastController
 import com.lumina.cleaner.ui.glass.LiquidTrashPill
-import com.lumina.cleaner.ui.glass.LiquidVortexPortalRing
 import com.lumina.cleaner.ui.glass.MundruBottomSheet
 import com.lumina.cleaner.ui.glass.liquidBackdropSource
 import com.lumina.cleaner.ui.glass.liquidVortexEffect
@@ -159,17 +165,63 @@ import com.lumina.cleaner.ui.trash.RecycleBinScreen
 import com.lumina.cleaner.ui.trash.TrashDeleteConfirmSheet
 import com.lumina.cleaner.core.database.toPhotoItem
 import com.lumina.cleaner.ui.viewer.PhotoViewerOverlay
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicInteger
 
 private const val PENDING_DELETE_URIS = "mundru_pending_delete_uris"
 private const val MAX_DELETE_REQUEST = 2000
+
+private data class LibrarySnapshot(
+    val photos: List<PhotoItem>,
+    val ids: Set<Long>,
+    val revision: Int
+) {
+    fun activePhotos(states: Map<Long, ActivePhotoState>, excludedId: Long? = null): List<PhotoItem> =
+        if (states.size == ids.size && excludedId == null) photos
+        else photos.filter { it.id in states && it.id != excludedId }
+}
+
+private data class BatchLoadResult(
+    val batch: List<PhotoItem>,
+    val inCooldown: Boolean,
+    val activePhotos: List<PhotoItem>,
+    val dHashMap: Map<Long, Long>,
+    val usedCachedFastStart: Boolean
+)
+
+private class ColdStartDeckLoad(batch: List<PhotoItem>, val usedCachedFastStart: Boolean) {
+    val frontId = batch.first().id
+    val prewarmingIds = batch.take(3).mapTo(mutableSetOf()) { it.id }
+    var placeholderIds by mutableStateOf<Set<Long>>(prewarmingIds)
+        private set
+    var frontState by mutableStateOf(DecodeState.PENDING)
+        private set
+    var reconciliationStarted = false
+    var advancedPastFront by mutableStateOf(false)
+        private set
+
+    fun recordResult(photoId: Long, succeeded: Boolean) {
+        if (succeeded && photoId in placeholderIds) placeholderIds = placeholderIds - photoId
+        if (photoId == frontId && frontState == DecodeState.PENDING) {
+            frontState = if (succeeded) DecodeState.READY else DecodeState.FAILED
+        }
+    }
+
+    fun markAdvanced(photoId: Long) {
+        if (photoId == frontId) advancedPastFront = true
+    }
+}
 
 enum class ActiveScreen {
     MAIN,
@@ -189,6 +241,8 @@ class MainActivity : ComponentActivity() {
     private val database by lazy { MundruDatabase.getInstance(this) }
     private val photoWrites get() = (application as MundruApp).photoWrites
     private val reviewCoalescer get() = (application as MundruApp).reviewCoalescer
+    private val photoMutationEpoch = AtomicInteger(0)
+    private val toastController = LiquidToastController()
     private val samplingEngine = SamplingEngine()
     private val albumManager by lazy { AlbumManager(this) }
 
@@ -418,6 +472,17 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                // 应用内悬浮液态玻璃轻提示胶囊（位于所有页面之上、隐私遮罩之下，全面替代系统灰底 Toast）
+                LiquidGlassToastHost(
+                    controller = toastController,
+                    isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .stableStatusBarsPadding()
+                        .padding(top = 62.dp)
+                )
+
                 // 后台防窥遮罩层（白天纯白 / 黑夜纯黑，与系统多任务背景色完全统一，零割裂感）
                 if (isAppPaused && isBackgroundBlurEnabled) {
                     val isDarkCurtain = MaterialTheme.colorScheme.background.luminance() < 0.5f
@@ -475,7 +540,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        val wasPartialAccess = isPartialAccess
         updatePermissionStatus()
+        if (hasPermission && (wasPartialAccess || isPartialAccess)) inventoryRevision++
         suppressPrivacyCurtainForModal = false
         isAppPaused = false
         applySecurityFlags(isBackgroundBlurEnabled)
@@ -562,11 +629,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showDeleteMessage(message: String) {
-        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+        toastController.show(message)
     }
 
     private suspend fun removeTrashRows(uris: List<String>) {
         if (uris.isEmpty()) return
+        photoMutationEpoch.incrementAndGet()
         val committed = photoWrites.enqueue {
             database.withTransaction {
                 uris.chunked(900).forEach { database.photoDao().deleteFromTrashByUris(it) }
@@ -762,6 +830,7 @@ class MainActivity : ComponentActivity() {
         val coroutineScope = rememberCoroutineScope()
         val photoDatabase = remember { database }
         val photoDao = remember { photoDatabase.photoDao() }
+        val deckImageWidthPx = deckCardTargetWidthPx(LocalConfiguration.current.screenWidthDp, LocalDensity.current.density)
 
         var currentBatchSize by remember {
             mutableIntStateOf(prefs.getInt("batch_size", 15))
@@ -783,10 +852,11 @@ class MainActivity : ComponentActivity() {
 
         var currentMode by remember { mutableStateOf(SamplingMode.RANDOM_WALK) }
         var sessionState by remember { mutableStateOf(DeckSessionState()) }
-        var librarySnapshot by remember { mutableStateOf<List<PhotoItem>?>(null) }
-        var librarySnapshotIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
-        val allLibraryPhotos = librarySnapshot.orEmpty()
+        var librarySnapshot by remember { mutableStateOf<LibrarySnapshot?>(null) }
+        val currentLibrarySnapshot = librarySnapshot?.takeIf { it.revision == inventoryRevision }
+        val allLibraryPhotos = currentLibrarySnapshot?.photos.orEmpty()
         var isLoading by remember { mutableStateOf(true) }
+        var coldStartDeckLoad by remember { mutableStateOf<ColdStartDeckLoad?>(null) }
 
         // 专清模式目标
         var selectedAlbumBucket by remember { mutableStateOf<String?>(null) }
@@ -811,6 +881,7 @@ class MainActivity : ComponentActivity() {
         var showModeSelector by remember { mutableStateOf(false) }
         var pendingSheetJob by remember { mutableStateOf<Job?>(null) }
         var lastLibraryScanElapsedMs by remember { mutableLongStateOf(0L) }
+        var libraryReconciliationPending by remember { mutableStateOf(false) }
         var prewarmLargePhotoIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
         var prewarmLargePhotoJob by remember { mutableStateOf<Job?>(null) }
         // 顶部柔和氛围流光状态提升至主舞台级，确保刷新/切模式奇点瞬间与第一张卡片同帧切齐，绝不慢半拍
@@ -834,9 +905,11 @@ class MainActivity : ComponentActivity() {
         var viewingZoomFocus by remember { mutableStateOf<Offset?>(null) }
         var viewingSourceBounds by remember { mutableStateOf<Rect?>(null) }
         var reloadBatchJob by remember { mutableStateOf<Job?>(null) }
+        var batchPrewarmJob by remember { mutableStateOf<Job?>(null) }
         var enrichBatchJob by remember { mutableStateOf<Job?>(null) }
         var dHashIndexJob by remember { mutableStateOf<Job?>(null) }
         var backgroundLibrarySyncJob by remember { mutableStateOf<Job?>(null) }
+        val cachedStatesRef = remember { arrayOfNulls<Triple<Int, Set<Long>, Map<Long, ActivePhotoState>>>(1) }
 
         // AGSL 液态光学漩涡换批转场控制器 + 顶部刷新按钮 Q 弹自旋角度
         val vortexState = rememberLiquidVortexState()
@@ -856,6 +929,7 @@ class MainActivity : ComponentActivity() {
 
         fun persistPhotoAction(write: suspend () -> Unit) {
             // 任何强顺序数据库动作（回收/恢复/同步/批量写入）前先刷出缓冲中的左滑审阅，严格维持 FIFO 顺序
+            photoMutationEpoch.incrementAndGet()
             reviewCoalescer.flushNow()
             photoWrites.enqueue(write)
         }
@@ -874,12 +948,16 @@ class MainActivity : ComponentActivity() {
         }
 
         // Serialize scan results with accepted review writes, including those from a previous Activity.
-        suspend fun scanVisiblePhotos(): List<PhotoItem> =
+        suspend fun scanVisiblePhotos(): List<PhotoItem>? =
             try {
                 withContext(Dispatchers.IO) { scanMediaStoreFast() }
             } catch (_: SecurityException) {
-                updatePermissionStatus()
-                emptyList()
+                withContext(Dispatchers.Main) {
+                    val wasPartialAccess = isPartialAccess
+                    updatePermissionStatus()
+                    if (hasPermission && wasPartialAccess != isPartialAccess) inventoryRevision++
+                }
+                null
             }
 
         suspend fun syncPhotoLibrary(photos: List<PhotoItem>) {
@@ -911,10 +989,44 @@ class MainActivity : ComponentActivity() {
                         )
                         if (entity != existing) changed.add(entity)
                     }
-                    if (changed.isNotEmpty()) photoDao.insertOrUpdateAll(changed)
+                        if (changed.isNotEmpty()) {
+                            photoDao.insertOrUpdateAll(changed)
+                            photoMutationEpoch.incrementAndGet()
+                        }
                 }
             }
             synchronized.join()
+        }
+
+        suspend fun scanAndSyncLibrary(revision: Int): LibrarySnapshot? {
+            val photos = scanVisiblePhotos() ?: return null
+            currentCoroutineContext().ensureActive()
+            if (photos.isNotEmpty()) syncPhotoLibrary(photos)
+            return withContext(Dispatchers.Default) {
+                LibrarySnapshot(photos, photos.mapTo(HashSet(photos.size)) { it.id }, revision)
+            }
+        }
+
+        suspend fun loadVisiblePhotoStates(visibleIds: Set<Long>): Map<Long, ActivePhotoState> {
+            val epochBefore = photoMutationEpoch.get()
+            val cachedStates = cachedStatesRef[0]
+            if (cachedStates != null && cachedStates.first == epochBefore && cachedStates.second === visibleIds) {
+                return cachedStates.third
+            }
+            reviewCoalescer.flushNow()
+            photoWrites.awaitPendingWrites()
+            val epochAfterAwait = photoMutationEpoch.get()
+            val loaded = withContext(Dispatchers.IO) {
+                buildMap(visibleIds.size) {
+                    for (state in photoDao.getActivePhotoStates()) {
+                        if (state.id in visibleIds) put(state.id, state)
+                    }
+                }
+            }
+            if (photoMutationEpoch.get() == epochAfterAwait) {
+                cachedStatesRef[0] = Triple(epochAfterAwait, visibleIds, loaded)
+            }
+            return loaded
         }
 
         // 空闲门控等待器：快速连滑、漩涡转场或切出主界面时自动退让，彻底消除后台 IO/LOS 分配与滑卡争抢
@@ -969,6 +1081,7 @@ class MainActivity : ComponentActivity() {
                         length = finalLength,
                         isHdr = isHdr
                     )
+                    photoMutationEpoch.incrementAndGet()
                     photoWrites.enqueue { photoDao.updateMotionAndHdrBatch(listOf(frontPatch)) }
                     if (mediaMeta.isMotionPhoto || isHdr) {
                         val enriched = currentFront.copy(
@@ -1024,6 +1137,7 @@ class MainActivity : ComponentActivity() {
                 } finally {
                     if (pendingPatches.isNotEmpty()) {
                         val snapshot = ArrayList(pendingPatches)
+                        photoMutationEpoch.incrementAndGet()
                         photoWrites.enqueue { photoDao.updateMotionAndHdrBatch(snapshot) }
                     }
                 }
@@ -1063,123 +1177,67 @@ class MainActivity : ComponentActivity() {
                 } finally {
                     if (computed.isNotEmpty()) {
                         val snapshot = ArrayList(computed)
+                        photoMutationEpoch.incrementAndGet()
                         photoWrites.enqueue { photoDao.updateDHashBatch(snapshot) }
                     }
                 }
             }
         }
 
-        // 后台静默刷新 MediaStore 增量库（点刷新换批时零等待，同时保持相册库存实时新鲜）
-        fun syncLibrarySilentlyInBackground() {
+        // 后台静默刷新 MediaStore 增量库（点刷新换批或冷启动秒起盘后零等待，同时保持相册库存实时新鲜）
+        fun syncLibrarySilentlyInBackground(pruneUpcomingDeck: Boolean = false) {
             backgroundLibrarySyncJob?.cancel()
+            libraryReconciliationPending = true
+            val revision = inventoryRevision
             backgroundLibrarySyncJob = coroutineScope.launch(Dispatchers.IO) {
-                val scanned = scanVisiblePhotos()
-                if (!isActive) return@launch
-                if (scanned.isNotEmpty()) {
-                    syncPhotoLibrary(scanned)
-                    val scannedIds = scanned.mapTo(HashSet(scanned.size)) { it.id }
-                    withContext(Dispatchers.Main) {
-                        librarySnapshot = scanned
-                        librarySnapshotIds = scannedIds
-                        lastLibraryScanElapsedMs = SystemClock.elapsedRealtime()
+                val scanned = scanAndSyncLibrary(revision) ?: return@launch
+                withContext(Dispatchers.Main) {
+                    if (!hasPermission || revision != inventoryRevision) return@withContext
+                    librarySnapshot = scanned
+                    lastLibraryScanElapsedMs = SystemClock.elapsedRealtime()
+                    libraryReconciliationPending = false
+                    if (pruneUpcomingDeck) {
+                        sessionState = sessionState.pruneMissingUpcoming(scanned.ids)
                     }
                 }
             }
         }
 
-        // 极速抽样核心（~15-35ms 级）：零 MediaStore 阻塞；按模式与缩略缓存命中情况并行保障第 1、2 张可见卡驻留显存，
-        // 彻底消除冷启切「大图专清」时第 2 张卡先黑框再慢变模糊，且超时仅停止等待而不强杀即将完成的解码。
+        // 极速抽样核心：
+        // 1. 二次冷启动默认先走 Room 活跃索引秒起盘（~10ms 读库 + 抽样 + 并发预解前 3 张），跳过阻塞式 MediaStore 全库扫描；
+        //    首图就绪后立即暗房显影并后台静默同步对账；若首次安装缓存为空或首图失效则无缝回退全量扫描；
+        // 2. 漩涡切批与切模式沿用零 MediaStore 阻塞路径，并发保障第 1..3 张可见卡驻留显存，杜绝黑卡到模糊的慢跳变。
         suspend fun computeNextBatchFast(
             mode: SamplingMode,
             batchSize: Int,
             albumBucket: String?,
             monthBucket: MonthBucket?,
             forceBlockingScan: Boolean,
-            isVortexTransition: Boolean
-        ): Triple<List<PhotoItem>, Boolean, Pair<List<PhotoItem>, Map<Long, Long>>> {
-            val cached = librarySnapshot
-            val libraryPhotos = if (forceBlockingScan || cached == null) {
-                val scanned = scanVisiblePhotos()
-                syncPhotoLibrary(scanned)
-                val scannedIds = withContext(Dispatchers.IO) {
-                    scanned.mapTo(HashSet(scanned.size)) { it.id }
-                }
-                librarySnapshot = scanned
-                librarySnapshotIds = scannedIds
-                lastLibraryScanElapsedMs = SystemClock.elapsedRealtime()
-                scanned
-            } else cached
-
-            if (libraryPhotos.isEmpty()) {
-                return Triple(emptyList(), false, emptyList<PhotoItem>() to emptyMap())
-            }
-
-            reviewCoalescer.flushNow()
-            photoWrites.awaitPendingWrites()
-            val loadedData = withContext(Dispatchers.IO) {
-                val activeEntities = photoDao.getAllActivePhotosSync()
-                val entityMap = activeEntities.associateBy { it.id }
-                val historyMap = activeEntities.associate { it.id to it.lastViewedAt }
-                val countMap = activeEntities.associate { it.id to it.viewCount }
-                val hashMap = HashMap<Long, Long>(activeEntities.size / 4 + 16)
-                for (entity in activeEntities) {
-                    entity.dHash?.let { hashMap[entity.id] = it }
-                }
-                val filtered = libraryPhotos.mapNotNull { photo ->
-                    entityMap[photo.id]?.let { cachedEntity ->
-                        photo.copy(
-                            isLivePhoto = cachedEntity.isLivePhoto,
-                            motionVideoOffset = cachedEntity.motionVideoOffset,
-                            motionVideoLength = cachedEntity.motionVideoLength,
-                            isHdr = cachedEntity.isHdr || photo.isHdr
-                        )
-                    }
-                }
-                Triple(filtered, historyMap to countMap, hashMap)
-            }
-
-            val activePhotos = loadedData.first
-            val viewHistoryMap = loadedData.second.first
-            val viewCountMap = loadedData.second.second
-            val dHashMap = loadedData.third
-
-            val batch = withContext(Dispatchers.Default) {
-                samplingEngine.generateBatch(
-                    mode = mode,
-                    allPhotos = activePhotos,
-                    batchSize = batchSize,
-                    viewHistoryMap = viewHistoryMap,
-                    targetAlbumBucket = albumBucket,
-                    targetMonthBucket = monthBucket,
-                    viewCountMap = viewCountMap,
-                    dHashMap = dHashMap
-                )
-            }
-
-            // 首二张可见卡片预解码编排：
-            // 1. 「大图专清」或首次冷启动：并行预解 batch[0] 与 batch[1]（均受 2 路并发池约束，超时仅止等不中断），
-            //    确保首帧落地时第 1 张清晰画面、顶部模糊氛围背景与第 2 张柔和模糊景深卡三者同步到位，杜绝先黑卡再变模糊；
-            // 2. 其余模式漩涡刷新：batch[0] 必保、batch[1] 命中 2.5ms 私有缩略缓存或非重型 PNG 时并行随解，batch[2] 轻图顺手预热。
+            isVortexTransition: Boolean,
+            allowCachedFastStart: Boolean = false,
+            loadCardsInDeck: Boolean = false,
+            excludedColdStartPhotoId: Long? = null
+        ): BatchLoadResult {
             val imageLoader = Coil.imageLoader(this@MainActivity)
-            val deckTargetWidthPx = (resources.displayMetrics.widthPixels - (48f * resources.displayMetrics.density).roundToInt())
-                .coerceAtLeast(360)
 
-            fun checkFastThumbDiskHit(photo: PhotoItem): Boolean {
-                val ratio = deckCardAspectRatio(PhotoDisplayAspectCache.resolve(photo))
-                val safeW = deckTargetWidthPx.coerceIn(360, 1280)
-                val safeH = (safeW / ratio).roundToInt().coerceIn(240, 2100)
-                return hasFastThumbOnDisk(
-                    context = this@MainActivity,
-                    photoId = photo.id,
-                    dateModified = photo.dateModified,
-                    sizeBytes = photo.size,
-                    displayName = photo.displayName,
-                    widthPx = safeW,
-                    heightPx = safeH
-                )
+            fun hasModeCandidates(activePhotos: List<PhotoItem>): Boolean = when (mode) {
+                SamplingMode.ALBUM_CLEANUP -> activePhotos.any { albumBucket == null || it.bucketName == albumBucket }
+                SamplingMode.MONTH_CLEANUP -> monthBucket?.let { mb ->
+                    activePhotos.any {
+                        val t = if (it.dateTaken > 0) it.dateTaken else it.dateModified
+                        t in mb.startMillis until mb.endMillis
+                    }
+                } ?: activePhotos.isNotEmpty()
+                SamplingMode.TIME_CAPSULE -> activePhotos.any {
+                    val t = if (it.dateTaken > 0) it.dateTaken else it.dateModified
+                    t > 0L && (System.currentTimeMillis() - t) >= 30L * 24 * 3600 * 1000L
+                }
+                SamplingMode.RANDOM_WALK -> activePhotos.isNotEmpty()
+                SamplingMode.LARGE_PHOTO_CLEANUP -> activePhotos.any { it.hasKnownFileSize }
             }
 
-            if (batch.isNotEmpty()) {
+            // Warm transitions prepare the visible cards before handing the stage to the new batch.
+            suspend fun prewarmVisibleCards(batch: List<PhotoItem>) {
                 val front = batch[0]
                 val second = batch.getOrNull(1)
                 val third = batch.getOrNull(2)
@@ -1188,21 +1246,22 @@ class MainActivity : ComponentActivity() {
                 val prewarmRelevant = prewarmJob != null && prewarmJob.isActive &&
                     (front.id in prewarmLargePhotoIds || (second != null && second.id in prewarmLargePhotoIds))
                 if (prewarmRelevant) {
-                    // 复用菜单展开期已起跑的预热协程，绝不中途取消白费已解码进度
                     withTimeoutOrNull(DeckIdleWorkPolicy.FRONT_PREWARM_TIMEOUT_MS) { prewarmJob.join() }
                 } else {
                     prewarmJob?.cancel()
                 }
 
-                val frontKey = coil.memory.MemoryCache.Key(com.lumina.cleaner.ui.deck.deckCardMemoryCacheKey(front.id))
+                val frontKey = coil.memory.MemoryCache.Key(deckCardMemoryCacheKey(front, deckImageWidthPx))
                 val frontAlreadyCached = imageLoader.memoryCache?.get(frontKey) != null
 
                 val secondKey = second?.let {
-                    coil.memory.MemoryCache.Key(com.lumina.cleaner.ui.deck.deckCardMemoryCacheKey(it.id))
+                    coil.memory.MemoryCache.Key(deckCardMemoryCacheKey(it, deckImageWidthPx))
                 }
                 val secondAlreadyCached = secondKey != null && imageLoader.memoryCache?.get(secondKey) != null
                 val secondTimeoutMs = if (second != null && !secondAlreadyCached) {
-                    val hasFastThumb = withContext(Dispatchers.IO) { checkFastThumbDiskHit(second) }
+                    val hasFastThumb = withContext(Dispatchers.IO) {
+                        hasFastThumbOnDisk(this@MainActivity, second, deckImageWidthPx)
+                    }
                     DeckIdleWorkPolicy.secondCardPrewarmTimeoutMs(
                         mode = mode,
                         sizeBytes = second.size,
@@ -1210,14 +1269,17 @@ class MainActivity : ComponentActivity() {
                         hasFastThumbOnDisk = hasFastThumb,
                         isVortexTransition = isVortexTransition
                     )
+                        .let { if (isVortexTransition) it else it.coerceAtMost(380L) }
                 } else 0L
 
                 val thirdKey = third?.let {
-                    coil.memory.MemoryCache.Key(com.lumina.cleaner.ui.deck.deckCardMemoryCacheKey(it.id))
+                    coil.memory.MemoryCache.Key(deckCardMemoryCacheKey(it, deckImageWidthPx))
                 }
                 val thirdAlreadyCached = thirdKey != null && imageLoader.memoryCache?.get(thirdKey) != null
                 val thirdTimeoutMs = if (third != null && !thirdAlreadyCached) {
-                    val hasFastThumb = withContext(Dispatchers.IO) { checkFastThumbDiskHit(third) }
+                    val hasFastThumb = withContext(Dispatchers.IO) {
+                        hasFastThumbOnDisk(this@MainActivity, third, deckImageWidthPx)
+                    }
                     DeckIdleWorkPolicy.thirdCardPrewarmTimeoutMs(
                         mode = mode,
                         sizeBytes = third.size,
@@ -1225,29 +1287,38 @@ class MainActivity : ComponentActivity() {
                         hasFastThumbOnDisk = hasFastThumb,
                         isVortexTransition = isVortexTransition
                     )
+                        .let { if (isVortexTransition) it else it.coerceAtMost(300L) }
                 } else 0L
 
-                // 全 5 种模式三层可见卡 (batch[0..2]) 同步并发预解码（超时仅止等、绝不强杀正在完成的解码）：
-                // 常规照片 ~45~80ms 即可在 195ms 漩涡吸入期内全部落盘，彻底根治任意模式互切时先黑卡再慢变模糊。
+                val frontTimeoutMs = if (isVortexTransition) {
+                    DeckIdleWorkPolicy.FRONT_PREWARM_TIMEOUT_MS
+                } else 520L
+
+                // 绑定至当前批次专属的可取消 Job：本批超时放行后允许后排卡继续解完，但一旦用户连按刷新立即取消腾空 2 路解码池
+                batchPrewarmJob?.cancel()
+                val batchJob = SupervisorJob()
+                batchPrewarmJob = batchJob
+                val prewarmScope = CoroutineScope(Dispatchers.IO + batchJob)
+
                 val frontTask = if (!frontAlreadyCached) {
-                    coroutineScope.launch(Dispatchers.IO) {
-                        imageLoader.execute(buildDeckCardImageRequest(this@MainActivity, front, deckTargetWidthPx))
+                    prewarmScope.launch {
+                        imageLoader.execute(buildDeckCardImageRequest(this@MainActivity, front, deckImageWidthPx))
                     }
                 } else null
                 val secondTask = if (second != null && secondTimeoutMs > 0L) {
-                    coroutineScope.launch(Dispatchers.IO) {
-                        imageLoader.execute(buildDeckCardImageRequest(this@MainActivity, second, deckTargetWidthPx))
+                    prewarmScope.launch {
+                        imageLoader.execute(buildDeckCardImageRequest(this@MainActivity, second, deckImageWidthPx))
                     }
                 } else null
                 val thirdTask = if (third != null && thirdTimeoutMs > 0L) {
-                    coroutineScope.launch(Dispatchers.IO) {
-                        imageLoader.execute(buildDeckCardImageRequest(this@MainActivity, third, deckTargetWidthPx))
+                    prewarmScope.launch {
+                        imageLoader.execute(buildDeckCardImageRequest(this@MainActivity, third, deckImageWidthPx))
                     }
                 } else null
 
                 coroutineScope {
                     val waitFront = frontTask?.let { task ->
-                        launch { withTimeoutOrNull(DeckIdleWorkPolicy.FRONT_PREWARM_TIMEOUT_MS) { task.join() } }
+                        launch { withTimeoutOrNull(frontTimeoutMs) { task.join() } }
                     }
                     val waitSecond = secondTask?.let { task ->
                         launch { withTimeoutOrNull(secondTimeoutMs) { task.join() } }
@@ -1261,38 +1332,138 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            val hasCandidatesForMode = withContext(Dispatchers.Default) {
-                when (mode) {
-                    SamplingMode.ALBUM_CLEANUP -> activePhotos.any { albumBucket == null || it.bucketName == albumBucket }
-                    SamplingMode.MONTH_CLEANUP -> monthBucket?.let { mb ->
-                        activePhotos.any {
-                            val t = if (it.dateTaken > 0) it.dateTaken else it.dateModified
-                            t in mb.startMillis until mb.endMillis
-                        }
-                    } ?: activePhotos.isNotEmpty()
-                    SamplingMode.TIME_CAPSULE -> activePhotos.any {
-                        val t = if (it.dateTaken > 0) it.dateTaken else it.dateModified
-                        t > 0L && (System.currentTimeMillis() - t) >= 30L * 24 * 3600 * 1000L
+            val revision = inventoryRevision
+            val cached = librarySnapshot?.takeIf { it.revision == revision }
+
+            // 极速冷启路径：直接复用 Room 活跃照片缓存秒起盘，彻底跳过阻塞式 MediaStore 全库扫描与写库
+            if (allowCachedFastStart && cached == null && hasPermission && !isPartialAccess) {
+                reviewCoalescer.flushNow()
+                photoWrites.awaitPendingWrites()
+                val fastLoaded = withContext(Dispatchers.IO) {
+                    val activeEntities = photoDao.getAllActivePhotosSync()
+                    if (!ColdStartLoadPolicy.canUseCachedFastStart(
+                            allowCachedFastStart = true,
+                            hasMemorySnapshot = false,
+                            cachedActivePhotoCount = activeEntities.size
+                        )
+                    ) {
+                        return@withContext null
                     }
-                    SamplingMode.RANDOM_WALK -> activePhotos.isNotEmpty()
-                    SamplingMode.LARGE_PHOTO_CLEANUP -> activePhotos.any { it.hasKnownFileSize }
+                    val activePhotos = ArrayList<PhotoItem>(activeEntities.size)
+                    val activeIds = HashSet<Long>(activeEntities.size * 2)
+                    val reviewStates = HashMap<Long, PhotoEntity>(activeEntities.size * 2)
+                    val hashMap = HashMap<Long, Long>(activeEntities.size / 4 + 16)
+                    for (entity in activeEntities) {
+                        activePhotos.add(entity.toPhotoItem())
+                        activeIds.add(entity.id)
+                        reviewStates[entity.id] = entity
+                        entity.dHash?.let { hashMap[entity.id] = it }
+                    }
+                    Triple(activePhotos to activeIds, reviewStates, hashMap)
+                }
+
+                if (fastLoaded != null) {
+                    val (activePhotos, activeIds) = fastLoaded.first
+                    val reviewStates = fastLoaded.second
+                    val dHashMap = fastLoaded.third
+                    val fastBatch = withContext(Dispatchers.Default) {
+                        samplingEngine.generateBatch(
+                            mode = mode,
+                            allPhotos = activePhotos,
+                            batchSize = batchSize,
+                            reviewStates = reviewStates,
+                            targetAlbumBucket = albumBucket,
+                            targetMonthBucket = monthBucket,
+                            dHashMap = dHashMap
+                        )
+                    }
+                    if (!ColdStartLoadPolicy.shouldFallbackToFullScan(fastBatch.size, DecodeState.PENDING)) {
+                        librarySnapshot = LibrarySnapshot(activePhotos, activeIds, revision)
+                        return BatchLoadResult(
+                            batch = fastBatch,
+                            inCooldown = false,
+                            activePhotos = activePhotos,
+                            dHashMap = dHashMap,
+                            usedCachedFastStart = true
+                        )
+                    }
                 }
             }
-            val inCooldown = batch.isEmpty() && hasCandidatesForMode
-            return Triple(batch, inCooldown, activePhotos to dHashMap)
+
+            val snapshot = if (forceBlockingScan || cached == null) {
+                val scanned = scanAndSyncLibrary(revision)
+                if (hasPermission && revision == inventoryRevision) {
+                    if (scanned != null) {
+                        librarySnapshot = scanned
+                        lastLibraryScanElapsedMs = SystemClock.elapsedRealtime()
+                        libraryReconciliationPending = false
+                    }
+                    scanned ?: cached
+                } else null
+            } else cached
+
+            if (snapshot == null || snapshot.photos.isEmpty()) {
+                return BatchLoadResult(
+                    batch = emptyList(),
+                    inCooldown = false,
+                    activePhotos = emptyList(),
+                    dHashMap = emptyMap(),
+                    usedCachedFastStart = false
+                )
+            }
+
+            val states = loadVisiblePhotoStates(snapshot.ids)
+            val result = withContext(Dispatchers.Default) {
+                val activePhotos = snapshot.activePhotos(states, excludedColdStartPhotoId)
+                val dHashMap = HashMap<Long, Long>()
+                for ((id, state) in states) {
+                    state.dHash?.let { dHashMap[id] = it }
+                }
+                val batch = samplingEngine.generateBatch(
+                    mode = mode,
+                    allPhotos = activePhotos,
+                    batchSize = batchSize,
+                    reviewStates = states,
+                    targetAlbumBucket = albumBucket,
+                    targetMonthBucket = monthBucket,
+                    dHashMap = dHashMap
+                ).map { states.getValue(it.id).applyDisplayMetadata(it) }
+                BatchLoadResult(
+                    batch = batch,
+                    inCooldown = batch.isEmpty() && hasModeCandidates(activePhotos),
+                    activePhotos = activePhotos,
+                    dHashMap = dHashMap,
+                    usedCachedFastStart = false
+                )
+            }
+
+            if (result.batch.isNotEmpty() && !loadCardsInDeck) {
+                prewarmVisibleCards(result.batch)
+            }
+
+            return result
         }
 
         // 重新加载批次：立即取消上一批次后台 IO 任务避免争抢 CPU/锁，再启用 AGSL 液态漩涡无缝换批
         fun reloadBatch(
             mode: SamplingMode,
             refreshLibrary: Boolean = false,
-            useVortex: Boolean = librarySnapshot != null && !isLoading
+            useVortex: Boolean = librarySnapshot != null && !isLoading,
+            allowCachedFastStart: Boolean = false,
+            excludedColdStartPhotoId: Long? = null
         ) {
             markDeckInteraction()
+            libraryReconciliationPending = shouldReconcileLibraryAfterSwap(
+                refreshRequested = refreshLibrary,
+                hasSuccessfulScan = lastLibraryScanElapsedMs > 0L,
+                pendingReconciliation = libraryReconciliationPending
+            )
             reloadBatchJob?.cancel()
+            batchPrewarmJob?.cancel()
             enrichBatchJob?.cancel()
             dHashIndexJob?.cancel()
             backgroundLibrarySyncJob?.cancel()
+            coldStartDeckLoad?.reconciliationStarted = true
             val batchSize = currentBatchSize
             val albumBucket = selectedAlbumBucket
             val monthBucket = selectedMonthBucket
@@ -1308,22 +1479,24 @@ class MainActivity : ComponentActivity() {
                         onStartHaptic = { HapticFeedback.tick(this@MainActivity) },
                         onEmergeHaptic = { HapticFeedback.click(this@MainActivity) },
                         prepareNextBatch = {
-                            val (batch, inCooldown, extras) = computeNextBatchFast(
+                            val result = computeNextBatchFast(
                                 mode = mode,
                                 batchSize = batchSize,
                                 albumBucket = albumBucket,
                                 monthBucket = monthBucket,
                                 forceBlockingScan = false,
-                                isVortexTransition = true
+                                isVortexTransition = true,
+                                allowCachedFastStart = false
                             )
-                            preparedBatch = batch
-                            preparedActive = extras.first
-                            preparedHashes = extras.second
+                            preparedBatch = result.batch
+                            preparedActive = result.activePhotos
+                            preparedHashes = result.dHashMap
                             return@runTransition {
-                                isBatchInCooldown = inCooldown
-                                sessionState = DeckSessionState.startBatch(batch)
+                                coldStartDeckLoad = null
+                                isBatchInCooldown = result.inCooldown
+                                sessionState = DeckSessionState.startBatch(result.batch)
                                 // 奇点同步切齐顶部模糊氛围背景（此时首图已驻留显存），与 295ms 漩涡旋展同拍渐显，彻底消除背景慢半拍
-                                batch.firstOrNull()?.let { newFront ->
+                                result.batch.firstOrNull()?.let { newFront ->
                                     lastAmbientSwitchMsRef[0] = 0L
                                     stableAmbientPhoto = newFront
                                 }
@@ -1333,51 +1506,81 @@ class MainActivity : ComponentActivity() {
                     )
 
                     launchBackgroundEnrichment(preparedBatch, preparedActive, preparedHashes)
-                    if (refreshLibrary) {
-                        syncLibrarySilentlyInBackground()
+                    if (libraryReconciliationPending) {
+                        // 等待连按刷新停手空闲 >= 1.2s 后再静默同步 MediaStore，彻底消除连按期间向写队列灌入全表事务
+                        waitForDeckIdle(1_200L)
+                        if (isActive && libraryReconciliationPending) {
+                            syncLibrarySilentlyInBackground(pruneUpcomingDeck = true)
+                        }
                     }
                 }
             } else {
-                // 首次冷启动建库路径：同样移除了 15 张串行 MotionPhotoParser 阻塞，提速 ~800ms
+                // 首次冷启动路径：优先走 Room 缓存秒起盘并后置 MediaStore 静默对账，shader 预热让位于首图解码
+                coldStartDeckLoad = null
                 isLoading = true
                 reloadBatchJob = coroutineScope.launch {
                     val cached = librarySnapshot
-                    var shaderWarmup: Job? = null
-                    if (cached == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        val density = resources.displayMetrics.density
-                        val app = applicationContext
-                        shaderWarmup = launch(Dispatchers.Default) {
-                            DeckShaderWarmup.prepare(app, density) { isActive }
-                        }
-                    }
-
-                    val (batch, inCooldown, extras) = computeNextBatchFast(
+                    val loadCardsInDeck = allowCachedFastStart || excludedColdStartPhotoId != null
+                    val result = computeNextBatchFast(
                         mode = mode,
                         batchSize = batchSize,
                         albumBucket = albumBucket,
                         monthBucket = monthBucket,
                         forceBlockingScan = refreshLibrary || cached == null,
-                        isVortexTransition = false
+                        isVortexTransition = false,
+                        allowCachedFastStart = allowCachedFastStart,
+                        loadCardsInDeck = loadCardsInDeck,
+                        excludedColdStartPhotoId = excludedColdStartPhotoId
                     )
-                    isBatchInCooldown = inCooldown
-                    sessionState = DeckSessionState.startBatch(batch)
-                    batch.firstOrNull()?.let { newFront ->
+                    val deckLoad = if (loadCardsInDeck && result.batch.isNotEmpty()) {
+                        ColdStartDeckLoad(result.batch, result.usedCachedFastStart)
+                    } else null
+                    coldStartDeckLoad = deckLoad
+                    isBatchInCooldown = result.inCooldown
+                    sessionState = DeckSessionState.startBatch(result.batch)
+                    if (deckLoad != null) {
+                        stableAmbientPhoto = null
+                        val frontState = ColdStartLoadPolicy.awaitFrontDecode(snapshotFlow { deckLoad.frontState })
+                        if (result.usedCachedFastStart && ColdStartLoadPolicy.shouldFallbackToFullScan(
+                                result.batch.size, frontState
+                            )
+                        ) return@launch
+                    }
+                    result.batch.firstOrNull()?.takeUnless { it.id in deckLoad?.placeholderIds.orEmpty() }?.let { newFront ->
                         lastAmbientSwitchMsRef[0] = 0L
                         stableAmbientPhoto = newFront
                     }
-                    shaderWarmup?.cancel()
                     isLoading = false
 
-                    launchBackgroundEnrichment(batch, extras.first, extras.second)
+                    launchBackgroundEnrichment(result.batch, result.activePhotos, result.dHashMap)
                 }
+            }
+        }
+
+        val startupLoad = coldStartDeckLoad
+        val showingStartupFront = startupLoad != null && !startupLoad.advancedPastFront &&
+            sessionState.currentPhoto?.id == startupLoad.frontId
+        LaunchedEffect(startupLoad, startupLoad?.frontState, showingStartupFront, isLoading) {
+            if (startupLoad == null || !startupLoad.usedCachedFastStart || startupLoad.reconciliationStarted) {
+                return@LaunchedEffect
+            }
+            if (showingStartupFront && startupLoad.frontState == DecodeState.FAILED) {
+                reloadBatch(
+                    currentMode, refreshLibrary = true, useVortex = false,
+                    excludedColdStartPhotoId = startupLoad.frontId
+                )
+            } else if (!isLoading && (!showingStartupFront || startupLoad.frontState == DecodeState.READY)) {
+                startupLoad.reconciliationStarted = true
+                syncLibrarySilentlyInBackground(pruneUpcomingDeck = true)
             }
         }
 
         var hasCompletedInitialLoad by remember { mutableStateOf(false) }
         LaunchedEffect(inventoryRevision) {
+            prewarmLargePhotoJob?.cancel()
             if (!hasCompletedInitialLoad) {
                 hasCompletedInitialLoad = true
-                reloadBatch(currentMode, refreshLibrary = true)
+                reloadBatch(currentMode, refreshLibrary = true, allowCachedFastStart = true)
             } else if (activeScreen == ActiveScreen.RECYCLE_BIN) {
                 // 在回收站彻底删除后，绝不在底层主舞台触发全屏 AGSL 漩涡或强制重组导致回收站页面闪动；
                 // 等待网格补位动效丝滑落定后，静默在 IO 线程刷新图库快照即可。
@@ -1386,68 +1589,72 @@ class MainActivity : ComponentActivity() {
             } else if (activeScreen == ActiveScreen.MAIN && sessionState.isBatchComplete) {
                 syncLibrarySilentlyInBackground()
             } else {
-                reloadBatch(currentMode, refreshLibrary = true, useVortex = false)
+                reloadBatch(currentMode, refreshLibrary = true, useVortex = false, allowCachedFastStart = false)
             }
         }
 
-        // 每进程冷启首屏落地后静默预热一次 AGSL 漩涡着色器管线（离屏 32×32 合成图，零 UI 阻塞），消除首次切模式同步编译卡顿
+        // 每进程冷启首屏落地后静默预热一次景深模糊与 AGSL 漩涡着色器管线（绝不抢占冷启前 100ms 首图解码）
         LaunchedEffect(isLoading) {
-            if (!isLoading && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (!isLoading) {
                 val app = applicationContext
+                val density = resources.displayMetrics.density
                 withContext(Dispatchers.Default) {
-                    delay(120L)
-                    DeckShaderWarmup.prepareVortexShader(app)
+                    delay(140L)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        DeckShaderWarmup.prepare(app, density) { isActive }
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        DeckShaderWarmup.prepareVortexShader(app)
+                    }
                 }
             }
         }
 
         // 展开模式菜单期间（手指正瞄准「大图专清」的 ~300-600ms 黄金窗口），静默串联预解码前 3 张最大体积未冷却照片进显存，
         // 确保冷启动切入「大图专清」时第 1 张清晰画面与第 2、3 张模糊景深卡同屏秒出、零黑卡过渡。
-        LaunchedEffect(showModeSelector, allLibraryPhotos, currentMode) {
-            if (!showModeSelector || currentMode == SamplingMode.LARGE_PHOTO_CLEANUP || allLibraryPhotos.isEmpty()) return@LaunchedEffect
-            val deckTargetWidthPx = (resources.displayMetrics.widthPixels - (48f * resources.displayMetrics.density).roundToInt())
-                .coerceAtLeast(360)
+        LaunchedEffect(showModeSelector, currentLibrarySnapshot, currentMode, deckImageWidthPx) {
+            val snapshot = currentLibrarySnapshot ?: return@LaunchedEffect
+            if (!showModeSelector || currentMode == SamplingMode.LARGE_PHOTO_CLEANUP || snapshot.photos.isEmpty()) return@LaunchedEffect
             val imageLoader = Coil.imageLoader(this@MainActivity)
             prewarmLargePhotoJob?.cancel()
             prewarmLargePhotoJob = coroutineScope.launch(Dispatchers.IO) {
-                val activeEntities = photoDao.getAllActivePhotosSync()
-                val activeIds = activeEntities.mapTo(HashSet(activeEntities.size)) { it.id }
-                val historyMap = activeEntities.associate { it.id to it.lastViewedAt }
-                val countMap = activeEntities.associate { it.id to it.viewCount }
-                val activePhotos = allLibraryPhotos.filter { it.id in activeIds }
+                val states = loadVisiblePhotoStates(snapshot.ids)
+                val activePhotos = snapshot.activePhotos(states)
                 val topCandidates = samplingEngine.generateBatch(
                     mode = SamplingMode.LARGE_PHOTO_CLEANUP,
                     allPhotos = activePhotos,
                     batchSize = DeckIdleWorkPolicy.MENU_LARGE_PREWARM_COUNT,
-                    viewHistoryMap = historyMap,
-                    viewCountMap = countMap
+                    reviewStates = states
                 )
                 if (topCandidates.isEmpty()) return@launch
-                withContext(Dispatchers.Main) {
+                val stillVisible = withContext(Dispatchers.Main) {
+                    if (!hasPermission || snapshot.revision != inventoryRevision) return@withContext false
                     prewarmLargePhotoIds = topCandidates.mapTo(HashSet(topCandidates.size)) { it.id }
+                    true
                 }
+                if (!stillVisible) return@launch
                 // 先并行为第 1、2 张大卡解码（精准契合 2 路解码池），再顺手预热第 3 张
                 val firstTwo = topCandidates.take(2).filter { candidate ->
-                    val key = coil.memory.MemoryCache.Key(com.lumina.cleaner.ui.deck.deckCardMemoryCacheKey(candidate.id))
-                    imageLoader.memoryCache?.get(key) == null
+                    val key = coil.memory.MemoryCache.Key(deckCardMemoryCacheKey(candidate, deckImageWidthPx))
+                    candidate.id !in coldStartDeckLoad?.prewarmingIds.orEmpty() && imageLoader.memoryCache?.get(key) == null
                 }
                 if (firstTwo.isNotEmpty()) {
                     coroutineScope {
                         firstTwo.forEach { candidate ->
                             launch(Dispatchers.IO) {
                                 imageLoader.execute(
-                                    buildDeckCardImageRequest(this@MainActivity, candidate, deckTargetWidthPx)
+                                    buildDeckCardImageRequest(this@MainActivity, candidate, deckImageWidthPx)
                                 )
                             }
                         }
                     }
                 }
                 val third = topCandidates.getOrNull(2)
-                if (isActive && third != null) {
-                    val key = coil.memory.MemoryCache.Key(com.lumina.cleaner.ui.deck.deckCardMemoryCacheKey(third.id))
+                if (isActive && third != null && third.id !in coldStartDeckLoad?.prewarmingIds.orEmpty()) {
+                    val key = coil.memory.MemoryCache.Key(deckCardMemoryCacheKey(third, deckImageWidthPx))
                     if (imageLoader.memoryCache?.get(key) == null) {
                         imageLoader.execute(
-                            buildDeckCardImageRequest(this@MainActivity, third, deckTargetWidthPx)
+                            buildDeckCardImageRequest(this@MainActivity, third, deckImageWidthPx)
                         )
                     }
                 }
@@ -1458,13 +1665,11 @@ class MainActivity : ComponentActivity() {
         // 绝不因 currentIndex 前进而中途打断正在进行的 BitmapFactory.decodeStream（彻底杜绝 InterruptedIOException 与重复解码），
         // 每次顺滑解完当前前瞻图入显存后再自动取最新索引推进，覆盖整批第 2~15 张零卡顿。
         val lookaheadBatchHeadId = sessionState.visibleDeck.firstOrNull()?.id
-        LaunchedEffect(lookaheadBatchHeadId, isLoading, activeScreen) {
+        LaunchedEffect(lookaheadBatchHeadId, isLoading, activeScreen, deckImageWidthPx) {
             if (isLoading || activeScreen != ActiveScreen.MAIN || lookaheadBatchHeadId == null) {
                 return@LaunchedEffect
             }
             val imageLoader = Coil.imageLoader(this@MainActivity)
-            val deckTargetWidthPx = (resources.displayMetrics.widthPixels - (48f * resources.displayMetrics.density).roundToInt())
-                .coerceAtLeast(360)
             snapshotFlow {
                 if (vortexState.isActive || sessionState.isBatchComplete) -1 else sessionState.currentIndex
             }
@@ -1477,10 +1682,12 @@ class MainActivity : ComponentActivity() {
                         deckSize = deck.size,
                         currentIndex = idx,
                         isCachedAt = { i ->
+                            // The first batch already has painters for the visible layers.
+                            val mountedInStartupDeck = coldStartDeckLoad != null && i <= idx + 3
                             val key = coil.memory.MemoryCache.Key(
-                                com.lumina.cleaner.ui.deck.deckCardMemoryCacheKey(deck[i].id)
+                                deckCardMemoryCacheKey(deck[i], deckImageWidthPx)
                             )
-                            imageLoader.memoryCache?.get(key) != null
+                            mountedInStartupDeck || imageLoader.memoryCache?.get(key) != null
                         }
                     )
                     if (targetIndices.isEmpty()) return@collect
@@ -1489,11 +1696,11 @@ class MainActivity : ComponentActivity() {
                             if (!isActive) break
                             val photo = deck[i]
                             val key = coil.memory.MemoryCache.Key(
-                                com.lumina.cleaner.ui.deck.deckCardMemoryCacheKey(photo.id)
+                                deckCardMemoryCacheKey(photo, deckImageWidthPx)
                             )
                             if (imageLoader.memoryCache?.get(key) == null) {
                                 imageLoader.execute(
-                                    buildDeckCardImageRequest(this@MainActivity, photo, deckTargetWidthPx)
+                                    buildDeckCardImageRequest(this@MainActivity, photo, deckImageWidthPx)
                                 )
                             }
                         }
@@ -1501,13 +1708,11 @@ class MainActivity : ComponentActivity() {
                 }
         }
 
-        // 首屏静置后温和单纤程预热「大图专清」重型 PNG 进私有极速缩略缓存 (deck_thumbs_v1)，
+        // 首屏静置后温和单纤程预热「大图专清」重型 PNG 进私有缩略缓存，
         // 严格受空闲门控约束：一旦用户开始快速连滑立即退让，绝不与滑卡争抢 CPU / IO。
-        LaunchedEffect(allLibraryPhotos, isLoading) {
+        LaunchedEffect(allLibraryPhotos, isLoading, deckImageWidthPx) {
             if (isLoading || allLibraryPhotos.isEmpty()) return@LaunchedEffect
             delay(900L)
-            val deckTargetWidthPx = (resources.displayMetrics.widthPixels - (48f * resources.displayMetrics.density).roundToInt())
-                .coerceAtLeast(360)
             val imageLoader = Coil.imageLoader(this@MainActivity)
             withContext(Dispatchers.IO) {
                 val topHeavy = allLibraryPhotos
@@ -1520,12 +1725,13 @@ class MainActivity : ComponentActivity() {
                     if (!isActive) break
                     waitForDeckIdle(DeckIdleWorkPolicy.HEAVY_PNG_PREWARM_IDLE_MS)
                     if (!isActive) break
+                    if (photo.id in coldStartDeckLoad?.prewarmingIds.orEmpty()) continue
                     val key = coil.memory.MemoryCache.Key(
-                        com.lumina.cleaner.ui.deck.deckCardMemoryCacheKey(photo.id)
+                        deckCardMemoryCacheKey(photo, deckImageWidthPx)
                     )
                     if (imageLoader.memoryCache?.get(key) == null) {
                         imageLoader.execute(
-                            buildDeckCardImageRequest(this@MainActivity, photo, deckTargetWidthPx)
+                            buildDeckCardImageRequest(this@MainActivity, photo, deckImageWidthPx)
                         )
                         delay(80L)
                     }
@@ -1619,8 +1825,9 @@ class MainActivity : ComponentActivity() {
                             } else null
                         }
                         val currentPhoto = sessionState.currentPhoto
-                        LaunchedEffect(currentPhoto?.id, vortexState.isActive) {
-                            if (currentPhoto != null && (!vortexState.isActive || stableAmbientPhoto == null)) {
+                        val startupPhotoUnavailable = currentPhoto != null && currentPhoto.id in startupLoad?.placeholderIds.orEmpty()
+                        LaunchedEffect(currentPhoto?.id, vortexState.isActive, startupPhotoUnavailable) {
+                            if (currentPhoto != null && !startupPhotoUnavailable && (!vortexState.isActive || stableAmbientPhoto == null)) {
                                 if (stableAmbientPhoto?.id == currentPhoto.id) {
                                     // 漩涡奇点阶段已同步切换完氛围图；旋展收束瞬间递增 1 次信号刷新顶栏液态玻璃采样即归零静息
                                     lastAmbientSwitchMsRef[0] = SystemClock.elapsedRealtime()
@@ -1651,10 +1858,6 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                             }
-                        }
-                        val auraTargetWidthPx = remember {
-                            (resources.displayMetrics.widthPixels - (48f * resources.displayMetrics.density).roundToInt())
-                                .coerceAtLeast(360)
                         }
                         Box(
                             modifier = Modifier
@@ -1692,8 +1895,9 @@ class MainActivity : ComponentActivity() {
                                             .fillMaxSize()
                                             .clipToBounds()
                                     ) {
-                                        val auraRequest = remember(photo.id, photo.uri, auraTargetWidthPx) {
-                                            buildDeckCardImageRequest(this@MainActivity, photo, auraTargetWidthPx)
+                                        val auraCacheKey = deckCardMemoryCacheKey(photo, deckImageWidthPx)
+                                        val auraRequest = remember(auraCacheKey) {
+                                            buildDeckCardImageRequest(this@MainActivity, photo, deckImageWidthPx)
                                         }
                                         AsyncImage(
                                             model = auraRequest,
@@ -1771,160 +1975,62 @@ class MainActivity : ComponentActivity() {
                                     Box(
                                         modifier = Modifier
                                             .fillMaxSize()
-                                            .liquidVortexEffect(vortexState, isDarkTheme),
+                                            .liquidVortexEffect(vortexState),
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        if (isLoading) {
-                                            Column(
-                                                horizontalAlignment = Alignment.CenterHorizontally,
-                                                verticalArrangement = Arrangement.Center
-                                            ) {
-                                                CircularProgressIndicator(
-                                                    color = MaterialTheme.colorScheme.primary,
-                                                    modifier = Modifier.size(36.dp),
-                                                    strokeWidth = 3.dp
-                                                )
-                                                Spacer(modifier = Modifier.height(16.dp))
-                                                Text(
-                                                    text = "正在唤醒相册记忆...",
-                                                    fontSize = 14.sp,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-                                        } else if (sessionState.isBatchComplete) {
-                                            LaunchedEffect(Unit) {
-                                                HapticFeedback.doublePulse(this@MainActivity)
-                                            }
-                                            // 批次完成结算卡片（点击开启新批次直接通过 AGSL 液态漩涡无转圈换入下一批）
-                                            Surface(
-                                                shape = RoundedCornerShape(24.dp),
-                                                color = MaterialTheme.colorScheme.surface,
-                                                shadowElevation = 8.dp,
-                                                modifier = Modifier.padding(28.dp)
-                                            ) {
-                                                Column(
-                                                    modifier = Modifier.padding(28.dp),
-                                                    horizontalAlignment = Alignment.CenterHorizontally
-                                                ) {
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.Celebration,
-                                                        contentDescription = "Celebration",
-                                                        tint = MaterialTheme.colorScheme.primary,
-                                                        modifier = Modifier.size(46.dp)
-                                                    )
-                                                    Spacer(modifier = Modifier.height(12.dp))
-                                                    Text("这一批已整理完毕", fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                                                    Spacer(modifier = Modifier.height(6.dp))
-                                                    Text(
-                                                        text = "回收站暂存 ${trashItems.size} 张待彻底清除",
-                                                        fontSize = 13.sp,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                    )
-                                                    Spacer(modifier = Modifier.height(20.dp))
-
-                                                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                                        Button(
-                                                            onClick = {
-                                                                reloadBatch(currentMode, refreshLibrary = false, useVortex = true)
-                                                            },
-                                                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                                                            shape = RoundedCornerShape(12.dp)
-                                                        ) {
-                                                            Text("开启新批次")
-                                                        }
-
-                                                        if (trashItems.isNotEmpty()) {
-                                                            Button(
-                                                                onClick = {
-                                                                    HapticFeedback.tick(this@MainActivity)
-                                                                    if (canDirectDeleteMedia()) {
-                                                                        showBatchEmptySheet = true
-                                                                    } else {
-                                                                        HapticFeedback.heavy(this@MainActivity)
-                                                                        requestSystemDelete(trashItems.map { Uri.parse(it.uriString) })
-                                                                    }
-                                                                },
-                                                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                                                                shape = RoundedCornerShape(12.dp)
-                                                            ) {
-                                                                Text("清空回收站")
-                                                            }
+                                        DeckDarkroomRevealBox(
+                                            revealed = !isLoading,
+                                            modifier = Modifier.fillMaxSize()
+                                        ) {
+                                            if (isLoading && startupLoad == null) {
+                                                // 加载态交由同层 DeckGlassLoadingOverlay 经 140ms 门控按需呈现
+                                            } else if (sessionState.isBatchComplete) {
+                                                LaunchedEffect(Unit) {
+                                                    HapticFeedback.doublePulse(this@MainActivity)
+                                                }
+                                                // 批次完成液态玻璃暗房结算卡片（点击开启新批次直接通过 AGSL 液态漩涡无转圈换入下一批）
+                                                DeckBatchCompleteCard(
+                                                    reviewedBatchCount = sessionState.initialBatchCount,
+                                                    trashedInBatchCount = sessionState.trashedInBatchCount,
+                                                    totalTrashCount = trashItems.size,
+                                                    totalTrashBytes = trashItems.sumOf { it.size },
+                                                    isDark = isDarkTheme,
+                                                    onStartNextBatch = {
+                                                        reloadBatch(currentMode, refreshLibrary = false, useVortex = true)
+                                                    },
+                                                    onEmptyTrash = {
+                                                        HapticFeedback.tick(this@MainActivity)
+                                                        if (canDirectDeleteMedia()) {
+                                                            showBatchEmptySheet = true
+                                                        } else {
+                                                            HapticFeedback.heavy(this@MainActivity)
+                                                            requestSystemDelete(trashItems.map { Uri.parse(it.uriString) })
                                                         }
                                                     }
-                                                }
-                                            }
-                                        } else if (sessionState.visibleDeck.isEmpty()) {
-                                            Surface(
-                                                shape = RoundedCornerShape(24.dp),
-                                                color = MaterialTheme.colorScheme.surface,
-                                                shadowElevation = 4.dp,
-                                                modifier = Modifier.padding(28.dp)
-                                            ) {
-                                                Column(
-                                                    modifier = Modifier.padding(28.dp),
-                                                    horizontalAlignment = Alignment.CenterHorizontally
-                                                ) {
-                                                    Icon(
-                                                        imageVector = if (isBatchInCooldown) Icons.Rounded.History else Icons.Rounded.CheckCircle,
-                                                        contentDescription = if (isBatchInCooldown) "Cooling" else "Empty",
-                                                        tint = MaterialTheme.colorScheme.primary,
-                                                        modifier = Modifier.size(46.dp)
-                                                    )
-                                                    Spacer(modifier = Modifier.height(12.dp))
-                                                    Text(
-                                                        text = if (isBatchInCooldown) "这批照片刚刚整理过" else "相册非常整洁",
-                                                        fontSize = 18.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = MaterialTheme.colorScheme.onSurface
-                                                    )
-                                                    Spacer(modifier = Modifier.height(6.dp))
-                                                    Text(
-                                                        text = if (isBatchInCooldown)
-                                                            "所有照片已妥善保留并进入阶梯冷却期，稍后会重新出现；你可以切换其他模式继续整理回忆"
-                                                        else
-                                                            "当前模式下暂无可整理的照片",
-                                                        fontSize = 13.sp,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                        lineHeight = 18.sp,
-                                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                                                    )
-                                                    Spacer(modifier = Modifier.height(20.dp))
-
-                                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                                        if (isBatchInCooldown) {
-                                                            Button(
-                                                                onClick = {
-                                                                    HapticFeedback.click(this@MainActivity)
-                                                                    showModeSelector = true
-                                                                },
-                                                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                                                                shape = RoundedCornerShape(12.dp)
-                                                            ) {
-                                                                Text("切换模式")
-                                                            }
-                                                        }
-                                                        Button(
-                                                            onClick = {
-                                                                reloadBatch(currentMode, refreshLibrary = true, useVortex = true)
-                                                            },
-                                                            colors = if (isBatchInCooldown)
-                                                                ButtonDefaults.buttonColors(
-                                                                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                                                                    contentColor = MaterialTheme.colorScheme.onSurface
-                                                                )
-                                                            else
-                                                                ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                                                            shape = RoundedCornerShape(12.dp)
-                                                        ) {
-                                                            Text("重新扫描")
-                                                        }
+                                                )
+                                            } else if (sessionState.visibleDeck.isEmpty()) {
+                                                DeckEmptyStatusCard(
+                                                    isBatchInCooldown = isBatchInCooldown,
+                                                    isDark = isDarkTheme,
+                                                    onSwitchMode = {
+                                                        HapticFeedback.click(this@MainActivity)
+                                                        showModeSelector = true
+                                                    },
+                                                    onRescan = {
+                                                        reloadBatch(currentMode, refreshLibrary = true, useVortex = true)
                                                     }
-                                                }
-                                            }
-                                        } else {
+                                                )
+                                            } else key(startupLoad) {
                                             CardStack(
                                                 photos = sessionState.visibleDeck,
                                                 currentIndex = sessionState.currentIndex,
+                                                gesturesEnabled = !isLoading,
+                                                startupPlaceholderIds = startupLoad?.placeholderIds.orEmpty(),
+                                                onPhotoLoad = startupLoad?.let { load ->
+                                                    { photoId, succeeded ->
+                                                        if (coldStartDeckLoad === load) load.recordResult(photoId, succeeded)
+                                                    }
+                                                },
                                                 showFileSize = currentMode == SamplingMode.LARGE_PHOTO_CLEANUP,
                                                 trashTargetInRootProvider = { trashTargetRef[0] },
                                                 trashPullState = trashPullState,
@@ -1935,22 +2041,44 @@ class MainActivity : ComponentActivity() {
                                                 ambientMotionSignal = { ambientCrossfadeProgress.value + ambientSyncNonce },
                                                 vortexBloomProgress = { vortexState.bloomProgress.value },
                                                 isVortexActive = vortexState.isActive,
+                                                completionCardPreview = { isTrashingLastPhoto, contentBlurModifier ->
+                                                    val currentLast = sessionState.currentPhoto
+                                                    val extraTrashCount = if (isTrashingLastPhoto && currentLast != null) 1 else 0
+                                                    val extraTrashBytes = if (isTrashingLastPhoto && currentLast != null) currentLast.size else 0L
+                                                    DeckBatchCompleteCard(
+                                                        reviewedBatchCount = sessionState.initialBatchCount,
+                                                        trashedInBatchCount = sessionState.trashedInBatchCount + extraTrashCount,
+                                                        totalTrashCount = trashItems.size + extraTrashCount,
+                                                        totalTrashBytes = trashItems.sumOf { it.size } + extraTrashBytes,
+                                                        isDark = isDarkTheme,
+                                                        onStartNextBatch = {},
+                                                        onEmptyTrash = {},
+                                                        horizontalPadding = 0.dp,
+                                                        contentModifier = contentBlurModifier
+                                                    )
+                                                },
                                                 onClickPhoto = { photo, bounds ->
-                                                    markDeckInteraction()
-                                                    HapticFeedback.click(this@MainActivity)
-                                                    viewingSourceBounds = bounds
-                                                    viewingZoomFocus = null
-                                                    viewingPhoto = photo
+                                                    if (photo.id !in startupLoad?.placeholderIds.orEmpty()) {
+                                                        markDeckInteraction()
+                                                        HapticFeedback.click(this@MainActivity)
+                                                        viewingSourceBounds = bounds
+                                                        viewingZoomFocus = null
+                                                        viewingPhoto = photo
+                                                    }
                                                 },
                                                 onDoubleClickPhoto = { photo, focus, bounds ->
-                                                    markDeckInteraction()
-                                                    HapticFeedback.click(this@MainActivity)
-                                                    viewingSourceBounds = bounds
-                                                    viewingZoomFocus = focus
-                                                    viewingPhoto = photo
+                                                    if (photo.id !in startupLoad?.placeholderIds.orEmpty()) {
+                                                        markDeckInteraction()
+                                                        HapticFeedback.click(this@MainActivity)
+                                                        viewingSourceBounds = bounds
+                                                        viewingZoomFocus = focus
+                                                        viewingPhoto = photo
+                                                    }
                                                 },
                                                 onSwipeLeft = { photo ->
                                                     markDeckInteraction()
+                                                    photoMutationEpoch.incrementAndGet()
+                                                    startupLoad?.markAdvanced(photo.id)
                                                     sessionState = sessionState.keepCurrent()
                                                     reviewCoalescer.recordReview(photo.id, System.currentTimeMillis())
                                                 },
@@ -1961,6 +2089,7 @@ class MainActivity : ComponentActivity() {
                                                 },
                                                 onSwipeUp = { photo ->
                                                     markDeckInteraction()
+                                                    startupLoad?.markAdvanced(photo.id)
                                                     sessionState = sessionState.trashPhoto(photo)
                                                     persistPhotoAction {
                                                         photoDatabase.withTransaction {
@@ -1978,14 +2107,15 @@ class MainActivity : ComponentActivity() {
                                                 }
                                             )
                                         }
-                                    }
+                                        }
 
-                                    // 漩涡高潮期浮现的极简液态水晶奇点光环（静止时自动不挂载，0 绘制开销）
-                                    LiquidVortexPortalRing(
-                                        state = vortexState,
-                                        accentColor = MaterialTheme.colorScheme.primary,
-                                        isDark = isDarkTheme
-                                    )
+                                        // 冷启动三层景深液态玻璃骨架（140ms 隐形门控；完成淡出后自动卸载，静置 0 帧）
+                                        DeckGlassLoadingOverlay(
+                                            isLoading = isLoading,
+                                            isDarkTheme = isDarkTheme,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    }
                                 }
 
                                 // 底部微留白，释放纯净全屏手势视野
@@ -1993,13 +2123,17 @@ class MainActivity : ComponentActivity() {
                             }
                         }
 
-                        // 第 1.5 层：居中悬浮真·液态玻璃微型进度胶囊与专清副标签（实时折射氛围流光，展开菜单时自然位于菜单下方）
-                        if (!isLoading && (selectedAlbumBucket != null || selectedMonthBucket != null || (sessionState.initialBatchCount > 0 && !sessionState.isBatchComplete))) {
+                        // 第 1.5 层：居中悬浮真·液态玻璃微型进度胶囊与专清副标签（末卡滑完切结算卡时柔顺淡隐，杜绝凭空消失）
+                        AnimatedVisibility(
+                            visible = !isLoading && (selectedAlbumBucket != null || selectedMonthBucket != null || (sessionState.initialBatchCount > 0 && !sessionState.isBatchComplete)),
+                            enter = fadeIn(animationSpec = tween(180)),
+                            exit = fadeOut(animationSpec = tween(160)),
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .stableStatusBarsPadding()
+                                .padding(top = 60.dp, start = 20.dp, end = 20.dp)
+                        ) {
                             Row(
-                                modifier = Modifier
-                                    .align(Alignment.TopCenter)
-                                    .stableStatusBarsPadding()
-                                    .padding(top = 60.dp, start = 20.dp, end = 20.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -2023,7 +2157,11 @@ class MainActivity : ComponentActivity() {
                                         )
                                     }
                                 }
-                                if (sessionState.initialBatchCount > 0 && !sessionState.isBatchComplete) {
+                                AnimatedVisibility(
+                                    visible = sessionState.initialBatchCount > 0 && !sessionState.isBatchComplete,
+                                    enter = fadeIn(animationSpec = tween(180)),
+                                    exit = fadeOut(animationSpec = tween(160))
+                                ) {
                                     LiquidGlassSurface(
                                         backdrop = backdropState,
                                         isDark = isDarkTheme,
@@ -2153,13 +2291,18 @@ class MainActivity : ComponentActivity() {
                                         coroutineScope.launch {
                                             refreshIconRotation.animateTo(
                                                 targetValue = refreshIconRotation.value + 360f,
-                                                animationSpec = tween(
-                                                    durationMillis = 460,
-                                                    easing = androidx.compose.animation.core.CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+                                                animationSpec = spring(
+                                                    dampingRatio = 0.84f,
+                                                    stiffness = 320f
                                                 )
                                             )
                                         }
-                                        reloadBatch(currentMode, refreshLibrary = true, useVortex = true)
+                                        val shouldSyncMediaStore = DeckIdleWorkPolicy.shouldRefreshLibraryOnManualTap(
+                                            nowElapsedMs = SystemClock.elapsedRealtime(),
+                                            lastLibraryScanElapsedMs = lastLibraryScanElapsedMs,
+                                            pendingReconciliation = libraryReconciliationPending
+                                        )
+                                        reloadBatch(currentMode, refreshLibrary = shouldSyncMediaStore, useVortex = true)
                                     },
                                     modifier = Modifier.size(40.dp)
                                 ) {
@@ -2273,7 +2416,7 @@ class MainActivity : ComponentActivity() {
                     reviewedSnapshot = totalReviewedCount
                     trashBytesSnapshot = trashTotalBytes
                     totalPhotosSnapshot = activeCountCache.getOrCompute(
-                        visibleIds = settingsVisibleIdsState.effectiveVisibleIds(librarySnapshotIds),
+                        visibleIds = settingsVisibleIdsState.effectiveVisibleIds(currentLibrarySnapshot?.ids.orEmpty()),
                         trashIds = trashPhotoIds
                     )
                 }
@@ -2534,28 +2677,23 @@ class MainActivity : ComponentActivity() {
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center
                 )
                 Spacer(modifier = Modifier.height(28.dp))
-                Button(
-                    onClick = onRequest,
-                    shape = RoundedCornerShape(18.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(52.dp)
-                ) {
-                    Text(
-                        text = "授予相册权限",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
+                SettingsGlassButton(
+                    text = "授予相册权限",
+                    isPrimary = true,
+                    isDark = isDark,
+                    height = 52.dp,
+                    cornerRadius = 18.dp,
+                    onClick = {
+                        HapticFeedback.click(this@MainActivity)
+                        onRequest()
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         }
     }
 
-    private fun scanMediaStoreFast(): List<PhotoItem> {
+    private fun scanMediaStoreFast(): List<PhotoItem>? {
         val list = mutableListOf<PhotoItem>()
         val projection = arrayOf(
             MediaStore.Images.Media._ID,
@@ -2570,13 +2708,14 @@ class MainActivity : ComponentActivity() {
         )
 
         val uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-        contentResolver.query(
+        val cursor = contentResolver.query(
             uri,
             projection,
             null,
             null,
             "${MediaStore.Images.Media.DATE_MODIFIED} DESC"
-        )?.use { cursor ->
+        ) ?: return null
+        cursor.use {
             val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
             val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
             val modCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)

@@ -70,6 +70,7 @@ internal fun SettingsGlassCard(
     isDark: Boolean,
     modifier: Modifier = Modifier,
     cornerRadius: Dp = 22.dp,
+    contentModifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
@@ -147,7 +148,7 @@ internal fun SettingsGlassCard(
                 }
             }
     ) {
-        Column(modifier = Modifier.fillMaxWidth(), content = content)
+        Column(modifier = Modifier.fillMaxWidth().then(contentModifier), content = content)
     }
 }
 
@@ -541,9 +542,11 @@ internal fun SettingsGlassButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     isDanger: Boolean = false,
-    leadingIcon: ImageVector? = null
+    leadingIcon: ImageVector? = null,
+    height: Dp = 46.dp,
+    cornerRadius: Dp = 16.dp
 ) {
-    val shape = remember { RoundedCornerShape(16.dp) }
+    val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
@@ -559,7 +562,7 @@ internal fun SettingsGlassButton(
 
     Box(
         modifier = modifier
-            .height(46.dp)
+            .height(height)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
@@ -568,7 +571,7 @@ internal fun SettingsGlassButton(
             .drawWithCache {
                 val w = size.width.coerceAtLeast(1f)
                 val h = size.height.coerceAtLeast(1f)
-                val r = 16.dp.toPx()
+                val r = cornerRadius.toPx()
                 val bgBrush = when {
                     isDanger -> Brush.linearGradient(
                         colors = listOf(Color(0xFFF25548), Color(0xFFD63228)),

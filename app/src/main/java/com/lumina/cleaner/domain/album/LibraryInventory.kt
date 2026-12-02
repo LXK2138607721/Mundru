@@ -14,6 +14,12 @@ import kotlinx.coroutines.flow.mapNotNull
 internal fun activeLibraryCount(visible: Set<Long>, trash: Collection<Long>): Int =
     visible.size - trash.count { it in visible } // local_trash.photoId is the primary key
 
+internal fun shouldReconcileLibraryAfterSwap(
+    refreshRequested: Boolean,
+    hasSuccessfulScan: Boolean,
+    pendingReconciliation: Boolean
+): Boolean = refreshRequested || !hasSuccessfulScan || pendingReconciliation
+
 /**
  * 常驻设置页统计可见 ID 会话解析器：
  * - 每次进入/离开设置页都会清除上一次访问的陈旧 [liveIds] 并递增 [visitToken]，拒绝过期协程回写；

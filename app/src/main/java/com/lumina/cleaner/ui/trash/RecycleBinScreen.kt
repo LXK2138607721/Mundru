@@ -80,14 +80,12 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
-import coil.request.Parameters
 import coil.size.Precision
 import coil.size.Scale
 import com.lumina.cleaner.core.database.LocalTrashEntity
 import com.lumina.cleaner.core.model.PhotoItem
 import com.lumina.cleaner.core.util.HapticFeedback
 import com.lumina.cleaner.core.util.formatFileSize
-import com.lumina.cleaner.ui.deck.enableFastThumbIfHeavy
 import com.lumina.cleaner.ui.glass.LiquidGlassSurface
 import com.lumina.cleaner.ui.glass.MundruBottomSheet
 import com.lumina.cleaner.ui.glass.liquidBackdropSource
@@ -363,24 +361,13 @@ fun RecycleBinScreen(
                     )
                     val uri = remember(item.uriString) { Uri.parse(item.uriString) }
                     var loadFailed by remember(item.uriString) { mutableStateOf(false) }
-                    val thumbRequest = remember(item.photoId, item.uriString, item.size) {
-                        val params = Parameters.Builder()
-                            .enableFastThumbIfHeavy(
-                                photoId = item.photoId,
-                                dateModified = item.deletedAt,
-                                sizeBytes = item.size,
-                                displayName = item.uriString,
-                                widthPx = 320,
-                                heightPx = 320
-                            )
-                            .build()
+                    val thumbRequest = remember(context, item) {
                         ImageRequest.Builder(context)
                             .data(uri)
                             .size(320, 320)
                             .scale(Scale.FILL)
                             .precision(Precision.INEXACT)
-                            .memoryCacheKey("trash_thumb_${item.photoId}")
-                            .parameters(params)
+                            .memoryCacheKey("trash_thumb_${item.uriString}_${item.deletedAt}_${item.size}")
                             .crossfade(false)
                             .build()
                     }

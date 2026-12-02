@@ -61,39 +61,32 @@ internal class ReviewWriteCoalescer(
     private var scheduledFlushJob: Job? = null
 
     fun recordReview(photoId: Long, viewedAt: Long) {
-        val batchToFlush: List<Pair<Long, Long>>?
         synchronized(lock) {
             pending.add(photoId to viewedAt)
+            scheduledFlushJob?.cancel()
             if (pending.size >= flushThreshold) {
-                scheduledFlushJob?.cancel()
                 scheduledFlushJob = null
-                batchToFlush = ArrayList(pending)
-                pending.clear()
+                enqueuePending()
             } else {
-                batchToFlush = null
-                scheduledFlushJob?.cancel()
                 scheduledFlushJob = scope.launch(delayDispatcher) {
                     delay(flushDelayMs)
                     flushNow()
                 }
             }
         }
-        if (batchToFlush != null) {
-            enqueueBatch(batchToFlush)
-        }
     }
 
     /** 同步抽取当前缓冲并立刻排入写队列（保证后续入队的回收/查询严格观测到之前的保留审阅） */
-    fun flushNow(): Job? {
-        val batchToFlush: List<Pair<Long, Long>> = synchronized(lock) {
-            scheduledFlushJob?.cancel()
-            scheduledFlushJob = null
-            if (pending.isEmpty()) return null
-            ArrayList(pending).also { pending.clear() }
-        }
-        return enqueueBatch(batchToFlush)
+    fun flushNow(): Job? = synchronized(lock) {
+        scheduledFlushJob?.cancel()
+        scheduledFlushJob = null
+        if (pending.isEmpty()) null else enqueuePending()
     }
 
-    private fun enqueueBatch(batch: List<Pair<Long, Long>>): Job =
-        writeQueue.enqueue { commitBatch(batch) }
+    // Call under lock so a concurrent flush cannot miss reviews that are still being enqueued.
+    private fun enqueuePending(): Job {
+        val batch = ArrayList(pending)
+        pending.clear()
+        return writeQueue.enqueue { commitBatch(batch) }
+    }
 }

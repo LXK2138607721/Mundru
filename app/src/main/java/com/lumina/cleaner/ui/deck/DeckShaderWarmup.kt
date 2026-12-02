@@ -63,7 +63,6 @@ internal object DeckShaderWarmup {
                         setFloatUniform("resolution", size.toFloat(), size.toFloat())
                         setFloatUniform("progress", 0.45f)
                         setFloatUniform("direction", 1f)
-                        setFloatUniform("isDark", 1f)
                     }
                     root.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "content"))
                     root.beginRecording().apply {
