@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -78,6 +77,7 @@ import com.lumina.cleaner.ui.glass.MundruBottomSheet
 import com.lumina.cleaner.ui.glass.liquidBackdropSource
 import com.lumina.cleaner.ui.glass.rememberLiquidBackdropState
 import com.lumina.cleaner.ui.theme.AppThemeMode
+import com.lumina.cleaner.ui.theme.stableStatusBarsPadding
 import java.text.NumberFormat
 import java.util.Locale
 import kotlinx.coroutines.delay
@@ -119,13 +119,15 @@ fun SettingsScreen(
     totalPhotos: Int,
     onShowTutorial: () -> Unit,
     onBack: () -> Unit,
-    isActive: Boolean = true
+    isActive: Boolean = true,
+    isTransitioning: Boolean = false
 ) {
     val context = LocalContext.current
     val scrollState = rememberScrollState()
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val settingsBackdrop = rememberLiquidBackdropState()
     var activeSheet by remember { mutableStateOf<SettingsSheet?>(null) }
+    var settingsGlassRefreshToken by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(isActive) {
         if (!isActive) {
@@ -134,6 +136,13 @@ fun SettingsScreen(
             if (scrollState.value > 0) {
                 scrollState.scrollTo(0)
             }
+            settingsBackdrop.releaseOffscreenCache()
+        }
+    }
+
+    LaunchedEffect(isActive, isTransitioning) {
+        if (isActive && !isTransitioning) {
+            settingsGlassRefreshToken += 1
         }
     }
 
@@ -159,16 +168,25 @@ fun SettingsScreen(
     val accentAmber = MaterialTheme.colorScheme.onSurface
     val accentNeutral = MaterialTheme.colorScheme.onSurfaceVariant
 
+    val settingsGlassCacheKey = remember(isDark, isActive, settingsGlassRefreshToken) {
+        Triple(isDark, isActive, settingsGlassRefreshToken)
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(bgColor)
     ) {
-        // 第 1 层：全屏滚动内容（始终启用实时玻璃背景采样，确保顶栏按钮从滑入首帧起即呈现真实液态玻璃色泽，零先暗后跳色）
+        // 第 1 层：全屏滚动内容（首帧采样 + 转场期暂停离屏重录 + 滚动期 120fps 实时折射，零先暗后跳色）
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .liquidBackdropSource(settingsBackdrop)
+                .liquidBackdropSource(
+                    state = settingsBackdrop,
+                    enabled = isActive || isTransitioning,
+                    pauseRecording = { isTransitioning },
+                    invalidationKey = settingsGlassCacheKey
+                )
                 .background(bgColor)
         ) {
             // 中性黑白影棚柔光环境底幕（严格裁剪在页面边界内，杜绝柔光圆在水平推拉转场时越界溢涂到主界面顶栏造成泛白变色）
@@ -209,7 +227,7 @@ fun SettingsScreen(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .statusBarsPadding()
+                    .stableStatusBarsPadding()
                     .navigationBarsPadding()
                     .verticalScroll(scrollState)
                     .padding(horizontal = 20.dp)
@@ -547,12 +565,12 @@ fun SettingsScreen(
             }
         }
 
-        // 第 2 层：极简顶部悬浮真·液态玻璃导航栏
+        // 第 2 层：极简顶部悬浮真·液态玻璃导航栏（顶部安全区与主舞台/回收站统一为 stableStatusBarsPadding）
         Row(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
-                .statusBarsPadding()
+                .stableStatusBarsPadding()
                 .padding(horizontal = 20.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
@@ -563,6 +581,9 @@ fun SettingsScreen(
                 cornerRadius = 21.dp,
                 blurRadius = 18.dp,
                 refractionStrengthDp = 12.dp,
+                staticBackdropCache = true,
+                backdropCacheKey = settingsGlassCacheKey,
+                liveBackdropUpdates = { isActive && !isTransitioning && scrollState.isScrollInProgress },
                 onClick = {
                     HapticFeedback.click(context)
                     onBack()
@@ -583,6 +604,9 @@ fun SettingsScreen(
                 cornerRadius = 21.dp,
                 blurRadius = 18.dp,
                 refractionStrengthDp = 12.dp,
+                staticBackdropCache = true,
+                backdropCacheKey = settingsGlassCacheKey,
+                liveBackdropUpdates = { isActive && !isTransitioning && scrollState.isScrollInProgress },
                 pressBounce = false
             ) {
                 Text(

@@ -42,6 +42,9 @@ import com.lumina.cleaner.core.model.MonthBucket
 import com.lumina.cleaner.core.util.HapticFeedback
 import com.lumina.cleaner.ui.glass.MundruBottomSheet
 
+private val MonthRowShape = RoundedCornerShape(16.dp)
+private val MonthIconShape = RoundedCornerShape(11.dp)
+
 /**
  * Mundru 月份专清选择抽屉 (MonthBottomSheet)
  * - 基于零窗口 IPC 的 120fps 页内 MundruBottomSheet；
@@ -56,6 +59,7 @@ fun MonthBottomSheet(
 ) {
     val context = LocalContext.current
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val onSurface = MaterialTheme.colorScheme.onSurface
 
     val rowBaseBg = if (isDark) Color.White.copy(alpha = 0.055f) else Color.Black.copy(alpha = 0.032f)
     val rowSelectedBg = if (isDark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.075f)
@@ -66,6 +70,14 @@ fun MonthBottomSheet(
             } else {
                 listOf(Color.White.copy(alpha = 0.90f), Color.Black.copy(alpha = 0.06f))
             }
+        )
+    }
+    val selectedRowBorderBrush = remember(isDark, onSurface) {
+        Brush.linearGradient(
+            listOf(
+                onSurface.copy(alpha = if (isDark) 0.34f else 0.22f),
+                onSurface.copy(alpha = if (isDark) 0.14f else 0.10f)
+            )
         )
     }
 
@@ -125,24 +137,16 @@ fun MonthBottomSheet(
                         val isSelected = selectedMonth != null &&
                             selectedMonth.year == monthBucket.year &&
                             selectedMonth.month == monthBucket.month
-                        val rowShape = RoundedCornerShape(16.dp)
 
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(rowShape)
+                                .clip(MonthRowShape)
                                 .background(if (isSelected) rowSelectedBg else rowBaseBg)
                                 .border(
                                     width = if (isSelected) 0.85.dp else 0.6.dp,
-                                    brush = if (isSelected) {
-                                        Brush.linearGradient(
-                                            listOf(
-                                                MaterialTheme.colorScheme.onSurface.copy(alpha = if (isDark) 0.34f else 0.22f),
-                                                MaterialTheme.colorScheme.onSurface.copy(alpha = if (isDark) 0.14f else 0.10f)
-                                            )
-                                        )
-                                    } else rowBorderBrush,
-                                    shape = rowShape
+                                    brush = if (isSelected) selectedRowBorderBrush else rowBorderBrush,
+                                    shape = MonthRowShape
                                 )
                                 .clickable {
                                     HapticFeedback.click(context)
@@ -152,7 +156,7 @@ fun MonthBottomSheet(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Surface(
-                                shape = RoundedCornerShape(11.dp),
+                                shape = MonthIconShape,
                                 color = if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.05f),
                                 modifier = Modifier.size(40.dp)
                             ) {

@@ -39,6 +39,12 @@ data class DeckSessionState(
         return copy(currentIndex = currentIndex + 1)
     }
 
+    /** 仅当当前顶卡严格匹配 [photoId] 时推进，防止过期回调导致连跳两张 */
+    fun keepPhoto(photoId: Long): DeckSessionState {
+        if (currentPhoto?.id != photoId) return this
+        return keepCurrent()
+    }
+
     /**
      * 上滑将指定照片（默认当前照片）移入本地回收站：
      * 立即从可见牌堆中移除该照片，使其彻底脱离右滑回看历史。
@@ -63,6 +69,12 @@ data class DeckSessionState(
     fun returnToPrevious(): DeckSessionState {
         if (currentIndex <= 0) return this
         return copy(currentIndex = currentIndex - 1)
+    }
+
+    /** 仅当当前顶卡严格匹配 [photoId] 时返回上一张，保持幂等防重复回退 */
+    fun returnToPreviousFrom(photoId: Long): DeckSessionState {
+        if (currentPhoto?.id != photoId) return this
+        return returnToPrevious()
     }
 
     /** 后台异步补齐实况/HDR 元数据时原地静默刷新对应照片，绝不干扰当前索引或活跃手势 */

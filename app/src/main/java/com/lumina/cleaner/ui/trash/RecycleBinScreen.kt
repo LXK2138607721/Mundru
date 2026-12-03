@@ -5,7 +5,6 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -100,6 +99,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+private val TrashTileShape = RoundedCornerShape(12.dp)
+
 private enum class RecycleBinConfirmAction {
     RESTORE,
     DELETE
@@ -135,6 +136,7 @@ fun RecycleBinScreen(
     onBack: () -> Unit,
     onResolvePhotoItem: (suspend (Long) -> PhotoItem?)? = null,
     isActive: Boolean = true,
+    isTransitioning: Boolean = false,
     canDirectDelete: Boolean = false
 ) {
     val context = LocalContext.current
@@ -151,7 +153,10 @@ fun RecycleBinScreen(
         if (optimisticallyRemovedIds.isEmpty()) trashItems
         else trashItems.filterNot { it.photoId in optimisticallyRemovedIds }
     }
-    val reflowMotionSignal = remember { Animatable(0f) }
+    var isReflowing by remember { mutableStateOf(false) }
+    var binGlassRefreshToken by remember { mutableIntStateOf(0) }
+    var visibleThumbLoadCount by remember { mutableIntStateOf(0) }
+    val reflowSettleJobRef = remember { arrayOfNulls<Job>(1) }
 
     // 桌面卸载级屏幕空间坐标追踪器（100% 免疫首行删除与滚动夹紧导致的动画丢失）
     val gridContainerCoordsRef = remember { arrayOfNulls<LayoutCoordinates>(1) }
@@ -165,13 +170,14 @@ fun RecycleBinScreen(
     var removedBeforeMap by remember { mutableStateOf<Map<Long, Int>>(emptyMap()) }
     val lastObservedDbIdsRef = remember { arrayOf<List<Long>>(emptyList()) }
 
-    fun pulseGlassReflow(durationMs: Int = 780) {
-        coroutineScope.launch {
-            reflowMotionSignal.snapTo(0f)
-            reflowMotionSignal.animateTo(
-                targetValue = 1f,
-                animationSpec = tween(durationMillis = durationMs, easing = FastOutSlowInEasing)
-            )
+    // 补位级联动画期间暂停全屏离屏玻璃重录，动画落定瞬间仅刷新 1 帧，消除 840ms 120fps 全屏重录 GPU 尖峰
+    fun scheduleGlassReflowSettle(durationMs: Long = 520L) {
+        isReflowing = true
+        reflowSettleJobRef[0]?.cancel()
+        reflowSettleJobRef[0] = coroutineScope.launch {
+            delay(durationMs)
+            isReflowing = false
+            binGlassRefreshToken += 1
         }
     }
 
@@ -200,7 +206,7 @@ fun RecycleBinScreen(
         if (hideOptimistically) {
             optimisticallyRemovedIds = optimisticallyRemovedIds + targetIds
         }
-        pulseGlassReflow(durationMs = 780)
+        scheduleGlassReflowSettle(durationMs = 520L)
     }
 
     LaunchedEffect(trashItems) {
@@ -214,7 +220,7 @@ fun RecycleBinScreen(
                 removedBeforeMap = RecycleBinReflowPlanner.countRemovedBeforeEachSurvivor(prevDbIds, newlyRemovedFromDb)
                 genShiftCounter[0] = 0
                 reflowGen += 1
-                pulseGlassReflow(durationMs = 780)
+                scheduleGlassReflowSettle(durationMs = 520L)
             }
         }
         lastObservedDbIdsRef[0] = trashItems.map { it.photoId }
@@ -245,26 +251,49 @@ fun RecycleBinScreen(
             previewPhoto = null
             selectedIds = emptySet()
             exitingActions = emptyMap()
+            isReflowing = false
+            reflowSettleJobRef[0]?.cancel()
+            reflowSettleJobRef[0] = null
             delay(310L)
             if (gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 0) {
                 gridState.scrollToItem(0)
             }
+            binBackdrop.releaseOffscreenCache()
+        }
+    }
+
+    LaunchedEffect(isActive, isTransitioning) {
+        if (isActive && !isTransitioning) {
+            binGlassRefreshToken += 1
+        }
+    }
+
+    LaunchedEffect(visibleThumbLoadCount, isActive, isTransitioning) {
+        if (isActive && !isTransitioning && visibleThumbLoadCount > 0) {
+            delay(90L)
+            binGlassRefreshToken += 1
         }
     }
 
     DisposableEffect(binBackdrop, gridState) {
         binBackdrop.bindMotionSignal {
             gridState.firstVisibleItemIndex * 1000f +
-                gridState.firstVisibleItemScrollOffset.toFloat() +
-                reflowMotionSignal.value * 10f
+                gridState.firstVisibleItemScrollOffset.toFloat()
         }
-        onDispose { binBackdrop.bindMotionSignal(null) }
+        onDispose {
+            reflowSettleJobRef[0]?.cancel()
+            reflowSettleJobRef[0] = null
+            binBackdrop.bindMotionSignal(null)
+        }
     }
 
     BackHandler(enabled = isActive, onBack = onBack)
 
     val totalBytes = remember(displayItems) { displayItems.sumOf { it.size } }
     val formattedSize = remember(totalBytes) { formatFileSize(totalBytes) }
+    val binGlassCacheKey = remember(isDark, displayItems.size, binGlassRefreshToken) {
+        Triple(isDark, displayItems.size, binGlassRefreshToken)
+    }
     val gridSpacingPx = with(density) { 6.dp.toPx() }
     val reflowSpring = remember {
         spring<Float>(
@@ -284,7 +313,12 @@ fun RecycleBinScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .liquidBackdropSource(binBackdrop)
+                .liquidBackdropSource(
+                    state = binBackdrop,
+                    enabled = isActive || isTransitioning,
+                    pauseRecording = { isTransitioning || (isReflowing && !gridState.isScrollInProgress) },
+                    invalidationKey = binGlassCacheKey
+                )
                 .background(MaterialTheme.colorScheme.background)
                 .onGloballyPositioned { coords ->
                     gridContainerCoordsRef[0] = coords
@@ -322,42 +356,19 @@ fun RecycleBinScreen(
                         }
                     }
 
-                    val exitScaleState = animateFloatAsState(
-                        targetValue = when (exitingAction) {
-                            RecycleBinConfirmAction.DELETE -> 0.70f
-                            RecycleBinConfirmAction.RESTORE -> 0.78f
-                            null -> if (isSelected) 0.94f else 1f
-                        },
-                        animationSpec = if (isExiting) {
-                            tween(
-                                durationMillis = 155,
-                                easing = CubicBezierEasing(0.32f, 0f, 0.67f, 0f)
-                            )
-                        } else {
-                            spring(dampingRatio = 0.74f, stiffness = 480f)
-                        },
-                        label = "trash_tile_scale"
+                    var lastExitingAction by remember(item.photoId) { mutableStateOf<RecycleBinConfirmAction?>(null) }
+                    if (exitingAction != null) {
+                        lastExitingAction = exitingAction
+                    }
+                    val selectScaleState = animateFloatAsState(
+                        targetValue = if (isSelected && !isExiting) 0.94f else 1f,
+                        animationSpec = spring(dampingRatio = 0.74f, stiffness = 480f),
+                        label = "trash_tile_select_scale"
                     )
-                    val exitAlphaState = animateFloatAsState(
-                        targetValue = if (isExiting) 0f else 1f,
-                        animationSpec = tween(
-                            durationMillis = if (isExiting) 145 else 180,
-                            easing = FastOutSlowInEasing
-                        ),
-                        label = "trash_tile_alpha"
-                    )
-                    val exitLiftState = animateFloatAsState(
-                        targetValue = if (exitingAction == RecycleBinConfirmAction.RESTORE) -24f else 0f,
-                        animationSpec = tween(
-                            durationMillis = 155,
-                            easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
-                        ),
-                        label = "trash_tile_lift"
-                    )
-                    val exitTiltState = animateFloatAsState(
-                        targetValue = if (exitingAction == RecycleBinConfirmAction.DELETE) -2.4f else 0f,
+                    val exitProgressState = animateFloatAsState(
+                        targetValue = if (isExiting) 1f else 0f,
                         animationSpec = tween(durationMillis = 155, easing = FastOutSlowInEasing),
-                        label = "trash_tile_tilt"
+                        label = "trash_tile_exit"
                     )
                     val uri = remember(item.uriString) { Uri.parse(item.uriString) }
                     var loadFailed by remember(item.uriString) { mutableStateOf(false) }
@@ -371,7 +382,6 @@ fun RecycleBinScreen(
                             .crossfade(false)
                             .build()
                     }
-                    val tileShape = remember { RoundedCornerShape(12.dp) }
 
                     Box(
                         modifier = Modifier
@@ -447,21 +457,32 @@ fun RecycleBinScreen(
                                 } else {
                                     1f
                                 }
-                                val s = exitScaleState.value * airScale
+                                val ep = exitProgressState.value.coerceIn(0f, 1f)
+                                val exitEaseIn = ep * ep
+                                val exitEaseOut = 1f - (1f - ep) * (1f - ep)
+                                val exitScale = when (lastExitingAction) {
+                                    RecycleBinConfirmAction.DELETE -> 1f - 0.30f * exitEaseIn
+                                    RecycleBinConfirmAction.RESTORE -> 1f - 0.22f * exitEaseIn
+                                    null -> 1f
+                                }
+                                val exitAlpha = 1f - (ep / 0.94f).coerceIn(0f, 1f)
+                                val exitLiftDp = if (lastExitingAction == RecycleBinConfirmAction.RESTORE) -24f * exitEaseOut else 0f
+                                val exitTiltDeg = if (lastExitingAction == RecycleBinConfirmAction.DELETE) -2.4f * ep else 0f
+                                val s = selectScaleState.value * exitScale * airScale
                                 scaleX = s
                                 scaleY = s
-                                alpha = exitAlphaState.value * enterAlpha
+                                alpha = exitAlpha * enterAlpha
                                 translationX = reflowX
-                                translationY = reflowY + exitLiftState.value * this.density
-                                rotationZ = exitTiltState.value
+                                translationY = reflowY + exitLiftDp * this.density
+                                rotationZ = exitTiltDeg
                             }
-                            .clip(tileShape)
+                            .clip(TrashTileShape)
                             .then(
                                 if (isSelected && !isExiting) {
                                     Modifier.border(
                                         width = 2.dp,
                                         color = MaterialTheme.colorScheme.primary,
-                                        shape = tileShape
+                                        shape = TrashTileShape
                                     )
                                 } else Modifier
                             )
@@ -485,6 +506,12 @@ fun RecycleBinScreen(
                                 model = thumbRequest,
                                 contentDescription = null,
                                 contentScale = ContentScale.Crop,
+                                onSuccess = { state ->
+                                    (state.result.drawable as? android.graphics.drawable.Animatable)?.stop()
+                                    if (index < 15) {
+                                        visibleThumbLoadCount += 1
+                                    }
+                                },
                                 onError = { loadFailed = true },
                                 modifier = Modifier.fillMaxSize()
                             )
@@ -611,6 +638,9 @@ fun RecycleBinScreen(
                 cornerRadius = 21.dp,
                 blurRadius = 18.dp,
                 refractionStrengthDp = 12.dp,
+                staticBackdropCache = true,
+                backdropCacheKey = binGlassCacheKey,
+                liveBackdropUpdates = { isActive && !isTransitioning && gridState.isScrollInProgress },
                 onClick = {
                     HapticFeedback.click(context)
                     onBack()
@@ -631,6 +661,9 @@ fun RecycleBinScreen(
                 cornerRadius = 22.dp,
                 blurRadius = 18.dp,
                 refractionStrengthDp = 12.dp,
+                staticBackdropCache = true,
+                backdropCacheKey = binGlassCacheKey,
+                liveBackdropUpdates = { isActive && !isTransitioning && gridState.isScrollInProgress },
                 pressBounce = false,
                 modifier = Modifier.padding(horizontal = 10.dp)
             ) {
@@ -666,6 +699,9 @@ fun RecycleBinScreen(
                 cornerRadius = 21.dp,
                 blurRadius = 18.dp,
                 refractionStrengthDp = 12.dp,
+                staticBackdropCache = true,
+                backdropCacheKey = binGlassCacheKey,
+                liveBackdropUpdates = { isActive && !isTransitioning && gridState.isScrollInProgress },
                 onClick = {
                     HapticFeedback.click(context)
                     selectedIds = if (selectedIds.size == displayItems.size) {
@@ -685,7 +721,7 @@ fun RecycleBinScreen(
             }
         }
 
-        // 第 3 层：底部悬浮真·液态玻璃操作浮岛（滚过与补位时实时弯曲折射下方画作，清空时平滑滑出零闪动）
+        // 第 3 层：底部悬浮真·液态玻璃操作浮岛（滚过时 120fps 实时折射，转场与补位期复用预烘焙纹理，清空时平滑滑出零闪动）
         AnimatedVisibility(
             visible = displayItems.isNotEmpty(),
             enter = slideInVertically(
@@ -710,6 +746,9 @@ fun RecycleBinScreen(
                 refractionStrengthDp = 14.dp,
                 tintColor = if (isDark) Color(0x78181A22) else Color(0x9CFFFFFF),
                 elevation = if (isDark) 12.dp else 14.dp,
+                staticBackdropCache = true,
+                backdropCacheKey = binGlassCacheKey,
+                liveBackdropUpdates = { isActive && !isTransitioning && gridState.isScrollInProgress },
                 pressBounce = false,
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -776,7 +815,7 @@ fun RecycleBinScreen(
                                 HapticFeedback.click(context)
                                 selectedIds = emptySet()
                                 exitingActions = exitingActions + targetIds.associateWith { RecycleBinConfirmAction.RESTORE }
-                                pulseGlassReflow(durationMs = 820)
+                                scheduleGlassReflowSettle(durationMs = 660L)
                                 coroutineScope.launch {
                                     // 第 1 拍轻盈上浮缩散 140ms 后立即冻结视口快照并启动第 2 拍 14ms 多米诺桌面级自动补位
                                     delay(140L)
@@ -790,7 +829,7 @@ fun RecycleBinScreen(
                                 if (canDirectDelete) {
                                     selectedIds = emptySet()
                                     exitingActions = exitingActions + targetIds.associateWith { RecycleBinConfirmAction.DELETE }
-                                    pulseGlassReflow(durationMs = 840)
+                                    scheduleGlassReflowSettle(durationMs = 660L)
                                     // 立即在 MainActivity 作用域启动后台 IO 预检与静默删图预构建，
                                     // 并在 640ms（整套两拍级联补位 100% 丝滑落定后）才触发静默系统放行，零白洞、零抢焦截断
                                     onPermanentDelete(targetUris, 640L) { deletedUriSet ->
@@ -810,7 +849,7 @@ fun RecycleBinScreen(
                                         exitingActions = exitingActions - targetIdSet
                                     }
                                 } else {
-                                    pulseGlassReflow(durationMs = 760)
+                                    scheduleGlassReflowSettle(durationMs = 620L)
                                     onPermanentDelete(targetUris, 0L) { }
                                 }
                             }

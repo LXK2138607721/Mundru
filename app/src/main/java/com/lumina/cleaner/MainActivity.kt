@@ -63,6 +63,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -174,9 +175,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicInteger
 
 private const val PENDING_DELETE_URIS = "mundru_pending_delete_uris"
@@ -870,12 +873,9 @@ class MainActivity : ComponentActivity() {
         val trashPhotoIds = remember(trashItems) { trashItems.map { it.photoId } }
         val trashTotalBytes = remember(trashItems) { trashItems.sumOf { it.size } }
 
-        // 图集专清弹层状态（随相册内存快照即时预聚合，< 1ms，点开零扫库卡顿）
+        // 图集专清弹层状态（点击「图集专清」时在后台线程聚合，不在主界面组合期同步遍历全库）
         var showAlbumSheet by remember { mutableStateOf(false) }
         var availableAlbums by remember { mutableStateOf<List<AlbumInfo>>(emptyList()) }
-        val cachedAlbums = remember(allLibraryPhotos) {
-            AlbumManager.buildAlbumsFromPhotos(allLibraryPhotos)
-        }
 
         // 模式选择液态玻璃弹层状态
         var showModeSelector by remember { mutableStateOf(false) }
@@ -888,13 +888,10 @@ class MainActivity : ComponentActivity() {
         var stableAmbientPhoto by remember { mutableStateOf<PhotoItem?>(null) }
         val lastAmbientSwitchMsRef = remember { longArrayOf(0L) }
 
-        // 月份选择弹层状态（整型键预聚合，< 1ms）
+        // 月份选择弹层状态（点击「月份专清」时在后台线程聚合，不在主界面组合期同步遍历全库）
         var showMonthSheet by remember { mutableStateOf(false) }
         var showBatchEmptySheet by remember { mutableStateOf(false) }
         var availableMonths by remember { mutableStateOf<List<MonthBucket>>(emptyList()) }
-        val cachedMonths = remember(allLibraryPhotos) {
-            samplingEngine.extractMonthBuckets(allLibraryPhotos)
-        }
 
         // 统计数据状态
         var totalReviewedCount by remember { mutableLongStateOf(0L) }
@@ -1495,7 +1492,7 @@ class MainActivity : ComponentActivity() {
                                 coldStartDeckLoad = null
                                 isBatchInCooldown = result.inCooldown
                                 sessionState = DeckSessionState.startBatch(result.batch)
-                                // 奇点同步切齐顶部模糊氛围背景（此时首图已驻留显存），与 295ms 漩涡旋展同拍渐显，彻底消除背景慢半拍
+                                // 奇点同步切齐顶部氛围背景（此时 isAmbientAnimatingState 保持 false，零顶栏 5 枚液态玻璃 120fps 实时重绘）
                                 result.batch.firstOrNull()?.let { newFront ->
                                     lastAmbientSwitchMsRef[0] = 0L
                                     stableAmbientPhoto = newFront
@@ -1570,8 +1567,14 @@ class MainActivity : ComponentActivity() {
                     excludedColdStartPhotoId = startupLoad.frontId
                 )
             } else if (!isLoading && (!showingStartupFront || startupLoad.frontState == DecodeState.READY)) {
-                startupLoad.reconciliationStarted = true
-                syncLibrarySilentlyInBackground(pruneUpcomingDeck = true)
+                withTimeoutOrNull(600L) {
+                    snapshotFlow { startupLoad.placeholderIds.isEmpty() }.first { it }
+                }
+                waitForDeckIdle(900L)
+                if (isActive && coldStartDeckLoad === startupLoad && !startupLoad.reconciliationStarted) {
+                    startupLoad.reconciliationStarted = true
+                    syncLibrarySilentlyInBackground(pruneUpcomingDeck = true)
+                }
             }
         }
 
@@ -1682,8 +1685,8 @@ class MainActivity : ComponentActivity() {
                         deckSize = deck.size,
                         currentIndex = idx,
                         isCachedAt = { i ->
-                            // The first batch already has painters for the visible layers.
-                            val mountedInStartupDeck = coldStartDeckLoad != null && i <= idx + 3
+                            // 仅跳过仍在占位期且正由冷启卡堆自行挂载解码的卡片，首 3 张解完后立即恢复全批前瞻预解码
+                            val mountedInStartupDeck = deck[i].id in coldStartDeckLoad?.placeholderIds.orEmpty()
                             val key = coil.memory.MemoryCache.Key(
                                 deckCardMemoryCacheKey(deck[i], deckImageWidthPx)
                             )
@@ -1725,6 +1728,7 @@ class MainActivity : ComponentActivity() {
                     if (!isActive) break
                     waitForDeckIdle(DeckIdleWorkPolicy.HEAVY_PNG_PREWARM_IDLE_MS)
                     if (!isActive) break
+                    if (vortexState.isActive) continue
                     if (photo.id in coldStartDeckLoad?.prewarmingIds.orEmpty()) continue
                     val key = coil.memory.MemoryCache.Key(
                         deckCardMemoryCacheKey(photo, deckImageWidthPx)
@@ -1778,18 +1782,32 @@ class MainActivity : ComponentActivity() {
             animationSpec = tween(durationMillis = 290, easing = navEase),
             label = "bin_slide"
         )
+        val isSettingsTransitioning by remember {
+            derivedStateOf { settingsSlideState.value in 0.001f..0.999f }
+        }
+        val isBinTransitioning by remember {
+            derivedStateOf { binSlideState.value in 0.001f..0.999f }
+        }
+        val isPageTransitioning by remember {
+            derivedStateOf { isSettingsTransitioning || isBinTransitioning }
+        }
+        val isMainCovered by remember {
+            derivedStateOf { settingsSlideState.value >= 0.999f || binSlideState.value >= 0.999f }
+        }
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.background)
         ) {
-            // 常驻底层：主舞台（静止时 0 帧，进出全程纯 GPU 位移零重组、0 变色；被覆盖时屏蔽底层语义防误触读屏）
+            // 常驻底层：主舞台（保持挂载不卸载、进出全程纯 GPU 位移零重组；被全屏覆盖时在绘制层置 alpha=0 跳过后台空绘并屏蔽读屏语义）
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
+                        val covered = settingsSlideState.value >= 0.999f || binSlideState.value >= 0.999f
                         translationX = size.width * mainParallaxState.value
+                        alpha = if (covered) 0f else 1f
                     }
                     .then(
                         if (activeScreen != ActiveScreen.MAIN) {
@@ -1859,21 +1877,45 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
+                        val mainGlassCacheKey = remember(
+                            isDarkTheme,
+                            ambientSyncNonce,
+                            trashImpactTrigger,
+                            isLoading,
+                            sessionState.isBatchComplete,
+                            showModeSelector
+                        ) {
+                            listOf(
+                                isDarkTheme,
+                                ambientSyncNonce,
+                                trashImpactTrigger,
+                                isLoading,
+                                sessionState.isBatchComplete,
+                                showModeSelector
+                            )
+                        }
+                        val mainLiveBackdropUpdates: () -> Boolean = {
+                            !isPageTransitioning &&
+                                !isMainCovered &&
+                                !vortexState.isActive &&
+                                (isAmbientAnimatingState.value || trashPullState.floatValue > 0.005f)
+                        }
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .liquidBackdropSource(
                                     state = backdropState,
-                                    enabled = !vortexState.isActive,
+                                    enabled = !vortexState.isActive && !isMainCovered,
                                     pauseRecording = {
-                                        DeckIdleWorkPolicy.shouldPauseBackdropRecording(
+                                        isPageTransitioning || DeckIdleWorkPolicy.shouldPauseBackdropRecording(
                                             isHorizontalSwipeOnly = horizontalOnlySwipeState.value,
                                             isTrashPullActive = trashPullState.floatValue > 0.005f,
                                             isAmbientCrossfading = isAmbientAnimatingState.value,
                                             isModeMenuOpen = showModeSelector,
                                             isVortexActive = vortexState.isActive
                                         )
-                                    }
+                                    },
+                                    invalidationKey = mainGlassCacheKey
                                 )
                                 .background(bgColor)
                         ) {
@@ -1882,7 +1924,7 @@ class MainActivity : ComponentActivity() {
                             if (ambientPhoto != null && !isLoading) {
                                 Crossfade(
                                     targetState = ambientPhoto,
-                                    animationSpec = tween(durationMillis = 260),
+                                    animationSpec = tween(durationMillis = if (vortexState.isActive) 120 else 260),
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(340.dp)
@@ -1903,6 +1945,10 @@ class MainActivity : ComponentActivity() {
                                             model = auraRequest,
                                             contentDescription = null,
                                             contentScale = ContentScale.Crop,
+                                            onSuccess = { state ->
+                                                (state.result.drawable as? android.graphics.drawable.Animatable)?.stop()
+                                                ambientSyncNonce += 1f
+                                            },
                                             modifier = Modifier
                                                 .fillMaxSize()
                                                 .graphicsLayer {
@@ -2026,11 +2072,11 @@ class MainActivity : ComponentActivity() {
                                                 currentIndex = sessionState.currentIndex,
                                                 gesturesEnabled = !isLoading,
                                                 startupPlaceholderIds = startupLoad?.placeholderIds.orEmpty(),
-                                                onPhotoLoad = startupLoad?.let { load ->
+                                                onPhotoLoad = if (startupLoad != null && startupLoad.placeholderIds.isNotEmpty()) {
                                                     { photoId, succeeded ->
-                                                        if (coldStartDeckLoad === load) load.recordResult(photoId, succeeded)
+                                                        if (coldStartDeckLoad === startupLoad) startupLoad.recordResult(photoId, succeeded)
                                                     }
-                                                },
+                                                } else null,
                                                 showFileSize = currentMode == SamplingMode.LARGE_PHOTO_CLEANUP,
                                                 trashTargetInRootProvider = { trashTargetRef[0] },
                                                 trashPullState = trashPullState,
@@ -2079,7 +2125,7 @@ class MainActivity : ComponentActivity() {
                                                     markDeckInteraction()
                                                     photoMutationEpoch.incrementAndGet()
                                                     startupLoad?.markAdvanced(photo.id)
-                                                    sessionState = sessionState.keepCurrent()
+                                                    sessionState = sessionState.keepPhoto(photo.id)
                                                     reviewCoalescer.recordReview(photo.id, System.currentTimeMillis())
                                                 },
                                                 onSwipeRight = {
@@ -2145,6 +2191,9 @@ class MainActivity : ComponentActivity() {
                                         blurRadius = 14.dp,
                                         refractionStrengthDp = 9.dp,
                                         elevation = 4.dp,
+                                        staticBackdropCache = true,
+                                        backdropCacheKey = mainGlassCacheKey,
+                                        liveBackdropUpdates = mainLiveBackdropUpdates,
                                         pressBounce = false
                                     ) {
                                         Text(
@@ -2169,6 +2218,9 @@ class MainActivity : ComponentActivity() {
                                         blurRadius = 14.dp,
                                         refractionStrengthDp = 9.dp,
                                         elevation = 4.dp,
+                                        staticBackdropCache = true,
+                                        backdropCacheKey = mainGlassCacheKey,
+                                        liveBackdropUpdates = mainLiveBackdropUpdates,
                                         pressBounce = false
                                     ) {
                                         Text(
@@ -2195,12 +2247,11 @@ class MainActivity : ComponentActivity() {
                                 pendingSheetJob?.cancel()
                                 when (newMode) {
                                     SamplingMode.ALBUM_CLEANUP -> {
+                                        val libraryPhotos = allLibraryPhotos
                                         pendingSheetJob = coroutineScope.launch {
-                                            val albums = if (cachedAlbums.isNotEmpty()) {
-                                                cachedAlbums
-                                            } else {
-                                                albumManager.getAvailableAlbums()
-                                            }
+                                            val albums = withContext(Dispatchers.Default) {
+                                                AlbumManager.buildAlbumsFromPhotos(libraryPhotos)
+                                            }.ifEmpty { albumManager.getAvailableAlbums() }
                                             availableAlbums = albums
                                             // 等待顶部液态玻璃下拉菜单利落收起后再平滑升起图集抽屉，彻底消除双层遮罩碰撞与断层感
                                             delay(115L)
@@ -2208,8 +2259,12 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
                                     SamplingMode.MONTH_CLEANUP -> {
+                                        val libraryPhotos = allLibraryPhotos
                                         pendingSheetJob = coroutineScope.launch {
-                                            availableMonths = cachedMonths
+                                            val months = withContext(Dispatchers.Default) {
+                                                samplingEngine.extractMonthBuckets(libraryPhotos)
+                                            }
+                                            availableMonths = months
                                             delay(115L)
                                             showMonthSheet = true
                                         }
@@ -2246,6 +2301,9 @@ class MainActivity : ComponentActivity() {
                                 cornerRadius = 20.dp,
                                 blurRadius = 16.dp,
                                 refractionStrengthDp = 11.dp,
+                                staticBackdropCache = true,
+                                backdropCacheKey = mainGlassCacheKey,
+                                liveBackdropUpdates = mainLiveBackdropUpdates,
                                 onClick = {
                                     showModeSelector = false
                                     HapticFeedback.click(this@MainActivity)
@@ -2272,7 +2330,10 @@ class MainActivity : ComponentActivity() {
                                 },
                                 backdrop = backdropState,
                                 isDark = isDarkTheme,
-                                isExpanded = showModeSelector
+                                isExpanded = showModeSelector,
+                                staticBackdropCache = true,
+                                backdropCacheKey = mainGlassCacheKey,
+                                liveBackdropUpdates = mainLiveBackdropUpdates
                             )
 
                             // 右侧刷新圆钮 + 三段式物理联动液态玻璃回收站胶囊
@@ -2286,6 +2347,9 @@ class MainActivity : ComponentActivity() {
                                     cornerRadius = 20.dp,
                                     blurRadius = 16.dp,
                                     refractionStrengthDp = 11.dp,
+                                    staticBackdropCache = true,
+                                    backdropCacheKey = mainGlassCacheKey,
+                                    liveBackdropUpdates = mainLiveBackdropUpdates,
                                     onClick = {
                                         showModeSelector = false
                                         coroutineScope.launch {
@@ -2324,6 +2388,9 @@ class MainActivity : ComponentActivity() {
                                     trashThresholdState = trashThresholdState,
                                     impactTrigger = trashImpactTrigger,
                                     onCenterPositioned = { trashTargetRef[0] = it },
+                                    staticBackdropCache = true,
+                                    backdropCacheKey = mainGlassCacheKey,
+                                    liveBackdropUpdates = mainLiveBackdropUpdates,
                                     onClick = {
                                         showModeSelector = false
                                         HapticFeedback.click(this@MainActivity)
@@ -2480,7 +2547,8 @@ class MainActivity : ComponentActivity() {
                             onShowTutorial()
                         },
                         onBack = { activeScreen = ActiveScreen.MAIN },
-                        isActive = isSettingsActive
+                        isActive = isSettingsActive,
+                        isTransitioning = isSettingsTransitioning
                     )
                 }
             }
@@ -2540,6 +2608,7 @@ class MainActivity : ComponentActivity() {
                         },
                         onBack = { activeScreen = ActiveScreen.MAIN },
                         isActive = isBinActive,
+                        isTransitioning = isBinTransitioning,
                         canDirectDelete = canDirectDeleteMedia()
                     )
                 }

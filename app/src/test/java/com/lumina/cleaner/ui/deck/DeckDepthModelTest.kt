@@ -1306,4 +1306,66 @@ class DeckDepthModelTest {
         )
         assertEquals(ReleaseAction.BOUNCE, normalBounce)
     }
+
+    @Test
+    fun `vertical fast swipe scales by screen density while preserving 3x reference threshold`() {
+        // 基准 3.0x 密度保持原门槛（-18px / -350px/s）：刚好过线即提交，未过线则回弹
+        assertEquals(
+            ReleaseAction.COMMIT_UP,
+            DeckDepthModel.resolveReleaseAction(
+                dx = 0f, dy = -19f, vx = 0f, vy = -351f,
+                hThreshold = hThreshold, vThreshold = vThreshold,
+                hasPreviousPhoto = true, density = 3f
+            )
+        )
+        assertEquals(
+            ReleaseAction.BOUNCE,
+            DeckDepthModel.resolveReleaseAction(
+                dx = 0f, dy = -17f, vx = 0f, vy = -351f,
+                hThreshold = hThreshold, vThreshold = vThreshold,
+                hasPreviousPhoto = true, density = 3f
+            )
+        )
+
+        // 低密屏 2.0x（约 -12px / -233.3px/s）：相同物理手指位移/速度同样轻快触发
+        assertEquals(
+            ReleaseAction.COMMIT_UP,
+            DeckDepthModel.resolveReleaseAction(
+                dx = 0f, dy = -13f, vx = 0f, vy = -240f,
+                hThreshold = hThreshold, vThreshold = vThreshold,
+                hasPreviousPhoto = true, density = 2f
+            )
+        )
+
+        // 超高密屏 4.0x（约 -24px / -466.7px/s）：旧固定像素值（-20px/-380px/s）不提前误触，达到同物理速度即触发
+        assertEquals(
+            ReleaseAction.BOUNCE,
+            DeckDepthModel.resolveReleaseAction(
+                dx = 0f, dy = -20f, vx = 0f, vy = -380f,
+                hThreshold = hThreshold, vThreshold = vThreshold,
+                hasPreviousPhoto = true, density = 4f
+            )
+        )
+        assertEquals(
+            ReleaseAction.COMMIT_UP,
+            DeckDepthModel.resolveReleaseAction(
+                dx = 0f, dy = -25f, vx = 0f, vy = -470f,
+                hThreshold = hThreshold, vThreshold = vThreshold,
+                hasPreviousPhoto = true, density = 4f
+            )
+        )
+    }
+
+    @Test
+    fun `interrupted left exit duration adapts monotonically to remaining travel distance`() {
+        val target = -1200f
+        val nearExitMs = DeckDepthModel.computeInterruptedLeftExitDurationMs(fromOffsetX = -1020f, targetOffsetX = target)
+        val midFlightMs = DeckDepthModel.computeInterruptedLeftExitDurationMs(fromOffsetX = -600f, targetOffsetX = target)
+        val earlyCutMs = DeckDepthModel.computeInterruptedLeftExitDurationMs(fromOffsetX = -180f, targetOffsetX = target)
+
+        assertTrue("Expected nearExitMs in 50..70, got $nearExitMs", nearExitMs in 50..70)
+        assertTrue("Expected midFlightMs in 75..95, got $midFlightMs", midFlightMs in 75..95)
+        assertTrue("Expected earlyCutMs in 95..115, got $earlyCutMs", earlyCutMs in 95..115)
+        assertTrue(nearExitMs < midFlightMs && midFlightMs < earlyCutMs)
+    }
 }

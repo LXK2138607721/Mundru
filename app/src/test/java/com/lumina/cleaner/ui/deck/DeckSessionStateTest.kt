@@ -122,4 +122,47 @@ class DeckSessionStateTest {
         val unrelated = photo(999).copy(isHdr = true)
         assertEquals(state, state.updatePhotoMetadata(unrelated))
     }
+
+    @Test
+    fun `keepPhoto advances only when currentPhoto matches id and ignores duplicate or stale calls`() {
+        val a = photo(1)
+        val b = photo(2)
+        val c = photo(3)
+
+        var state = DeckSessionState.startBatch(listOf(a, b, c))
+        // 过期回调不应推进
+        assertEquals(state, state.keepPhoto(b.id))
+        assertEquals(a, state.currentPhoto)
+
+        // 匹配当前顶卡推进到 B
+        state = state.keepPhoto(a.id)
+        assertEquals(b, state.currentPhoto)
+
+        // 重复触发 A 的回调必须幂等，绝不能跳过 B 直接到 C
+        state = state.keepPhoto(a.id)
+        assertEquals(b, state.currentPhoto)
+        assertEquals(1, state.currentIndex)
+    }
+
+    @Test
+    fun `returnToPreviousFrom rewinds only when currentPhoto matches id`() {
+        val a = photo(1)
+        val b = photo(2)
+        val c = photo(3)
+
+        var state = DeckSessionState.startBatch(listOf(a, b, c))
+            .keepPhoto(a.id)
+            .keepPhoto(b.id)
+        assertEquals(c, state.currentPhoto)
+
+        // 过期 ID 不回退
+        assertEquals(state, state.returnToPreviousFrom(a.id))
+        assertEquals(c, state.currentPhoto)
+
+        // 匹配当前 ID 回退到 B，重复调用 C 不会二次回退到 A
+        state = state.returnToPreviousFrom(c.id)
+        assertEquals(b, state.currentPhoto)
+        state = state.returnToPreviousFrom(c.id)
+        assertEquals(b, state.currentPhoto)
+    }
 }

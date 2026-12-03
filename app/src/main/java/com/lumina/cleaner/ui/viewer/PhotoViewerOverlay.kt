@@ -42,6 +42,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -155,7 +156,7 @@ fun PhotoViewerOverlay(
     val coroutineScope = rememberCoroutineScope()
     val viewerBackdrop = rememberLiquidBackdropState()
 
-    // 沉浸式隐藏顶部系统状态栏（兼容全面屏等比截图与深浅双主题），退出时精准恢复原外观且底层零布局跳动
+    // 沉浸式隐藏顶部系统状态栏（延后 2~3 帧错开展开弹簧首帧 UI 线程窗口 IPC 尖峰，退出时精准恢复原外观且底层零布局跳动）
     val originalBarState = remember(view) {
         val window = view.context.findActivity()?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, view) }
@@ -165,7 +166,11 @@ fun PhotoViewerOverlay(
             controller?.isAppearanceLightNavigationBars ?: false
         )
     }
+    val barsRestoredRef = remember(view) { booleanArrayOf(false) }
+    val barsHiddenRef = remember(view) { booleanArrayOf(false) }
     fun restoreSystemBars() {
+        if (!barsHiddenRef[0] || barsRestoredRef[0]) return
+        barsRestoredRef[0] = true
         val window = view.context.findActivity()?.window ?: return
         val controller = WindowCompat.getInsetsController(window, view)
         controller.systemBarsBehavior = originalBarState.first
@@ -173,24 +178,34 @@ fun PhotoViewerOverlay(
         controller.isAppearanceLightNavigationBars = originalBarState.third
         controller.show(WindowInsetsCompat.Type.statusBars())
     }
-    DisposableEffect(view) {
-        val window = view.context.findActivity()?.window
-        if (window != null) {
-            val controller = WindowCompat.getInsetsController(window, view)
-            controller.systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller.isAppearanceLightStatusBars = false
-            controller.isAppearanceLightNavigationBars = false
-            controller.hide(WindowInsetsCompat.Type.statusBars())
-        }
+    DisposableEffect(view, viewerBackdrop) {
         onDispose {
             restoreSystemBars()
+            viewerBackdrop.releaseOffscreenCache()
         }
     }
 
     val animProgress = remember(photo.id) { Animatable(0f) }
     val hudAlpha = remember(photo.id) { Animatable(0f) }
     var isDismissing by remember(photo.id) { mutableStateOf(false) }
+
+    LaunchedEffect(view) {
+        withFrameNanos { }
+        delay(48L)
+        if (!isDismissing) {
+            val window = view.context.findActivity()?.window
+            if (window != null) {
+                val controller = WindowCompat.getInsetsController(window, view)
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.isAppearanceLightStatusBars = false
+                controller.isAppearanceLightNavigationBars = false
+                controller.hide(WindowInsetsCompat.Type.statusBars())
+                barsHiddenRef[0] = true
+                barsRestoredRef[0] = false
+            }
+        }
+    }
 
     val pullOffsetX = remember(photo.id) { Animatable(0f) }
     val pullOffsetY = remember(photo.id) { Animatable(0f) }
@@ -205,6 +220,7 @@ fun PhotoViewerOverlay(
     var hasLoadError by remember(photo.uri) { mutableStateOf(false) }
     var isViewerSettled by remember(photo.id) { mutableStateOf(false) }
     var isDetailPrewarmed by remember(photo.id) { mutableStateOf(false) }
+    var fullResLoaded by remember(photo.id) { mutableStateOf(false) }
 
     val isGif = remember(photo.displayName) { photo.displayName.endsWith(".gif", ignoreCase = true) }
     val deckWidth = deckCardTargetWidthPx(LocalConfiguration.current.screenWidthDp, LocalDensity.current.density)
@@ -332,7 +348,6 @@ fun PhotoViewerOverlay(
         if (isDismissing) return
         isDismissing = true
         isPulling = false
-        restoreSystemBars()
         HapticFeedback.click(context)
 
         if (fromPull) {
@@ -348,6 +363,10 @@ fun PhotoViewerOverlay(
         }
 
         coroutineScope.launch {
+            launch {
+                delay(95L)
+                restoreSystemBars()
+            }
             if (!fromPull && requestedScale > 1.02f) {
                 animateTransform(PhotoTransform(), 180)
             }
@@ -359,6 +378,7 @@ fun PhotoViewerOverlay(
                     visibilityThreshold = 0.005f
                 )
             )
+            restoreSystemBars()
             onDismiss()
         }
     }
@@ -511,11 +531,17 @@ fun PhotoViewerOverlay(
                 )
             }
     ) {
-        // 第 1 层：全屏背景与主照片内容（仅落定静止时开启一次背景采样，进出场与拖拽期间 0 离屏录制）
+        // 第 1 层：全屏背景与主照片内容（仅落定静止时采样 1 次，高清图到位按需刷新 1 次，详情卡舒展与进出场 0 离屏重录）
+        val viewerBackdropKey = remember(photo.id, fullResLoaded) { photo.id to fullResLoaded }
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .liquidBackdropSource(viewerBackdrop, enabled = isBackdropActive)
+                .liquidBackdropSource(
+                    state = viewerBackdrop,
+                    enabled = isBackdropActive,
+                    pauseRecording = { viewerBackdrop.hasRecorded },
+                    invalidationKey = viewerBackdropKey
+                )
                 .drawBehind {
                     val pullFade = if (dismissFromPull) 1f else (1f - currentPullFraction() * 0.76f).coerceIn(0.22f, 1f)
                     val bgAlpha = (animProgress.value * pullFade).coerceIn(0f, 1f)
@@ -626,6 +652,7 @@ fun PhotoViewerOverlay(
                             contentDescription = photo.displayName,
                             contentScale = ContentScale.Fit,
                             onSuccess = { state ->
+                                fullResLoaded = true
                                 val dw = state.result.drawable.intrinsicWidth
                                 val dh = state.result.drawable.intrinsicHeight
                                 if (dw > 0 && dh > 0) {
@@ -823,7 +850,7 @@ fun PhotoViewerOverlay(
                 backdrop = activeGlassBackdrop,
                 expanded = showDetailSheet,
                 isCardMounted = isDetailCardPrewarmed,
-                backdropCacheKey = "${photo.id}_s",
+                backdropCacheKey = "${photo.id}_${fullResLoaded}",
                 expandProgressProvider = { detailExpandAnim.value },
                 onExpandedChange = { target ->
                     if (!isDismissing) {

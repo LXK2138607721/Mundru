@@ -43,8 +43,10 @@ import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 
@@ -62,6 +64,8 @@ class LiquidBackdropState internal constructor(
     internal var sizePx: Size = Size.Zero
     internal var layoutCoords: LayoutCoordinates? = null
     internal var hasRecorded: Boolean = false
+    internal var invalidationToken: Any? = null
+    internal var recordGeneration: Int = 0
 
     /**
      * 轻量级活跃动态信号（由主舞台注入当前动画进度之和）。
@@ -71,6 +75,22 @@ class LiquidBackdropState internal constructor(
 
     fun bindMotionSignal(signal: (() -> Float)?) {
         motionSignal = signal
+    }
+
+    /**
+     * 页面彻底滑出不可见后主动释放离屏显示列表引用，降低后台常驻显存压力；
+     * 下次重新进入可见态首帧自动无感重录，保证零发暗与零跳色。
+     */
+    fun releaseOffscreenCache() {
+        if (hasRecorded) {
+            hasRecorded = false
+            invalidationToken = null
+            layer.record(
+                density = Density(1f),
+                layoutDirection = LayoutDirection.Ltr,
+                size = IntSize(1, 1)
+            ) {}
+        }
     }
 }
 
@@ -83,11 +103,13 @@ fun rememberLiquidBackdropState(): LiquidBackdropState {
 /**
  * 标记为液态玻璃的底层采样源（必须作为玻璃悬浮控件的兄弟底层，绝不可嵌套包含玻璃控件自身）。
  * [enabled] 为 false 时直通绘制底层内容，彻底跳过离屏 DisplayList 录制（用于大图进出场等纯动画阶段零额外开销）。
+ * [invalidationKey] 变化时即便处于暂停录制状态也会强制刷新 1 帧（用于深浅主题切换或列表变更后的首帧对齐）。
  */
 fun Modifier.liquidBackdropSource(
     state: LiquidBackdropState,
     enabled: Boolean = true,
-    pauseRecording: (() -> Boolean)? = null
+    pauseRecording: (() -> Boolean)? = null,
+    invalidationKey: Any? = null
 ): Modifier = this
     .onGloballyPositioned { coords ->
         state.layoutCoords = coords
@@ -104,15 +126,18 @@ fun Modifier.liquidBackdropSource(
     }
     .drawWithContent {
         if (enabled) {
+            val invalidated = invalidationKey != null && state.invalidationToken != invalidationKey
             val shouldPause = pauseRecording?.invoke() == true
-            if (!shouldPause || !state.hasRecorded) {
+            if (!shouldPause || !state.hasRecorded || invalidated) {
                 state.layer.record {
                     this@drawWithContent.drawContent()
                 }
                 state.hasRecorded = true
+                state.invalidationToken = invalidationKey
+                state.recordGeneration += 1
                 drawLayer(state.layer)
             } else {
-                // 顶栏像素静止的纯水平高速滑卡期：直通绘制主舞台，保留已录制真实背景供顶栏玻璃零重录采样
+                // 顶栏像素静止期 / 转场推拉期 / 补位回流期：直通绘制底层内容，保留已录制真实背景供玻璃零重录采样
                 drawContent()
             }
         } else {
@@ -214,6 +239,7 @@ private class BakedGlassCacheState {
     var keyOriginX: Int = Int.MIN_VALUE
     var keyOriginY: Int = Int.MIN_VALUE
     var keyToken: Any? = null
+    var keyRecordGen: Int = -1
 }
 
 /**
@@ -453,7 +479,8 @@ fun LiquidGlassSurface(
                                     bakedCacheState.keyH != ih ||
                                     bakedCacheState.keyOriginX != ox ||
                                     bakedCacheState.keyOriginY != oy ||
-                                    bakedCacheState.keyToken != backdropCacheKey
+                                    bakedCacheState.keyToken != backdropCacheKey ||
+                                    bakedCacheState.keyRecordGen != backdrop.recordGeneration
 
                                 if (needsBake) {
                                     val intSize = IntSize(iw, ih)
@@ -485,6 +512,7 @@ fun LiquidGlassSurface(
                                     bakedCacheState.keyOriginX = ox
                                     bakedCacheState.keyOriginY = oy
                                     bakedCacheState.keyToken = backdropCacheKey
+                                    bakedCacheState.keyRecordGen = backdrop.recordGeneration
                                 }
 
                                 if (downscale < 0.99f) {

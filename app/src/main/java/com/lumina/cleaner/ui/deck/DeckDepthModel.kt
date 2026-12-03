@@ -1,6 +1,7 @@
 package com.lumina.cleaner.ui.deck
 
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * 手势拖拽阶段的意图方向
@@ -65,11 +66,14 @@ data class DeckCompletionMetrics(
  */
 object DeckDepthModel {
 
-    // 默认常量参数（与 CardStack 保持一致）
+    // 默认常量参数（与 CardStack 保持一致；上滑快甩以 3.0x 旗舰密度为基准按 dp / dp/s 换算，保证各像素密度屏幕物理手感一致且不抬高门槛）
+    const val REFERENCE_GESTURE_DENSITY = 3f
     const val FAST_SWIPE_MIN_VELOCITY_HORIZONTAL = 450f
     const val FAST_SWIPE_MIN_DISTANCE_HORIZONTAL = 25f
     const val FAST_SWIPE_MIN_VELOCITY_VERTICAL = -350f
     const val FAST_SWIPE_MIN_DISTANCE_VERTICAL = -18f
+    const val FAST_SWIPE_MIN_VELOCITY_VERTICAL_DP = FAST_SWIPE_MIN_VELOCITY_VERTICAL / REFERENCE_GESTURE_DENSITY
+    const val FAST_SWIPE_MIN_DISTANCE_VERTICAL_DP = FAST_SWIPE_MIN_DISTANCE_VERTICAL / REFERENCE_GESTURE_DENSITY
 
     const val HORIZONTAL_DIRECTION_RATIO = 0.6f
     const val VERTICAL_UP_DIRECTION_RATIO = 0.65f
@@ -146,12 +150,16 @@ object DeckDepthModel {
         vy: Float,
         hThreshold: Float,
         vThreshold: Float,
-        hasPreviousPhoto: Boolean
+        hasPreviousPhoto: Boolean,
+        density: Float = REFERENCE_GESTURE_DENSITY
     ): ReleaseAction {
         val absDx = abs(dx)
         val absDy = abs(dy)
+        val safeDensity = if (density.isFinite() && density > 0f) density else REFERENCE_GESTURE_DENSITY
+        val minUpVelocityPx = FAST_SWIPE_MIN_VELOCITY_VERTICAL_DP * safeDensity
+        val minUpDistancePx = FAST_SWIPE_MIN_DISTANCE_VERTICAL_DP * safeDensity
 
-        val isFastUp = vy < FAST_SWIPE_MIN_VELOCITY_VERTICAL && dy < FAST_SWIPE_MIN_DISTANCE_VERTICAL
+        val isFastUp = vy < minUpVelocityPx && dy < minUpDistancePx
         val isFastRight = vx > FAST_SWIPE_MIN_VELOCITY_HORIZONTAL && dx > FAST_SWIPE_MIN_DISTANCE_HORIZONTAL
         val isFastLeft = vx < -FAST_SWIPE_MIN_VELOCITY_HORIZONTAL && dx < -FAST_SWIPE_MIN_DISTANCE_HORIZONTAL
 
@@ -165,6 +173,20 @@ object DeckDepthModel {
             isUp -> ReleaseAction.COMMIT_UP
             else -> ReleaseAction.BOUNCE
         }
+    }
+
+    /**
+     * 连滑抢断时旧卡片左侧接力滑出的自适应退场时长：
+     * 按剩余飞出距离占全程比例映射到 [50, 115]ms，避免临近离屏仍慢爬或刚起步瞬间瞬移。
+     */
+    fun computeInterruptedLeftExitDurationMs(
+        fromOffsetX: Float,
+        targetOffsetX: Float
+    ): Int {
+        val totalTravelPx = abs(targetOffsetX).coerceAtLeast(1f)
+        val remainingPx = (fromOffsetX - targetOffsetX).coerceAtLeast(0f)
+        val remainingFraction = (remainingPx / totalTravelPx).coerceIn(0f, 1f)
+        return (50f + 65f * remainingFraction).roundToInt().coerceIn(50, 115)
     }
 
     /**

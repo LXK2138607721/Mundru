@@ -17,6 +17,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -243,10 +244,28 @@ fun DeckCard(
     // An animated drawable redraws every frame; keep it and live/HDR content on their original path.
     // showFileSize 采用自绘烟熏微光斜角玻璃胶囊，不挂载嵌套 cardBackdrop，确保「大图专清」100% 保留 MovingCardLayer 120fps 缓存！
     var animatedFace by remember(photo.uri) { mutableStateOf(false) }
+    var animatableDrawable by remember(photo.uri) { mutableStateOf<Animatable?>(null) }
+    val shouldPlayAnim = isFront && !isVortexActive
+    val latestShouldPlayAnim by rememberUpdatedState(shouldPlayAnim)
+    DisposableEffect(animatableDrawable, shouldPlayAnim) {
+        val anim = animatableDrawable
+        if (anim != null) {
+            if (shouldPlayAnim) {
+                if (!anim.isRunning) anim.start()
+            } else {
+                if (anim.isRunning) anim.stop()
+            }
+        }
+        onDispose {
+            anim?.stop()
+        }
+    }
     val isGif = photo.displayName.endsWith(".gif", ignoreCase = true)
     val hasGlassBadges = isFront && (photo.isHdr || photo.isLivePhoto || isGif)
     val enableBadgeBackdrop = hasGlassBadges && !isVortexActive
     val reuseMovingLayer = cacheMovingCard && !photo.isLivePhoto && !photo.isHdr && !animatedFace && !hasGlassBadges
+    // HDR 照片切入 FRONT 时跳过 Offscreen 轮廓层，避免 Gainmap 降格导致的亮暗闪变
+    val applySmoothOutline = smoothOutline && !photo.isHdr
 
     // 点击播放单次标志
     var isLivePlaying by remember(photo.id, isFront) { mutableStateOf(false) }
@@ -313,7 +332,7 @@ fun DeckCard(
                 ambientColor = Color.Black.copy(alpha = 0.06f),
                 spotColor = Color.Black.copy(alpha = 0.10f)
             )
-            .then(if (smoothOutline) SmoothPhotoOutline else Modifier)
+            .then(if (applySmoothOutline) SmoothPhotoOutline else Modifier)
             .then(gestureModifier)
     ) {
         val contentBoxModifier = Modifier
@@ -424,7 +443,16 @@ fun DeckCard(
                         model = cardImageRequest,
                         onSuccess = { state ->
                             val drawable = state.result.drawable
-                            animatedFace = drawable is Animatable
+                            val anim = drawable as? Animatable
+                            animatedFace = anim != null
+                            animatableDrawable = anim
+                            if (anim != null) {
+                                if (latestShouldPlayAnim) {
+                                    if (!anim.isRunning) anim.start()
+                                } else {
+                                    if (anim.isRunning) anim.stop()
+                                }
+                            }
                             val dw = drawable.intrinsicWidth
                             val dh = drawable.intrinsicHeight
                             if (dw > 0 && dh > 0) {

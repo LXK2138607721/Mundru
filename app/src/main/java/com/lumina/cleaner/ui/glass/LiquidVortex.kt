@@ -20,6 +20,7 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.graphicsLayer
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -45,18 +46,6 @@ internal const val LIQUID_VORTEX_AGSL = """
         return content.eval(uv);
     }
 
-    float2 swirlUv(float2 p, float2 center, float minDim, float angleScale, float pullScale) {
-        float r2 = dot(p, p);
-        float falloff = exp(-r2 * 2.85);
-        float theta = angleScale * falloff;
-        float s = sin(theta);
-        float c = cos(theta);
-        float2 rotated = float2(p.x * c - p.y * s, p.x * s + p.y * c);
-        // 透镜向心收缩与展开
-        float radialZoom = 1.0 + pullScale * falloff;
-        return center + rotated * radialZoom * minDim;
-    }
-
     half4 main(float2 fragCoord) {
         if (progress <= 0.001) {
             return content.eval(fragCoord);
@@ -70,11 +59,25 @@ internal const val LIQUID_VORTEX_AGSL = """
         float baseAngle = direction * pCurve * 2.45;
         float basePull = progress * 0.44;
 
-        // 棱镜微色散：沿旋涡切向微小分离红/绿/蓝折射角
+        // 单次计算高斯径向场与旋转三角函数，切向导数推导 R/B 棱镜微色散（片元 ALU 降低 ~67%，长静置冷 GPU 帧时骤降）
+        float r2 = dot(p, p);
+        float falloff = exp(-r2 * 2.85);
+        float theta = baseAngle * falloff;
+        float s = sin(theta);
+        float c = cos(theta);
+        float2 rotated = float2(p.x * c - p.y * s, p.x * s + p.y * c);
+        float radialZoom = 1.0 + basePull * falloff;
+        float2 baseUv = center + rotated * (radialZoom * minDim);
+
         float disp = 0.085 * progress;
-        half4 sampleR = evalClamped(swirlUv(p, center, minDim, baseAngle * (1.0 + disp), basePull * 1.04));
-        half4 sampleG = evalClamped(swirlUv(p, center, minDim, baseAngle, basePull));
-        half4 sampleB = evalClamped(swirlUv(p, center, minDim, baseAngle * (1.0 - disp), basePull * 0.96));
+        float dTheta = theta * disp;
+        float dZoom = basePull * 0.04 * falloff;
+        float2 tangent = float2(-rotated.y, rotated.x);
+        float2 deltaUv = (tangent * (dTheta * radialZoom) + rotated * dZoom) * minDim;
+
+        half4 sampleR = evalClamped(baseUv + deltaUv);
+        half4 sampleG = evalClamped(baseUv);
+        half4 sampleB = evalClamped(baseUv - deltaUv);
 
         half alpha = clamp(max(sampleG.a, max(sampleR.a, sampleB.a)), half(0.0), half(1.0));
         half3 rgb = half3(sampleR.r, sampleG.g, sampleB.b);
@@ -123,13 +126,15 @@ class LiquidVortexState {
 
         try {
             var commitNextBatch: (() -> Unit)? = null
-            // 阶段 1：漩涡吞噬退场 与 后台线程抽样+首图预解码 严格并发执行
+            if (!interruptedMidFlight) {
+                vortexProgress.snapTo(0f)
+                bloomProgress.snapTo(1f)
+                // 冷静置唤醒错峰：先放行 1 帧空滤镜帧吸收 isActive 重组/布局并唤醒 LTPO 与 CPU/GPU 提频，避免首帧与全屏 AGSL + IO 正面相撞
+                withFrameNanos { }
+            }
+            // 阶段 1：漩涡吞噬退场 与 后台线程抽样+首图预解码 错峰并发执行
             coroutineScope {
                 launch {
-                    if (!interruptedMidFlight) {
-                        vortexProgress.snapTo(0f)
-                        bloomProgress.snapTo(1f)
-                    }
                     val currentP = vortexProgress.value.coerceIn(0f, 1f)
                     val inhaleDurationMs = ((1f - currentP) * 195f).toInt().coerceIn(85, 195)
                     vortexProgress.animateTo(
@@ -138,6 +143,10 @@ class LiquidVortexState {
                     )
                 }
                 launch {
+                    if (!interruptedMidFlight) {
+                        // 让出漩涡起步前 3 帧 CPU 黄金窗口，随后启动抽样与首图预解码（内部自动切 IO/Default，远早于 195ms 吸入终点）
+                        delay(24L)
+                    }
                     commitNextBatch = prepareNextBatch()
                 }
             }
@@ -213,8 +222,8 @@ fun Modifier.liquidVortexEffect(
         rotationZ = state.direction * p2 * 14f
         alpha = (1f - ((p - 0.68f) / 0.32f).coerceIn(0f, 1f)).coerceIn(0f, 1f)
 
-        // 中高端设备满血启用单通道 AGSL 光学旋涡折射；低端芯片自动回落为纯 GPU 几何汇聚，保障 60fps 流畅度
-        if (useAgslVortex && shader != null && p > 0.008f && size.width > 4f && size.height > 4f) {
+        // 中高端设备满血启用单通道 AGSL 光学旋涡折射；完全透明奇点帧跳过无效全屏着色器计算
+        if (useAgslVortex && shader != null && p > 0.008f && alpha > 0.004f && size.width > 4f && size.height > 4f) {
             shader.setFloatUniform("resolution", size.width, size.height)
             shader.setFloatUniform("progress", p)
             shader.setFloatUniform("direction", state.direction)

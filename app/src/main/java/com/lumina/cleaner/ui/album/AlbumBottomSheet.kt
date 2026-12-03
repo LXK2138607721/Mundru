@@ -49,6 +49,9 @@ import com.lumina.cleaner.core.util.HapticFeedback
 import com.lumina.cleaner.domain.album.AlbumInfo
 import com.lumina.cleaner.ui.glass.MundruBottomSheet
 
+private val AlbumRowShape = RoundedCornerShape(16.dp)
+private val AlbumCoverShape = RoundedCornerShape(12.dp)
+
 /**
  * Mundru 图集专清选择抽屉 (AlbumBottomSheet)
  * - 基于零窗口 IPC 的 120fps 页内 MundruBottomSheet，消除 DialogWindow 创建卡顿；
@@ -64,6 +67,7 @@ fun AlbumBottomSheet(
 ) {
     val context = LocalContext.current
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val onSurface = MaterialTheme.colorScheme.onSurface
 
     val rowBaseBg = if (isDark) Color.White.copy(alpha = 0.055f) else Color.Black.copy(alpha = 0.032f)
     val rowSelectedBg = if (isDark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.075f)
@@ -74,6 +78,20 @@ fun AlbumBottomSheet(
             } else {
                 listOf(Color.White.copy(alpha = 0.90f), Color.Black.copy(alpha = 0.06f))
             }
+        )
+    }
+    val selectedRowBorderBrush = remember(isDark, onSurface) {
+        Brush.linearGradient(
+            listOf(
+                onSurface.copy(alpha = if (isDark) 0.34f else 0.22f),
+                onSurface.copy(alpha = if (isDark) 0.14f else 0.10f)
+            )
+        )
+    }
+    val coverBorderStroke = remember(isDark) {
+        BorderStroke(
+            0.5.dp,
+            if (isDark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.06f)
         )
     }
 
@@ -131,7 +149,6 @@ fun AlbumBottomSheet(
                 ) {
                     items(albums, key = { it.name }) { album ->
                         val isSelected = album.name == selectedAlbum
-                        val rowShape = RoundedCornerShape(16.dp)
                         val thumbRequest = remember(album.coverUri) {
                             album.coverUri?.let { uri ->
                                 ImageRequest.Builder(context)
@@ -147,19 +164,12 @@ fun AlbumBottomSheet(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(rowShape)
+                                .clip(AlbumRowShape)
                                 .background(if (isSelected) rowSelectedBg else rowBaseBg)
                                 .border(
                                     width = if (isSelected) 0.85.dp else 0.6.dp,
-                                    brush = if (isSelected) {
-                                        Brush.linearGradient(
-                                            listOf(
-                                                MaterialTheme.colorScheme.onSurface.copy(alpha = if (isDark) 0.34f else 0.22f),
-                                                MaterialTheme.colorScheme.onSurface.copy(alpha = if (isDark) 0.14f else 0.10f)
-                                            )
-                                        )
-                                    } else rowBorderBrush,
-                                    shape = rowShape
+                                    brush = if (isSelected) selectedRowBorderBrush else rowBorderBrush,
+                                    shape = AlbumRowShape
                                 )
                                 .clickable {
                                     HapticFeedback.click(context)
@@ -169,12 +179,9 @@ fun AlbumBottomSheet(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Surface(
-                                shape = RoundedCornerShape(12.dp),
+                                shape = AlbumCoverShape,
                                 color = if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.05f),
-                                border = BorderStroke(
-                                    0.5.dp,
-                                    if (isDark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.06f)
-                                ),
+                                border = coverBorderStroke,
                                 modifier = Modifier.size(46.dp)
                             ) {
                                 if (thumbRequest != null) {

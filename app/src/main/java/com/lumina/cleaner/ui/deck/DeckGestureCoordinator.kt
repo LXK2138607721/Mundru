@@ -13,6 +13,13 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
+data class CommitHandoffResult(
+    val direction: ReleaseAction?,
+    val fromPhotoId: Long,
+    val targetPhotoId: Long?,
+    val targetHasPrev: Boolean
+)
+
 /**
  * 卡片舞台手势与景深连续过渡协同器 (DeckGestureCoordinator)
  *
@@ -84,6 +91,20 @@ class DeckGestureCoordinator(
     private var pendingImpactAction: (() -> Unit)? = null
     var committingDirection: ReleaseAction? = null
         private set
+    var committingTargetPhotoId: Long? = null
+        private set
+    var committingTargetHasPrev: Boolean = false
+        private set
+
+    // 提交完成或被打断后、Compose 重组追平前的跨帧交接目标（防止第二次快滑落回旧卡）
+    var pendingHandoffFromPhotoId: Long? = null
+        private set
+    var pendingHandoffPhotoId: Long? = null
+        private set
+    var pendingHandoffHasPrev: Boolean = false
+        private set
+    var pendingHandoffDirection: ReleaseAction? = null
+        private set
 
     // G1: 同步手势逻辑坐标与状态（与 UI 线程/输入事件严格同序）
     var dragLogicalX: Float = 0f
@@ -112,6 +133,40 @@ class DeckGestureCoordinator(
         private set
 
     /**
+     * 清空尚未消化的重组交接目标
+     */
+    fun clearPendingHandoff() {
+        pendingHandoffFromPhotoId = null
+        pendingHandoffPhotoId = null
+        pendingHandoffHasPrev = false
+        pendingHandoffDirection = null
+    }
+
+    /**
+     * Compose 顶卡身份同步守卫：
+     * 1. 若刚完成交接的照片已落帧，清理 pendingHandoff 状态；
+     * 2. 若连续抢滑已提前进入后续卡片，滞后的中间卡重组到达时保持当前活跃手势不被重置；
+     * 3. 常规切批/刷新导致目标脱离牌堆时安全清空交接态并重新绑定顶卡。
+     * @return true 表示绑定发生了切换并应重置 UI 拖拽附属态；false 表示保留当前接管状态。
+     */
+    fun onCompositionSynced(
+        composedPhotoId: Long,
+        isPhotoInDeck: (Long) -> Boolean = { true }
+    ): Boolean {
+        val pendingTarget = pendingHandoffPhotoId
+        if (pendingTarget == composedPhotoId) {
+            clearPendingHandoff()
+        } else if (pendingTarget != null && !isPhotoInDeck(pendingTarget)) {
+            clearPendingHandoff()
+        }
+        if (!isCommittingSwipe && pendingHandoffPhotoId == null && currentPhotoId != composedPhotoId) {
+            bindPhoto(composedPhotoId)
+            return true
+        }
+        return false
+    }
+
+    /**
      * 绑定当前顶层照片身份。当照片切换时调用，彻底终结旧任务。
      */
     fun bindPhoto(photoId: Long) {
@@ -123,6 +178,11 @@ class DeckGestureCoordinator(
         pendingCommitAction = null
         pendingImpactAction = null
         committingDirection = null
+        committingTargetPhotoId = null
+        committingTargetHasPrev = false
+        if (photoId != pendingHandoffPhotoId) {
+            clearPendingHandoff()
+        }
         isDragging = false
         dragLogicalX = 0f
         dragLogicalY = 0f
@@ -345,7 +405,8 @@ class DeckGestureCoordinator(
         vy: Float,
         hThreshold: Float,
         vThreshold: Float,
-        hasPreviousPhoto: Boolean
+        hasPreviousPhoto: Boolean,
+        density: Float = DeckDepthModel.REFERENCE_GESTURE_DENSITY
     ): ReleaseAction {
         lastHThreshold = hThreshold
         lastVThreshold = vThreshold
@@ -356,31 +417,106 @@ class DeckGestureCoordinator(
             vy = vy,
             hThreshold = hThreshold,
             vThreshold = vThreshold,
-            hasPreviousPhoto = hasPreviousPhoto
+            hasPreviousPhoto = hasPreviousPhoto,
+            density = density
+        )
+    }
+
+    private fun transitionToPendingHandoff(
+        fromPhotoId: Long,
+        direction: ReleaseAction?,
+        targetPhotoId: Long?,
+        targetHasPrev: Boolean
+    ) {
+        committingDirection = null
+        committingTargetPhotoId = null
+        committingTargetHasPrev = false
+        isCommittingSwipe = false
+        if (targetPhotoId != null && targetPhotoId != fromPhotoId) {
+            pendingHandoffFromPhotoId = fromPhotoId
+            pendingHandoffPhotoId = targetPhotoId
+            pendingHandoffHasPrev = targetHasPrev
+            pendingHandoffDirection = direction
+        } else {
+            clearPendingHandoff()
+        }
+    }
+
+    private fun beginCommit(
+        direction: ReleaseAction,
+        targetPhotoId: Long?,
+        targetHasPrev: Boolean,
+        onArcImpact: (() -> Unit)?,
+        onCommitSuccess: () -> Unit
+    ): Pair<Long, Long> {
+        isCommittingSwipe = true
+        isDragging = false
+        cancelAllJobs()
+        gestureEpoch++
+        clearPendingHandoff()
+        committingDirection = direction
+        committingTargetPhotoId = targetPhotoId
+        committingTargetHasPrev = targetHasPrev
+        pendingImpactAction = onArcImpact
+        pendingCommitAction = onCommitSuccess
+        return currentPhotoId to gestureEpoch
+    }
+
+    private fun finishCommitIfCurrent(capturedPhotoId: Long, capturedEpoch: Long) {
+        if (currentPhotoId == capturedPhotoId && gestureEpoch == capturedEpoch) {
+            val dir = committingDirection
+            val targetId = committingTargetPhotoId
+            val targetPrev = committingTargetHasPrev
+            val commit = pendingCommitAction
+            pendingCommitAction = null
+            transitionToPendingHandoff(
+                fromPhotoId = capturedPhotoId,
+                direction = dir,
+                targetPhotoId = targetId,
+                targetHasPrev = targetPrev
+            )
+            commit?.invoke()
+        }
+    }
+
+    /**
+     * 系统级无缝可打断提交（返回精确的目标照片信息）：
+     * 当上一张卡片已经起飞/收尾、用户立刻再次触控屏幕（打算立刻点击大图或连续快滑下一张）时，
+     * 立即同步落定上一张的待提交回调（保证幂等仅触发一次），记录重组完成前的交接目标并瞬间释放手势锁。
+     */
+    fun flushCommitWithTarget(): CommitHandoffResult? {
+        if (!isCommittingSwipe) return null
+        val fromPhotoId = currentPhotoId
+        val dir = committingDirection
+        val targetId = committingTargetPhotoId
+        val targetPrev = committingTargetHasPrev
+        val impact = pendingImpactAction
+        val commit = pendingCommitAction
+        pendingImpactAction = null
+        pendingCommitAction = null
+        transitionToPendingHandoff(
+            fromPhotoId = fromPhotoId,
+            direction = dir,
+            targetPhotoId = targetId,
+            targetHasPrev = targetPrev
+        )
+        cancelAllJobs()
+        gestureEpoch++
+        impact?.invoke()
+        commit?.invoke()
+        return CommitHandoffResult(
+            direction = dir,
+            fromPhotoId = fromPhotoId,
+            targetPhotoId = targetId,
+            targetHasPrev = targetPrev
         )
     }
 
     /**
      * 系统级无缝可打断提交：
-     * 当上一张卡片已经起飞/收尾、用户立刻再次触控屏幕（打算立刻点击大图或连续快滑下一张）时，
-     * 立即同步落定上一张的待提交回调（保证幂等仅触发一次），瞬间释放手势锁，杜绝任何顿感与断触。
      * @return 若成功刷新并落定了一个进行中的提交，返回其方向；否则返回 null。
      */
-    fun flushCommitIfInFlight(): ReleaseAction? {
-        if (!isCommittingSwipe) return null
-        val dir = committingDirection
-        val impact = pendingImpactAction
-        val commit = pendingCommitAction
-        pendingImpactAction = null
-        pendingCommitAction = null
-        committingDirection = null
-        isCommittingSwipe = false
-        cancelAllJobs()
-        gestureEpoch++
-        impact?.invoke()
-        commit?.invoke()
-        return dir
-    }
+    fun flushCommitIfInFlight(): ReleaseAction? = flushCommitWithTarget()?.direction
 
     /**
      * 执行切图提交并发等待（解决 G1: 从逻辑位移起飞；解决 R3/F1/H2: 身份守卫与双动画并发同步）
@@ -395,19 +531,18 @@ class DeckGestureCoordinator(
         depthSpring: AnimationSpec<Float> = commitSpring,
         initialVelocity: Float = 0f,
         direction: ReleaseAction = ReleaseAction.COMMIT_LEFT,
+        targetPhotoId: Long? = null,
+        targetHasPrev: Boolean = false,
         onCommitSuccess: () -> Unit
     ) {
         if (isCommittingSwipe) return
-        isCommittingSwipe = true
-        isDragging = false
-        cancelAllJobs()
-        gestureEpoch++
-
-        val capturedPhotoId = currentPhotoId
-        val capturedEpoch = gestureEpoch
-        committingDirection = direction
-        pendingImpactAction = null
-        pendingCommitAction = onCommitSuccess
+        val (capturedPhotoId, capturedEpoch) = beginCommit(
+            direction = direction,
+            targetPhotoId = targetPhotoId,
+            targetHasPrev = targetHasPrev,
+            onArcImpact = null,
+            onCommitSuccess = onCommitSuccess
+        )
 
         activeSwipeJob = scope.launch {
             try {
@@ -423,15 +558,7 @@ class DeckGestureCoordinator(
                         )
                     }
                 }
-
-                // 身份与代次守卫（若已被 flushCommitIfInFlight 提前落定则 pendingCommitAction 为 null，绝不重复触发）
-                if (currentPhotoId == capturedPhotoId && gestureEpoch == capturedEpoch) {
-                    val commit = pendingCommitAction
-                    pendingCommitAction = null
-                    committingDirection = null
-                    isCommittingSwipe = false
-                    commit?.invoke()
-                }
+                finishCommitIfCurrent(capturedPhotoId, capturedEpoch)
             } catch (_: CancellationException) {}
         }
     }
@@ -447,20 +574,19 @@ class DeckGestureCoordinator(
         animDepthProgress: Animatable<Float, *>,
         depthSpring: AnimationSpec<Float>,
         durationMillis: Int,
+        targetPhotoId: Long? = null,
+        targetHasPrev: Boolean = false,
         onArcImpact: () -> Unit,
         onCommitSuccess: () -> Unit
     ) {
         if (isCommittingSwipe) return
-        isCommittingSwipe = true
-        isDragging = false
-        cancelAllJobs()
-        gestureEpoch++
-
-        val capturedPhotoId = currentPhotoId
-        val capturedEpoch = gestureEpoch
-        committingDirection = ReleaseAction.COMMIT_UP
-        pendingImpactAction = onArcImpact
-        pendingCommitAction = onCommitSuccess
+        val (capturedPhotoId, capturedEpoch) = beginCommit(
+            direction = ReleaseAction.COMMIT_UP,
+            targetPhotoId = targetPhotoId,
+            targetHasPrev = targetHasPrev,
+            onArcImpact = onArcImpact,
+            onCommitSuccess = onCommitSuccess
+        )
 
         activeSwipeJob = scope.launch {
             try {
@@ -479,13 +605,7 @@ class DeckGestureCoordinator(
                         }
                     }
                 }
-                if (currentPhotoId == capturedPhotoId && gestureEpoch == capturedEpoch) {
-                    val commit = pendingCommitAction
-                    pendingCommitAction = null
-                    committingDirection = null
-                    isCommittingSwipe = false
-                    commit?.invoke()
-                }
+                finishCommitIfCurrent(capturedPhotoId, capturedEpoch)
             } catch (_: CancellationException) {}
         }
     }
@@ -493,32 +613,27 @@ class DeckGestureCoordinator(
     /** 右滑回看共用一条时间轴；所有图层就位后才撤回索引。 */
     fun commitReturn(
         progress: Animatable<Float, *>,
+        targetPhotoId: Long? = null,
+        targetHasPrev: Boolean = false,
         onCommitSuccess: () -> Unit
     ) {
         if (isCommittingSwipe) return
-        isCommittingSwipe = true
-        isDragging = false
-        cancelAllJobs()
-        gestureEpoch++
-        val capturedPhotoId = currentPhotoId
-        val capturedEpoch = gestureEpoch
-        committingDirection = ReleaseAction.COMMIT_RIGHT
-        pendingImpactAction = null
-        pendingCommitAction = onCommitSuccess
+        val (capturedPhotoId, capturedEpoch) = beginCommit(
+            direction = ReleaseAction.COMMIT_RIGHT,
+            targetPhotoId = targetPhotoId,
+            targetHasPrev = targetHasPrev,
+            onArcImpact = null,
+            onCommitSuccess = onCommitSuccess
+        )
 
         activeSwipeJob = scope.launch {
             try {
+                progress.snapTo(0f)
                 progress.animateTo(
                     targetValue = 1f,
                     animationSpec = tween(DeckReturnModel.DURATION_MILLIS, easing = LinearEasing)
                 )
-                if (currentPhotoId == capturedPhotoId && gestureEpoch == capturedEpoch) {
-                    val commit = pendingCommitAction
-                    pendingCommitAction = null
-                    committingDirection = null
-                    isCommittingSwipe = false
-                    commit?.invoke()
-                }
+                finishCommitIfCurrent(capturedPhotoId, capturedEpoch)
             } catch (_: CancellationException) {}
         }
     }
