@@ -15,6 +15,7 @@ import coil.disk.DiskCache
 import coil.fetch.DrawableResult
 import coil.fetch.Fetcher
 import coil.fetch.SourceResult
+import coil.request.CachePolicy
 import coil.request.ImageResult
 import coil.request.SuccessResult
 import com.lumina.cleaner.core.model.PhotoItem
@@ -127,6 +128,35 @@ class DeckFastThumbCacheTest {
     }
 
     @Test
+    fun diskOnlyPrewarmWritesOpaquePhotoWithoutAMemoryEntry() = runBlocking {
+        val cardRequest = buildDeckCardImageRequest(context, photo, 360)
+        val key = checkNotNull(cardRequest.memoryCacheKey)
+        val request = cardRequest.newBuilder().memoryCachePolicy(CachePolicy.DISABLED).allowHardware(false).build()
+
+        val result = success(loader.execute(request))
+        assertNotEquals(Bitmap.Config.HARDWARE, (result.drawable as BitmapDrawable).bitmap.config)
+        awaitDisk(key.key)
+        assertNull(loader.memoryCache!![key])
+        assertEquals(DataSource.DISK, success(loader.execute(cardRequest)).dataSource)
+        assertEquals(1, originalReads.get())
+    }
+
+    @Test
+    fun transparentPhotoIsSkippedForItsCurrentVersion() = runBlocking {
+        originalBitmap = Bitmap.createBitmap(photo.width, photo.height, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.argb(95, 80, 140, 255))
+        }
+        val request = buildDeckCardImageRequest(context, photo, 360).newBuilder()
+            .memoryCachePolicy(CachePolicy.DISABLED).allowHardware(false).build()
+        val key = checkNotNull(request.memoryCacheKey).key
+
+        assertSame(originalBitmap, (success(loader.execute(request)).drawable as BitmapDrawable).bitmap)
+        assertTrue(thumbs.isUnencodable(key))
+        assertFalse(thumbs.contains(key))
+        assertFalse(thumbs.isUnencodable(deckCardMemoryCacheKey(photo.copy(dateModified = 101), 360)))
+    }
+
+    @Test
     fun corruptThumbnailFallsBackAndIsReplaced() = runBlocking {
         val request = buildDeckCardImageRequest(context, photo, 360)
         val key = request.memoryCacheKey!!.key
@@ -184,6 +214,7 @@ class DeckFastThumbCacheTest {
         success(loader.execute(opaqueRequest))
         awaitDisk(opaqueRequest.memoryCacheKey!!.key)
         assertFalse(thumbs.contains(wideRequest.memoryCacheKey!!.key))
+        assertTrue(thumbs.isUnencodable(wideRequest.memoryCacheKey!!.key))
         assertFalse(thumbs.contains(hdrRequest.memoryCacheKey!!.key))
     }
 

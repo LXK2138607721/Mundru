@@ -77,10 +77,10 @@ internal class DemoCoachState {
 }
 
 /**
- * 优雅循环演示尚未体验的方向（左滑保留 -> 上滑入桶 -> 右滑回看）：
+ * 依序演示一轮尚未体验的方向（左滑保留 -> 上滑入桶 -> 右滑回看）：
  * 每次演示仅以真实物理节奏带动卡面轻滑并柔和弹回，触摸时由协程取消瞬时交权。
  */
-internal suspend fun runDemoCoachLoop(
+internal suspend fun runDemoCoach(
     state: DemoCoachState,
     density: Float,
     directions: List<DemoCoachDirection>,
@@ -92,11 +92,8 @@ internal suspend fun runDemoCoachLoop(
     }
     val glideEase = CubicBezierEasing(0.24f, 0.88f, 0.32f, 1.0f)
     delay(initialDelayMs)
-    var step = 0
     try {
-        while (true) {
-            val dir = directions[step % directions.size]
-            step++
+        for (dir in directions) {
 
             val sx: Float
             val sy: Float

@@ -24,7 +24,9 @@ data class AlbumInfo(
  * 2. 统计各图集照片数量并提取最新封面；
  * 3. 按照片数量降序精准排序，专注服务「图集专清」模式。
  */
-class AlbumManager(private val context: Context) {
+class AlbumManager(context: Context) {
+    private val context = context.applicationContext
+
 
     private val contentResolver: ContentResolver = context.contentResolver
 
@@ -79,7 +81,7 @@ class AlbumManager(private val context: Context) {
                 val idCol = cursor.getColumnIndex(MediaStore.Images.Media._ID)
                 val bucketCol = cursor.getColumnIndex(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
                 while (cursor.moveToNext()) {
-                    val bucketName = cursor.getString(bucketCol) ?: continue
+                    val bucketName = cursor.getString(bucketCol)?.takeIf { it.isNotBlank() } ?: continue
                     val id = cursor.getLong(idCol)
                     val uri = Uri.withAppendedPath(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id.toString())
 

@@ -6,6 +6,7 @@ import android.graphics.SurfaceTexture
 import android.media.MediaDataSource
 import android.media.MediaPlayer
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.view.Surface
 import android.view.TextureView
 import androidx.compose.animation.core.animateFloatAsState
@@ -26,7 +27,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
-import java.io.FileInputStream
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.nio.ByteBuffer
 import kotlin.math.min
 
@@ -73,7 +81,12 @@ fun MotionPhotoPlayer(
     key(imageUri, videoOffset, videoLength) {
         var activated by remember { mutableStateOf(false) }
         LaunchedEffect(isPlaying) {
-            if (isPlaying) activated = true
+            if (isPlaying) {
+                activated = true
+            } else if (activated) {
+                delay(150L)
+                activated = false
+            }
         }
         if (isPlaying || activated) {
             ActiveMotionPhotoPlayer(imageUri, videoOffset, videoLength, modifier, isPlaying,
@@ -95,13 +108,31 @@ private fun ActiveMotionPhotoPlayer(
     photoHeight: Int,
     onPlaybackComplete: () -> Unit
 ) {
-    val context = LocalContext.current
+    val context = LocalContext.current.applicationContext
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     val currentOnComplete by rememberUpdatedState(onPlaybackComplete)
     var surface by remember { mutableStateOf<Surface?>(null) }
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
-    val mediaPlayer = remember { MediaPlayer() }
+    var mediaPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var dataSource by remember { mutableStateOf<MotionPhotoDataSource?>(null) }
     var isPrepared by remember { mutableStateOf(false) }
+    var playbackFinished by remember { mutableStateOf(false) }
+
+    fun detachSurface() {
+        val player = mediaPlayer
+        if (isPrepared) runCatching { player?.pause() }
+        runCatching { player?.setSurface(null) }
+        runCatching { surface?.release() }
+        surface = null
+    }
+
+    fun releasePlayer() {
+        isPrepared = false
+        runCatching { mediaPlayer?.release() }
+        mediaPlayer = null
+        dataSource?.close()
+        dataSource = null
+    }
 
     var actualVideoWidth by remember { mutableIntStateOf(if (photoWidth > 0) photoWidth else 0) }
     var actualVideoHeight by remember { mutableIntStateOf(if (photoHeight > 0) photoHeight else 0) }
@@ -145,101 +176,125 @@ private fun ActiveMotionPhotoPlayer(
 
     LaunchedEffect(surface, imageUri, videoOffset, videoLength) {
         val targetSurface = surface ?: return@LaunchedEffect
-        if (videoOffset <= 0 || videoLength <= 0) return@LaunchedEffect
+        if (videoOffset <= 0 || videoLength <= 0) {
+            currentOnComplete()
+            return@LaunchedEffect
+        }
 
-        mediaPlayer.reset()
-        isPrepared = false
-        dataSource?.close()
-
-        val source = MotionPhotoDataSource(
-            context = context,
-            uri = imageUri,
-            videoStart = videoOffset,
-            videoLength = videoLength
-        )
-        dataSource = source
-
-        if (!source.isValid) return@LaunchedEffect
-
+        releasePlayer()
+        var openedSource: MotionPhotoDataSource? = null
+        var openedPlayer: MediaPlayer? = null
         try {
-            mediaPlayer.setDataSource(source)
-            mediaPlayer.setSurface(targetSurface)
-            // 绝不循环播放：点击一次只播放一遍
-            mediaPlayer.isLooping = false
-            val vol = if (playAudio) 1.0f else 0f
-            mediaPlayer.setVolume(vol, vol)
-
-            mediaPlayer.setOnVideoSizeChangedListener { _, w, h ->
-                if (w > 0 && h > 0) {
-                    actualVideoWidth = w
-                    actualVideoHeight = h
-                    textureViewRef?.let { updateTextureTransform(it, w, h) }
+            withContext(Dispatchers.IO) {
+                val source = MotionPhotoDataSource(context, imageUri, videoOffset, videoLength)
+                openedSource = source
+                if (source.isValid) {
+                    val player = MediaPlayer()
+                    openedPlayer = player
+                    player.setDataSource(source)
                 }
             }
-
-            mediaPlayer.setOnCompletionListener {
-                try {
-                    mediaPlayer.seekTo(0)
-                } catch (_: Exception) { }
+            if (surface !== targetSurface) return@LaunchedEffect
+            val player = openedPlayer
+            if (player == null || openedSource == null) {
                 currentOnComplete()
+                return@LaunchedEffect
             }
+            mediaPlayer = player
+            dataSource = openedSource
+            openedPlayer = null
+            openedSource = null
 
-            mediaPlayer.setOnPreparedListener { player ->
-                isPrepared = true
-                val vw = if (player.videoWidth > 0) player.videoWidth else actualVideoWidth
-                val vh = if (player.videoHeight > 0) player.videoHeight else actualVideoHeight
-                if (vw > 0 && vh > 0) {
-                    actualVideoWidth = vw
-                    actualVideoHeight = vh
-                    textureViewRef?.let { updateTextureTransform(it, vw, vh) }
+            player.setSurface(targetSurface)
+            player.isLooping = false
+            val volume = if (playAudio) 1.0f else 0f
+            player.setVolume(volume, volume)
+            player.setOnVideoSizeChangedListener { source, width, height ->
+                if (mediaPlayer === source && width > 0 && height > 0) {
+                    actualVideoWidth = width
+                    actualVideoHeight = height
+                    textureViewRef?.let { updateTextureTransform(it, width, height) }
                 }
-                // LaunchedEffect(isPlaying, isPrepared) is the sole playback owner.
             }
-
-            mediaPlayer.setOnErrorListener { _, _, _ -> true }
-            mediaPlayer.prepareAsync()
-        } catch (_: Exception) { }
+            player.setOnCompletionListener { source ->
+                if (mediaPlayer === source) {
+                    playbackFinished = true
+                    currentOnComplete()
+                }
+            }
+            player.setOnPreparedListener { source ->
+                if (mediaPlayer === source) {
+                    isPrepared = true
+                    actualVideoWidth = source.videoWidth.takeIf { it > 0 } ?: actualVideoWidth
+                    actualVideoHeight = source.videoHeight.takeIf { it > 0 } ?: actualVideoHeight
+                    textureViewRef?.let { updateTextureTransform(it, actualVideoWidth, actualVideoHeight) }
+                }
+            }
+            player.setOnErrorListener { source, _, _ ->
+                if (mediaPlayer === source) {
+                    playbackFinished = true
+                    isPrepared = false
+                    currentOnComplete()
+                }
+                true
+            }
+            player.prepareAsync()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            releasePlayer()
+            currentOnComplete()
+        } finally {
+            runCatching { openedPlayer?.release() }
+            openedSource?.close()
+        }
     }
 
-    LaunchedEffect(isPlaying, isPrepared) {
-        if (!isPrepared) return@LaunchedEffect
+    LaunchedEffect(isPlaying, isPrepared, surface) {
+        if (!isPlaying) playbackFinished = false
+        val player = mediaPlayer ?: return@LaunchedEffect
+        if (!isPrepared || surface == null) return@LaunchedEffect
         try {
             if (isPlaying) {
-                textureViewRef?.let { tv ->
-                    val vw = if (actualVideoWidth > 0) actualVideoWidth else photoWidth
-                    val vh = if (actualVideoHeight > 0) actualVideoHeight else photoHeight
-                    if (vw > 0 && vh > 0) {
-                        updateTextureTransform(tv, vw, vh)
-                    }
+                if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                    currentOnComplete()
+                    return@LaunchedEffect
                 }
-                mediaPlayer.seekTo(0)
-                mediaPlayer.start()
-            } else {
-                if (mediaPlayer.isPlaying) {
-                    mediaPlayer.pause()
-                }
-                mediaPlayer.seekTo(0)
+                player.seekTo(0)
+                player.start()
+            } else if (player.isPlaying) {
+                player.pause()
             }
-        } catch (_: Exception) { }
+        } catch (_: Exception) {
+            playbackFinished = true
+            currentOnComplete()
+        }
+    }
+
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                if (isPrepared) runCatching { mediaPlayer?.pause() }
+                playbackFinished = true
+                currentOnComplete()
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            try {
-                mediaPlayer.reset()
-                mediaPlayer.release()
-                dataSource?.close()
-                dataSource = null
-                surface?.release()
-                surface = null
-                textureViewRef = null
-            } catch (_: Exception) { }
+            textureViewRef?.surfaceTextureListener = null
+            detachSurface()
+            releasePlayer()
+            textureViewRef = null
         }
     }
 
     // 播放激活时平滑淡入，未播放时完全透明以展现高保真原图
     val playerAlpha by animateFloatAsState(
-        targetValue = if (isPlaying && isPrepared) 1f else 0f,
+        targetValue = if (isPlaying && isPrepared && !playbackFinished) 1f else 0f,
         animationSpec = tween(durationMillis = 150),
         label = "motion_player_alpha"
     )
@@ -272,9 +327,9 @@ private fun ActiveMotionPhotoPlayer(
                         }
 
                         override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                            surface?.release()
-                            surface = null
-                            textureViewRef = null
+                            detachSurface()
+                            releasePlayer()
+                            currentOnComplete()
                             return true
                         }
 
@@ -296,23 +351,26 @@ private class MotionPhotoDataSource(
         context.contentResolver.openFileDescriptor(uri, "r")
     } catch (_: Exception) { null }
 
-    private val channel = parcelFd?.let { FileInputStream(it.fileDescriptor).channel }
+    private val stream = parcelFd?.let { ParcelFileDescriptor.AutoCloseInputStream(it) }
+    private val channel = stream?.channel
     val isValid: Boolean = channel != null
 
     override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
-        if (position >= videoLength) return -1
+        if (position < 0 || position >= videoLength || position > Long.MAX_VALUE - videoStart) return -1
         val available = min(size.toLong(), videoLength - position).toInt()
         val byteBuffer = ByteBuffer.wrap(buffer, offset, available)
         val actualPos = videoStart + position
-        return channel?.read(byteBuffer, actualPos) ?: -1
+        return try {
+            channel?.read(byteBuffer, actualPos) ?: -1
+        } catch (_: IOException) {
+            -1
+        }
     }
 
     override fun getSize(): Long = videoLength
 
     override fun close() {
-        try {
-            channel?.close()
-            parcelFd?.close()
-        } catch (_: Exception) { }
+        runCatching { stream?.close() }
+        runCatching { parcelFd?.close() }
     }
 }

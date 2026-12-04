@@ -132,4 +132,27 @@ class DeckReturnModelTest {
             assertTrue(DeckReturnModel.previousShadowDp(p, start) <= DeckReturnModel.previousShadowDp(previousP, start) + 0.0001f)
         }
     }
+
+    @Test
+    fun `fast right flick caps previousX slope so incoming card glides smoothly instead of snapping`() {
+        val initialX = -900f
+        val xAtQuarter = DeckReturnModel.previousX(0.25f, initialX, vx = 7000f)
+        val xAtHalf = DeckReturnModel.previousX(0.50f, initialX, vx = 7000f)
+        // 旧斜率 3.0 时 p=0.25 仅剩 42.2%（冲刺过猛），收束至 1.6 后仍保留 >60% 行程并保持柔和减速
+        assertTrue("Expected >= 60% distance remaining at p=0.25, got $xAtQuarter", xAtQuarter <= initialX * 0.60f)
+        assertTrue("Expected >= 28% distance remaining at p=0.50, got $xAtHalf", xAtHalf <= initialX * 0.28f)
+        assertEquals(0f, DeckReturnModel.previousX(1f, initialX, vx = 7000f), 0.0001f)
+    }
+
+    @Test
+    fun `interrupted right return settle duration scales monotonically with remaining progress`() {
+        val settleEarly = DeckReturnModel.computeInterruptedReturnSettleDurationMs(0.25f)
+        val settleMid = DeckReturnModel.computeInterruptedReturnSettleDurationMs(0.60f)
+        val settleTail = DeckReturnModel.computeInterruptedReturnSettleDurationMs(0.90f)
+        assertTrue(settleEarly in 70..160)
+        assertTrue(settleMid in 70..160)
+        assertTrue(settleTail in 70..160)
+        assertTrue(settleEarly > settleMid)
+        assertTrue(settleMid > settleTail)
+    }
 }

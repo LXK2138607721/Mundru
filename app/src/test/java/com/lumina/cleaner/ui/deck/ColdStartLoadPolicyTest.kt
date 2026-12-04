@@ -136,4 +136,14 @@ class ColdStartLoadPolicyTest {
         val pruned = state.pruneMissingUpcoming(validIds = setOf(1L, 2L, 3L, 99L))
         assertEquals(state, pruned)
     }
+
+    @Test
+    fun `fast start treats partial batch shrunk by missing ghosts as stunted until refilled to requested size`() {
+        // 请求 15 张，超采样 30 张后若因幽灵过多只剩 12 张，必须判定为不足并回退全库扫出满 15 张
+        assertTrue(ColdStartLoadPolicy.isFastBatchStunted(verifiedCount = 12, requestedBatchSize = 15, sampledCount = 30))
+        // 超采样过滤后恰好凑满 15 张则可直接秒起盘
+        assertFalse(ColdStartLoadPolicy.isFastBatchStunted(verifiedCount = 15, requestedBatchSize = 15, sampledCount = 30))
+        // 图库总计仅 8 张时，8 张即完整批次，不误判为缩水
+        assertFalse(ColdStartLoadPolicy.isFastBatchStunted(verifiedCount = 8, requestedBatchSize = 15, sampledCount = 8))
+    }
 }

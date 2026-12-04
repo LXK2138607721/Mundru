@@ -8,7 +8,6 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.temporal.ChronoUnit
 import java.util.Calendar
-import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.random.Random
@@ -131,16 +130,17 @@ class SamplingEngine(
         if (photo.id in burstMemberIds) return true
         val photoTime = photo.effectiveTime()
         val ageMs = if (photoTime > 0L) (now - photoTime).coerceAtLeast(0L) else 0L
-        val bucketLower = photo.bucketName.orEmpty().lowercase(Locale.ROOT)
-        val nameLower = photo.displayName.lowercase(Locale.ROOT)
+        if (ageMs < minOf(OLD_SCREENSHOT_AGE_MS, OLD_SOCIAL_CACHE_AGE_MS)) return false
+        val bucket = photo.bucketName.orEmpty()
+        val name = photo.displayName
 
         if (ageMs >= OLD_SCREENSHOT_AGE_MS &&
-            SCREENSHOT_KEYWORDS.any { kw -> bucketLower.contains(kw) || nameLower.contains(kw) }
+            SCREENSHOT_KEYWORDS.any { kw -> bucket.contains(kw, ignoreCase = true) || name.contains(kw, ignoreCase = true) }
         ) {
             return true
         }
         if (ageMs >= OLD_SOCIAL_CACHE_AGE_MS &&
-            SOCIAL_CACHE_KEYWORDS.any { kw -> bucketLower.contains(kw) }
+            SOCIAL_CACHE_KEYWORDS.any { kw -> bucket.contains(kw, ignoreCase = true) }
         ) {
             return true
         }
@@ -148,23 +148,32 @@ class SamplingEngine(
     }
 
     /** 找出候选池中属于 5 秒内同图集连拍的所有照片 ID */
-    private fun findBurstMemberIds(photos: List<PhotoItem>): Set<Long> {
-        if (photos.size < 2) return emptySet()
+    private fun findBurstMemberIds(sorted: List<PhotoItem>): Set<Long> {
         val burstIds = HashSet<Long>()
-        val byBucket = photos.filter { !it.bucketName.isNullOrBlank() }.groupBy { it.bucketName!! }
-        for ((_, group) in byBucket) {
-            if (group.size < 2) continue
-            val sorted = group.sortedBy { it.effectiveTime() }
-            for (i in 0 until sorted.lastIndex) {
-                val ta = sorted[i].effectiveTime()
-                val tb = sorted[i + 1].effectiveTime()
-                if (ta > 0L && tb > 0L && abs(tb - ta) <= BURST_WINDOW_MS) {
-                    burstIds.add(sorted[i].id)
-                    burstIds.add(sorted[i + 1].id)
-                }
+        val previousByBucket = HashMap<String, PhotoItem>()
+        for (photo in sorted) {
+            val bucket = photo.bucketName?.takeIf { it.isNotBlank() } ?: continue
+            val time = photo.effectiveTime()
+            if (time <= 0L) continue
+            val previous = previousByBucket.put(bucket, photo) ?: continue
+            if (time - previous.effectiveTime() <= BURST_WINDOW_MS) {
+                burstIds.add(previous.id)
+                burstIds.add(photo.id)
             }
         }
         return burstIds
+    }
+
+    private fun sample(pool: List<PhotoItem>, count: Int): List<PhotoItem> {
+        val candidates = pool.toMutableList()
+        val limit = count.coerceAtMost(candidates.size)
+        for (index in 0 until limit) {
+            val swapIndex = random.nextInt(index, candidates.size)
+            val photo = candidates[swapIndex]
+            candidates[swapIndex] = candidates[index]
+            candidates[index] = photo
+        }
+        return candidates.subList(0, limit)
     }
 
     private fun arePairRelated(a: PhotoItem, b: PhotoItem, dHashMap: Map<Long, Long>): Boolean {
@@ -212,37 +221,19 @@ class SamplingEngine(
                 return
             }
             val (junk, normal) = pool.partition { isJunkCandidate(it, burstMemberIds, now) }
-            val junkPool = junk.shuffled(random)
-            val normalPool = normal.shuffled(random)
-
-            if (junkPool.isEmpty() || normalPool.isEmpty()) {
-                for (p in pool.shuffled(random)) {
+            if (junk.isEmpty() || normal.isEmpty()) {
+                for (p in sample(pool, needed)) {
                     if (picked.size >= quota) break
                     if (pickedIds.add(p.id)) picked.add(p)
                 }
                 return
             }
 
-            // 期望严格等于 needed * 0.28，兼顾回忆与清理效率
+            // Redistribute the requested mix when one pool is smaller than its quota.
             val targetJunk = floor(needed * JUNK_MIX_RATIO + random.nextDouble()).toInt()
-                .coerceIn(0, minOf(needed, junkPool.size))
-            val targetNormal = (needed - targetJunk).coerceAtMost(normalPool.size)
-
-            for (i in 0 until targetJunk) {
-                val p = junkPool[i]
-                if (pickedIds.add(p.id)) picked.add(p)
-            }
-            for (i in 0 until targetNormal) {
-                val p = normalPool[i]
-                if (pickedIds.add(p.id)) picked.add(p)
-            }
-            // 若任一池不足，从剩余项补齐
-            if (picked.size < quota) {
-                val rest = (junkPool.drop(targetJunk) + normalPool.drop(targetNormal)).shuffled(random)
-                for (p in rest) {
-                    if (picked.size >= quota) break
-                    if (pickedIds.add(p.id)) picked.add(p)
-                }
+                .coerceIn((needed - normal.size).coerceAtLeast(0), minOf(needed, junk.size))
+            for (photo in sample(junk, targetJunk) + sample(normal, needed - targetJunk)) {
+                if (pickedIds.add(photo.id)) picked.add(photo)
             }
         }
 
@@ -281,12 +272,17 @@ class SamplingEngine(
                             item.id != seed.id && !arePairRelated(seed, item, dHashMap)
                         }.reversed()
 
-                        val swapCount = minOf(companions.size, replaceableIndices.size)
-                        for (i in 0 until swapCount) {
-                            val replaceAt = replaceableIndices[i]
+                        val openSlots = replaceableIndices.toMutableList()
+                        for (companion in companions) {
+                            val count = reviewStates[companion.id]?.viewCount ?: 0
+                            val slot = openSlots.indexOfFirst { index ->
+                                (reviewStates[picked[index].id]?.viewCount ?: 0) >= count
+                            }
+                            if (slot < 0) continue
+                            val replaceAt = openSlots.removeAt(slot)
                             pickedIds.remove(picked[replaceAt].id)
-                            picked[replaceAt] = companions[i]
-                            pickedIds.add(companions[i].id)
+                            picked[replaceAt] = companion
+                            pickedIds.add(companion.id)
                         }
                     }
                 }
@@ -364,8 +360,8 @@ class SamplingEngine(
             return arrangeAdjacentBurstsAndSimilar(eligiblePhotos, dHashMap)
         }
 
-        val burstMemberIds = findBurstMemberIds(eligiblePhotos)
         val sorted = eligiblePhotos.sortedWith(compareBy<PhotoItem> { it.effectiveTime() }.thenBy { it.id })
+        val burstMemberIds = findBurstMemberIds(sorted)
 
         val bucketCount = 5.coerceAtMost(batchSize)
         val selected = mutableListOf<PhotoItem>()
@@ -425,29 +421,22 @@ class SamplingEngine(
 
         val cooledHistorical = filterWithCooldown(historicalPhotos, reviewStates, now)
 
-        val onThisDayPhotos = cooledHistorical.filter { photo ->
-            val photoTime = photo.effectiveTime()
-            val date = Instant.ofEpochMilli(photoTime).atZone(zone).toLocalDate()
+        val anniversaryRanks = HashMap<Long, Int>()
+        for (photo in cooledHistorical) {
+            val date = Instant.ofEpochMilli(photo.effectiveTime()).atZone(zone).toLocalDate()
             val anniversary = date.withYear(today.year)
-            date.year < today.year && (-1L..1L).any { yearOffset ->
-                abs(ChronoUnit.DAYS.between(today, anniversary.plusYears(yearOffset))) <= 5L
+            if (date.year < today.year && (-1L..1L).any { yearOffset ->
+                    abs(ChronoUnit.DAYS.between(today, anniversary.plusYears(yearOffset))) <= 5L
+                }
+            ) {
+                anniversaryRanks[photo.id] = random.nextInt()
             }
-        }.shuffled(random)
-
-        if (onThisDayPhotos.size >= batchSize) {
-            return onThisDayPhotos.take(batchSize)
         }
-
-        val result = onThisDayPhotos.toMutableList()
-        val pickedIds = result.map { it.id }.toMutableSet()
-
-        val oldestHistorical = cooledHistorical
-            .filter { it.id !in pickedIds }
-            .sortedWith(compareBy<PhotoItem> { reviewStates[it.id]?.viewCount ?: 0 }.thenBy { it.effectiveTime() })
-            .take(batchSize - result.size)
-
-        result.addAll(oldestHistorical)
-        return result
+        val priority = compareBy<PhotoItem> { reviewStates[it.id]?.viewCount ?: 0 }
+            .thenBy { it.id !in anniversaryRanks }
+            .thenBy { anniversaryRanks[it.id]?.toLong() ?: it.effectiveTime() }
+            .thenBy { it.id }
+        return firstByPriority(cooledHistorical, batchSize, priority)
     }
 
     /**
@@ -504,9 +493,27 @@ class SamplingEngine(
         reviewStates: Map<Long, PhotoReviewState> = emptyMap()
     ): List<PhotoItem> {
         if (batchSize <= 0) return emptyList()
-        return filterWithCooldown(allPhotos.filter { it.hasKnownFileSize }, reviewStates)
-            .sortedWith(compareByDescending<PhotoItem> { it.size }.thenBy { it.id })
-            .take(batchSize)
+        val bySize = compareByDescending<PhotoItem> { it.size }.thenBy { it.id }
+        val eligible = filterWithCooldown(allPhotos.filter { it.hasKnownFileSize }, reviewStates)
+        return firstByPriority(eligible, batchSize, bySize)
+    }
+
+    private fun firstByPriority(
+        photos: List<PhotoItem>,
+        limit: Int,
+        priority: Comparator<PhotoItem>
+    ): List<PhotoItem> {
+        if (limit <= 0) return emptyList()
+        val selected = java.util.PriorityQueue(priority.reversed())
+        for (photo in photos) {
+            if (selected.size < limit) {
+                selected.add(photo)
+            } else if (priority.compare(photo, selected.peek()) < 0) {
+                selected.poll()
+                selected.add(photo)
+            }
+        }
+        return selected.sortedWith(priority)
     }
 
     /**
@@ -519,6 +526,7 @@ class SamplingEngine(
 
         for (photo in allPhotos) {
             val time = photo.effectiveTime()
+            if (time <= 0L) continue
             calendar.timeInMillis = time
             val key = calendar.get(Calendar.YEAR) * 100 + (calendar.get(Calendar.MONTH) + 1)
             counts[key] = (counts[key] ?: 0) + 1

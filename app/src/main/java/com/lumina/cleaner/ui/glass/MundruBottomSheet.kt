@@ -1,6 +1,7 @@
 package com.lumina.cleaner.ui.glass
 
 import androidx.activity.compose.BackHandler
+import kotlinx.coroutines.Job
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.spring
@@ -73,10 +74,12 @@ fun MundruBottomSheet(
     var dragOffsetPx by remember { mutableFloatStateOf(0f) }
     var sheetHeightPx by remember { mutableIntStateOf(with(density) { 420.dp.roundToPx() }) }
     var isClosing by remember { mutableStateOf(false) }
+    var reboundJob by remember { mutableStateOf<Job?>(null) }
 
     fun triggerDismiss(afterHide: (() -> Unit)? = null) {
         if (isClosing) return
         isClosing = true
+        reboundJob?.cancel()
         coroutineScope.launch {
             progress.animateTo(
                 targetValue = 0f,
@@ -101,7 +104,7 @@ fun MundruBottomSheet(
         )
     }
 
-    BackHandler(enabled = !isClosing) {
+    BackHandler {
         triggerDismiss(null)
     }
 
@@ -161,11 +164,12 @@ fun MundruBottomSheet(
                         .fillMaxWidth()
                         .pointerInput(Unit) {
                             detectVerticalDragGestures(
+                                onDragStart = { reboundJob?.cancel() },
                                 onDragEnd = {
                                     if (dragOffsetPx > dismissThresholdPx) {
                                         triggerDismiss(null)
                                     } else {
-                                        coroutineScope.launch {
+                                        reboundJob = coroutineScope.launch {
                                             Animatable(dragOffsetPx).animateTo(
                                                 targetValue = 0f,
                                                 animationSpec = spring(dampingRatio = 0.82f, stiffness = 520f)
@@ -176,6 +180,7 @@ fun MundruBottomSheet(
                                     }
                                 },
                                 onDragCancel = {
+                                    reboundJob?.cancel()
                                     dragOffsetPx = 0f
                                 },
                                 onVerticalDrag = { change, dragAmount ->

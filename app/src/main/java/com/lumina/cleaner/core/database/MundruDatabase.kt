@@ -20,10 +20,11 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 @Database(
     entities = [
         PhotoEntity::class,
-        LocalTrashEntity::class
+        LocalTrashEntity::class,
+        DeletedPhotoReviews::class
     ],
-    version = 5,
-    exportSchema = false
+    version = 6,
+    exportSchema = true
 )
 abstract class MundruDatabase : RoomDatabase() {
 
@@ -38,6 +39,16 @@ abstract class MundruDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS deleted_photo_reviews (id INTEGER NOT NULL PRIMARY KEY, count INTEGER NOT NULL)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_photos_uriString ON photos(uriString)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_local_trash_uriString ON local_trash(uriString)")
+                // Older fingerprints were calculated without applying EXIF orientation.
+                db.execSQL("UPDATE photos SET dHash = NULL WHERE dHash IS NOT NULL")
+            }
+        }
+
         @Volatile
         private var instance: MundruDatabase? = null
 
@@ -49,8 +60,7 @@ abstract class MundruDatabase : RoomDatabase() {
                     DB_NAME
                 )
                     .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING) // 启用 WAL 并发读取模式
-                    .addMigrations(MIGRATION_4_5)
-                    .fallbackToDestructiveMigration()
+                    .addMigrations(MIGRATION_4_5, MIGRATION_5_6)
                     .build().also { instance = it }
             }
         }

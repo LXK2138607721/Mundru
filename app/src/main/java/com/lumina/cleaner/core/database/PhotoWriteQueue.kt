@@ -1,10 +1,14 @@
 package com.lumina.cleaner.core.database
 
+import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 
 /**
@@ -15,7 +19,8 @@ import kotlinx.coroutines.launch
  */
 internal class PhotoWriteQueue(
     private val scope: CoroutineScope,
-    private val dispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val onWriteFailure: (Exception) -> Unit = { Log.e("PhotoWriteQueue", "Database write failed", it) }
 ) {
     private val lock = Any()
     private var tail: Job? = null
@@ -25,7 +30,13 @@ internal class PhotoWriteQueue(
             val previous = tail
             val job = scope.launch(dispatcher) {
                 previous?.join()
-                write()
+                try {
+                    write()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    onWriteFailure(e)
+                }
             }
             tail = job
             return job
@@ -68,10 +79,17 @@ internal class ReviewWriteCoalescer(
                 scheduledFlushJob = null
                 enqueuePending()
             } else {
-                scheduledFlushJob = scope.launch(delayDispatcher) {
+                scheduledFlushJob = scope.launch(delayDispatcher, start = CoroutineStart.LAZY) {
                     delay(flushDelayMs)
-                    flushNow()
+                    val scheduledJob = coroutineContext.job
+                    synchronized(lock) {
+                        if (scheduledFlushJob === scheduledJob) {
+                            scheduledFlushJob = null
+                            enqueuePending()
+                        }
+                    }
                 }
+                scheduledFlushJob?.start()
             }
         }
     }

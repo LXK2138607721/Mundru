@@ -26,6 +26,7 @@ internal object DeckReturnModel {
     const val MIN_SCALE = 0.60f
     const val PEAK_SCALE = 1.035f
     private const val DRAG_MIN = 0.66f
+    private const val MAX_PREVIOUS_X_SLOPE = 1.6f
 
     private val secondRest = DeckDepthModel.interpolateSecondLayer(0f)
     private val thirdRest = DeckDepthModel.interpolateThirdLayer(0f)
@@ -46,8 +47,9 @@ internal object DeckReturnModel {
     private fun returnScale(p: Float, start: DeckReturnStart): Float {
         if (p <= SMALLEST_AT) {
             val t = p / SMALLEST_AT
+            val maxFall = 3f * (start.scale - MIN_SCALE).coerceAtLeast(0f)
             val slope = (start.scaleVelocity * DURATION_MILLIS * 0.001f * SMALLEST_AT)
-                .coerceIn(-3f * (start.scale - MIN_SCALE), 0f)
+                .coerceIn(-maxFall, 0f)
             return mix(start.scale, MIN_SCALE, smooth(t)) + slope * t * (1f - t) * (1f - t)
         }
         if (p < PEAK_AT) return mix(MIN_SCALE, PEAK_SCALE, smooth((p - SMALLEST_AT) / (PEAK_AT - SMALLEST_AT)))
@@ -77,9 +79,15 @@ internal object DeckReturnModel {
     fun previousX(progress: Float, initialX: Float, vx: Float = 0f): Float {
         if (initialX == 0f) return 0f
         val p = progress.coerceIn(0f, 1f)
-        // 根据剩余距离限制初速度，使上一张始终向中心靠拢而不会越过中心。
-        val slope = (vx * (DURATION_MILLIS / 1000f) / -initialX).coerceIn(0f, 3f)
+        // 限制极端快甩初速斜率（<= 1.6f），保留跟手惯性同时避免连续快滑时卡片在前 120ms 冲刺过猛。
+        val slope = (vx * (DURATION_MILLIS / 1000f) / -initialX).coerceIn(0f, MAX_PREVIOUS_X_SLOPE)
         return initialX * (1f - p) * (1f - p) * (1f + (2f - slope) * p)
+    }
+
+    /** 连续右滑立即抢断时，旧前卡平滑沉入第二层与新前卡消化残余偏移的自适应时长（纯视觉收尾，不阻塞手势）。 */
+    fun computeInterruptedReturnSettleDurationMs(progress: Float): Int {
+        val remaining = (1f - progress.coerceIn(0f, 1f))
+        return (70f + 90f * remaining).toInt().coerceIn(70, 160)
     }
 
     private fun tangent(velocity: Float, limit: Float) =

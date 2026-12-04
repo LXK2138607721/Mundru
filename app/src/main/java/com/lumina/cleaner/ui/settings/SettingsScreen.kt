@@ -99,6 +99,10 @@ private enum class SettingsSheet {
  * 4. 统一样式图标底托、右对齐引导箭头、齐字缩进细分隔线与自绘精巧胶囊开关；
  * 5. 二级弹窗全部升级为现代圆角 ModalBottomSheet。
  */
+private val ThemeModes = AppThemeMode.entries
+private val BatchSizes = listOf(5, 10, 15, 20, 30)
+private val HapticIntensities = HapticIntensity.entries
+
 @Composable
 fun SettingsScreen(
     currentBatchSize: Int,
@@ -270,11 +274,7 @@ fun SettingsScreen(
                         Spacer(modifier = Modifier.height(12.dp))
 
                         LiquidSlidingSegmentedControl(
-                            items = listOf(
-                                AppThemeMode.FOLLOW_SYSTEM,
-                                AppThemeMode.LIGHT,
-                                AppThemeMode.DARK
-                            ),
+                            items = ThemeModes,
                             selectedItem = currentThemeMode,
                             isDark = isDark,
                             onSelect = { mode ->
@@ -316,7 +316,7 @@ fun SettingsScreen(
                         Spacer(modifier = Modifier.height(12.dp))
 
                         LiquidSlidingSegmentedControl(
-                            items = listOf(5, 10, 15, 20, 30),
+                            items = BatchSizes,
                             selectedItem = currentBatchSize,
                             isDark = isDark,
                             onSelect = { size ->
@@ -358,12 +358,7 @@ fun SettingsScreen(
                         Spacer(modifier = Modifier.height(12.dp))
 
                         LiquidSlidingSegmentedControl(
-                            items = listOf(
-                                HapticIntensity.OFF,
-                                HapticIntensity.LIGHT,
-                                HapticIntensity.MEDIUM,
-                                HapticIntensity.STRONG
-                            ),
+                            items = HapticIntensities,
                             selectedItem = selectedIntensity,
                             isDark = isDark,
                             onSelect = { intensity ->
@@ -437,7 +432,6 @@ fun SettingsScreen(
                 SectionHeader("隐私与其他")
 
                 SettingsGlassCard(isDark = isDark) {
-                    // 后台隐私遮挡（保留一句克制说明，让用户明确作用）
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -457,14 +451,14 @@ fun SettingsScreen(
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.padding(end = 12.dp)) {
                                 Text(
-                                    text = "后台隐私遮挡",
+                                    text = "屏幕防窥",
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Text(
-                                    text = "切到后台时自动隐藏相册画面",
+                                    text = "禁止截屏和录屏，隐藏多任务预览",
                                     fontSize = 11.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -895,7 +889,7 @@ private fun PrivacyBottomSheet(
             Spacer(modifier = Modifier.height(12.dp))
             PrivacyPledgeItem("删图需系统确认", "彻底删除会交由系统相册再次确认，绝不私自删图。")
             Spacer(modifier = Modifier.height(12.dp))
-            PrivacyPledgeItem("切后台自动遮挡", "开启隐私遮挡后，切回桌面或切换应用时自动隐藏画面。")
+            PrivacyPledgeItem("屏幕防窥", "开启后禁止截屏和录屏，切到后台时隐藏多任务预览。")
 
             Spacer(modifier = Modifier.height(22.dp))
 

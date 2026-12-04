@@ -16,6 +16,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableFloatState
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -25,7 +26,8 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.TextStyle
@@ -33,6 +35,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lumina.cleaner.ui.deck.DeckTrashArcModel
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 private val TrashVermilion = Color(0xFFEA4335)
@@ -65,22 +68,19 @@ fun LiquidTrashPill(
     val impactScaleY = remember { Animatable(1f) }
     val rippleProgress = remember { Animatable(1f) }
 
-    val pull = trashPullState.floatValue
-    val thresholdReached = trashThresholdState.value
+    fun pullLidAngle(): Float =
+        DeckTrashArcModel.lidOpenDegrees(trashPullState.floatValue, trashThresholdState.value)
 
-    // 拉扯张力实时驱动桶盖掀开与未达阈值柔和闭合
-    LaunchedEffect(pull, thresholdReached) {
-        val targetLid = DeckTrashArcModel.lidOpenDegrees(pull, thresholdReached)
-        if (pull > 0.01f || thresholdReached) {
-            lidAngle.animateTo(
-                targetValue = targetLid,
-                animationSpec = spring(dampingRatio = 0.68f, stiffness = 560f)
-            )
-        } else if (lidAngle.value > 0.5f && impactScaleX.value in 0.96f..1.04f) {
-            lidAngle.animateTo(
-                targetValue = 0f,
-                animationSpec = spring(dampingRatio = 0.72f, stiffness = 420f)
-            )
+    LaunchedEffect(trashPullState, trashThresholdState) {
+        var lastOpenAngle = 0f
+        snapshotFlow { pullLidAngle() }.collectLatest { angle ->
+            if (angle > 0f) {
+                lastOpenAngle = angle
+            } else if (lastOpenAngle > 0f) {
+                lidAngle.snapTo(lastOpenAngle)
+                lastOpenAngle = 0f
+                lidAngle.animateTo(0f, spring(dampingRatio = 0.72f, stiffness = 420f))
+            }
         }
     }
 
@@ -119,13 +119,7 @@ fun LiquidTrashPill(
 
     val baseTint = if (isDark) Color(0x4C1A1C24) else Color(0x74FFFFFF)
     val activeRedTint = if (isDark) Color(0x78EA4335) else Color(0x52EA4335)
-    val dynamicTint = lerp(baseTint, activeRedTint, (pull * 0.85f).coerceIn(0f, 1f))
-
-    val iconTint = when {
-        thresholdReached || pull > 0.25f -> TrashVermilion
-        trashCount > 0 -> MaterialTheme.colorScheme.error
-        else -> MaterialTheme.colorScheme.onSurface
-    }
+    val iconTint = if (trashCount > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
 
     // 外层非变换锚点容器：确保测得的 trashTargetInRoot 始终为静息像素中心
     Box(
@@ -156,7 +150,7 @@ fun LiquidTrashPill(
             cornerRadius = 22.dp,
             blurRadius = 16.dp,
             refractionStrengthDp = 11.dp,
-            tintColor = dynamicTint,
+            tintColor = baseTint,
             elevation = if (isDark) 8.dp else 10.dp,
             staticBackdropCache = staticBackdropCache,
             backdropCacheKey = backdropCacheKey,
@@ -165,6 +159,7 @@ fun LiquidTrashPill(
             modifier = Modifier
                 .heightIn(min = 40.dp)
                 .widthIn(min = 40.dp)
+                .semantics { contentDescription = "回收站，当前 $trashCount 张" }
                 .graphicsLayer {
                     val pullNow = trashPullState.floatValue
                     val pullScale = 1f + 0.14f * pullNow
@@ -174,6 +169,13 @@ fun LiquidTrashPill(
                     translationY = 2.dp.toPx() * pullNow
                 }
         ) {
+            Box(Modifier.matchParentSize().drawBehind {
+                val amount = (trashPullState.floatValue * 0.85f).coerceIn(0f, 1f)
+                if (amount > 0f) {
+                    drawRoundRect(activeRedTint.copy(alpha = activeRedTint.alpha * amount),
+                        cornerRadius = CornerRadius(22.dp.toPx()))
+                }
+            })
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -184,7 +186,10 @@ fun LiquidTrashPill(
             ) {
                 AnimatedTrashIcon(
                     tint = iconTint,
-                    lidOpenDegrees = { lidAngle.value },
+                    lidOpenDegrees = { pullLidAngle().takeIf { it > 0f } ?: lidAngle.value },
+                    tintOnDraw = {
+                        if (trashThresholdState.value || trashPullState.floatValue > 0.25f) TrashVermilion else iconTint
+                    },
                     size = 20.dp
                 )
                 if (trashCount > 0) {

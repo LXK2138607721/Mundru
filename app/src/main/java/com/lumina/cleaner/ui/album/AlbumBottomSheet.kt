@@ -187,6 +187,9 @@ fun AlbumBottomSheet(
                                 if (thumbRequest != null) {
                                     AsyncImage(
                                         model = thumbRequest,
+                                        onSuccess = { result ->
+                                            (result.result.drawable as? android.graphics.drawable.Animatable)?.stop()
+                                        },
                                         contentDescription = album.name,
                                         contentScale = ContentScale.Crop
                                     )

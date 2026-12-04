@@ -68,6 +68,8 @@ class DeckGestureCoordinator(
 
     // 同方向直接跟手更新也必须参与取消，不能在松手或接管后写回旧值。
     private var dragDepthJob: Job? = null
+    private var targetOffsetX = 0f
+    private var targetOffsetY = 0f
 
     // 上一次拖拽确立的意图方向
     var lastDragIntent: SwipeIntent = SwipeIntent.NONE
@@ -299,8 +301,6 @@ class DeckGestureCoordinator(
     ) {
         if (isCommittingSwipe) return
 
-        dragDepthJob?.cancel()
-        dragDepthJob = null
         lastHThreshold = hThreshold
         lastVThreshold = vThreshold
 
@@ -338,6 +338,8 @@ class DeckGestureCoordinator(
 
         if (shouldStartTransition) {
             hasUnsettledDepth = false
+            dragDepthJob?.cancel()
+            dragDepthJob = null
             // 意图切换、反向、大幅更新或接管未消化落差：立即取消旧动画，从当前进度平滑重定向至最新目标
             depthTransitionJob?.cancel()
             depthTransitionJob = updateJobScope.launch {
@@ -360,12 +362,17 @@ class DeckGestureCoordinator(
             }
         } else {
             // 若当前无活跃过渡动画，1:1 直接跟手
-            if (!isTransitionActive && targetDepthP != currentP) {
-                val capturedPhotoId = currentPhotoId
-                val capturedEpoch = gestureEpoch
-                dragDepthJob = updateJobScope.launch {
-                    if (!isDragging || currentPhotoId != capturedPhotoId || gestureEpoch != capturedEpoch) return@launch
-                    animDepthProgress.snapTo(targetDepthP)
+            if (!isTransitionActive && (targetDepthP != currentP || dragDepthJob?.isActive == true)) {
+                if (dragDepthJob?.isActive != true) {
+                    val capturedPhotoId = currentPhotoId
+                    val capturedEpoch = gestureEpoch
+                    dragDepthJob = updateJobScope.launch {
+                        while (isDragging && currentPhotoId == capturedPhotoId && gestureEpoch == capturedEpoch) {
+                            val target = pendingTargetDepthP
+                            animDepthProgress.snapTo(target)
+                            if (target == pendingTargetDepthP) break
+                        }
+                    }
                 }
             }
             // 若过渡正在进行且属于同向小幅位移，由收敛循环自动吸纳最新 pendingTargetDepthP
@@ -383,17 +390,23 @@ class DeckGestureCoordinator(
         updateJobScope: CoroutineScope = scope
     ) {
         if (isCommittingSwipe || !isDragging) return
-        val capturedPhotoId = currentPhotoId
-        val capturedEpoch = gestureEpoch
-        dragVisualJob?.cancel()
+        targetOffsetX = targetX
+        targetOffsetY = targetY
         if (animOffsetX.value == targetX && animOffsetY.value == targetY) {
+            dragVisualJob?.cancel()
             dragVisualJob = null
-            return
-        }
-        dragVisualJob = updateJobScope.launch {
-            if (!isDragging || currentPhotoId != capturedPhotoId || gestureEpoch != capturedEpoch) return@launch
-            if (animOffsetX.value != targetX) animOffsetX.snapTo(targetX)
-            if (animOffsetY.value != targetY) animOffsetY.snapTo(targetY)
+        } else if (dragVisualJob?.isActive != true) {
+            val capturedPhotoId = currentPhotoId
+            val capturedEpoch = gestureEpoch
+            dragVisualJob = updateJobScope.launch {
+                while (isDragging && currentPhotoId == capturedPhotoId && gestureEpoch == capturedEpoch) {
+                    val x = targetOffsetX
+                    val y = targetOffsetY
+                    if (animOffsetX.value != x) animOffsetX.snapTo(x)
+                    if (animOffsetY.value != y) animOffsetY.snapTo(y)
+                    if (targetOffsetX == x && targetOffsetY == y) break
+                }
+            }
         }
     }
 

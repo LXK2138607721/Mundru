@@ -19,7 +19,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.graphicsLayer
+import com.lumina.cleaner.BuildConfig
+import com.lumina.cleaner.core.util.MundruPerfTrace
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -82,9 +86,16 @@ internal const val LIQUID_VORTEX_AGSL = """
         half alpha = clamp(max(sampleG.a, max(sampleR.a, sampleB.a)), half(0.0), half(1.0));
         half3 rgb = half3(sampleR.r, sampleG.g, sampleB.b);
 
-        return half4(rgb, alpha);
+        half fade = half(clamp(1.0 - (progress - 0.68) / 0.32, 0.0, 1.0));
+        return half4(rgb * fade, alpha * fade);
     }
 """
+
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+internal fun createVortexShader(): RuntimeShader = RuntimeShader(
+    if (MundruPerfTrace.optimizedVortex) LIQUID_VORTEX_AGSL
+    else LIQUID_VORTEX_AGSL.replace("return half4(rgb * fade, alpha * fade);", "return half4(rgb, alpha);")
+)
 
 private val VortexInhaleEasing = CubicBezierEasing(0.45f, 0.0f, 0.82f, 0.30f)
 private val VortexEmergeEasing = CubicBezierEasing(0.16f, 1.0f, 0.30f, 1.0f)
@@ -92,10 +103,10 @@ private val VortexEmergeEasing = CubicBezierEasing(0.16f, 1.0f, 0.30f, 1.0f)
 /**
  * 液态光学漩涡换批控制器 (LiquidVortexState)
  *
- * 两段式 120fps 单调平滑编排（全程约 490ms，0 转圈、0 过冲回缩抖动）：
- * 1. Inhale（0..195ms）：旧卡堆平滑加速旋卷收束至中心光学奇点，同时后台并发完成选图与首 3 张预解码；
+ * 两段式 120fps 单调平滑编排：
+ * 1. Inhale（150ms）：旧卡堆平滑加速旋卷收束至中心光学奇点，同时后台并发完成选图与首图预解码；
  * 2. Singularity Swap：在 alpha=0 奇点瞬间提交新批次并静默等待 1 帧完成布局与首图绑定，消除首帧跳帧；
- * 3. Emerge（195..490ms）：以严格单调缓出曲线（<= 1.000x，绝不过冲回缩）反向旋展，新三层卡堆丝滑舒展至最大并沉静定格。
+ * 3. Emerge（220ms）：以严格单调缓出曲线（<= 1.000x，绝不过冲回缩）反向旋展，新三层卡堆丝滑舒展至最大并沉静定格。
  * 静止时 [isActive] 为 false，RenderEffect 完全置空，0 GPU 额外开销。
  */
 @Stable
@@ -107,6 +118,35 @@ class LiquidVortexState {
     var isActive by mutableStateOf(false)
         private set
     private var activeToken: Int = 0
+    private var activeTrace: Int? = null
+    private var refreshId = 0
+    private var firstFramePending = false
+    private var readyPending = false
+    private var measuredFrontId: Long? = null
+
+    internal fun measureRefresh(animate: Boolean) {
+        if (readyPending) MundruPerfTrace.markRefresh("cancelled", refreshId)
+        firstFramePending = animate
+        readyPending = animate
+        measuredFrontId = null
+        if (animate) MundruPerfTrace.markRefresh("input", ++refreshId)
+    }
+
+    internal fun measureLayerUpdate() {
+        if (!firstFramePending) return
+        firstFramePending = false
+        MundruPerfTrace.markRefresh("first-frame", refreshId)
+    }
+
+    internal fun measureBatch(frontId: Long?) {
+        measuredFrontId = frontId
+    }
+
+    internal fun measureInteractiveFrame(frontId: Long) {
+        if (!readyPending || isActive || measuredFrontId != frontId) return
+        readyPending = false
+        MundruPerfTrace.markRefresh("ready", refreshId)
+    }
 
     /**
      * 执行完整的「漩涡吸入 -> 毫秒级无缝换批 -> 单调丝滑旋出定格」转场。
@@ -117,14 +157,18 @@ class LiquidVortexState {
         onStartHaptic: () -> Unit,
         onEmergeHaptic: () -> Unit,
         prepareNextBatch: suspend () -> (() -> Unit)
-    ) {
+    ): Unit = MundruPerfTrace.asyncSection("Mundru:vortex-transition") {
+        MundruPerfTrace.markMode()
         val myToken = ++activeToken
         val interruptedMidFlight = isActive && vortexProgress.value > 0.02f
+        val compactProfileTiming = BuildConfig.PERFORMANCE_PROFILE && MundruPerfTrace.optimizedVortex
+        val inhaleMillis = if (compactProfileTiming) 150 else 195
+        val emergeMillis = if (compactProfileTiming) 220 else 285
+        if (!isActive) activeTrace = MundruPerfTrace.beginAsync("Mundru:vortex-active")
         isActive = true
         direction = 1f
-        onStartHaptic()
-
         try {
+            onStartHaptic()
             var commitNextBatch: (() -> Unit)? = null
             if (!interruptedMidFlight) {
                 vortexProgress.snapTo(0f)
@@ -136,25 +180,25 @@ class LiquidVortexState {
             coroutineScope {
                 launch {
                     val currentP = vortexProgress.value.coerceIn(0f, 1f)
-                    val inhaleDurationMs = ((1f - currentP) * 195f).toInt().coerceIn(85, 195)
+                    val inhaleDurationMs = ((1f - currentP) * inhaleMillis).toInt().coerceIn(85, inhaleMillis)
                     vortexProgress.animateTo(
                         targetValue = 1f,
                         animationSpec = tween(durationMillis = inhaleDurationMs, easing = VortexInhaleEasing)
                     )
                 }
                 launch {
-                    if (!interruptedMidFlight) {
-                        // 让出漩涡起步前 3 帧 CPU 黄金窗口，随后启动抽样与首图预解码（内部自动切 IO/Default，远早于 195ms 吸入终点）
+                    if (!compactProfileTiming && !interruptedMidFlight) {
+                        // 让出漩涡起步前 3 帧 CPU 黄金窗口，随后启动抽样与首图预解码（远早于 195ms 吸入终点）
                         delay(24L)
                     }
-                    commitNextBatch = prepareNextBatch()
+                    commitNextBatch = MundruPerfTrace.asyncSection("Mundru:vortex-prepare-batch") { prepareNextBatch() }
                 }
             }
 
             // 奇点无感交接：在完全透明状态下提交新批次，并静默等待 1 帧完成新卡堆布局与纹理绑定后再旋出
             direction = -1f
             bloomProgress.snapTo(0f)
-            commitNextBatch?.invoke()
+            MundruPerfTrace.section("Mundru:vortex-commit-batch") { commitNextBatch?.invoke() }
             withFrameNanos { }
             onEmergeHaptic()
 
@@ -163,22 +207,28 @@ class LiquidVortexState {
                 launch {
                     vortexProgress.animateTo(
                         targetValue = 0f,
-                        animationSpec = tween(durationMillis = 285, easing = VortexEmergeEasing)
+                        animationSpec = tween(durationMillis = emergeMillis, easing = VortexEmergeEasing)
                     )
                 }
                 launch {
                     bloomProgress.animateTo(
                         targetValue = 1f,
-                        animationSpec = tween(durationMillis = 285, easing = VortexEmergeEasing)
+                        animationSpec = tween(durationMillis = emergeMillis, easing = VortexEmergeEasing)
                     )
                 }
             }
         } finally {
             // 仅当未被更新一轮的漩涡接管时才复位，彻底杜绝连按取消瞬间的画面跳回与离屏重录抖动
             if (activeToken == myToken) {
-                vortexProgress.snapTo(0f)
-                bloomProgress.snapTo(1f)
                 isActive = false
+                MundruPerfTrace.endAsync("Mundru:vortex-active", activeTrace)
+                activeTrace = null
+                withContext(NonCancellable) {
+                    if (activeToken == myToken) {
+                        vortexProgress.snapTo(0f)
+                        bloomProgress.snapTo(1f)
+                    }
+                }
             }
         }
     }
@@ -200,12 +250,14 @@ fun Modifier.liquidVortexEffect(
     val useAgslVortex = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
         perfTier != DevicePerformanceTier.LOW
     val shader = if (useAgslVortex) {
-        remember { RuntimeShader(LIQUID_VORTEX_AGSL) }
+        remember { createVortexShader() }
     } else null
 
     this.graphicsLayer {
         val p = state.vortexProgress.value.coerceIn(0f, 1f)
-        if (!state.isActive && p <= 0.002f) {
+        val alignCards = MundruPerfTrace.alignVortexCards
+        val inlineFade = MundruPerfTrace.optimizedVortex
+        if ((alignCards && p <= 0.008f) || (!state.isActive && p <= 0.002f)) {
             scaleX = 1f
             scaleY = 1f
             rotationZ = 0f
@@ -214,22 +266,35 @@ fun Modifier.liquidVortexEffect(
             return@graphicsLayer
         }
 
-        // 严格单调的空间汇聚与展开（始终 <= 1.0f，绝不过冲回缩）
-        val p2 = p * p
-        val s = (1f - 0.48f * p2).coerceIn(0.50f, 1f)
-        scaleX = s
-        scaleY = s
-        rotationZ = state.direction * p2 * 14f
-        alpha = (1f - ((p - 0.68f) / 0.32f).coerceIn(0f, 1f)).coerceIn(0f, 1f)
+        MundruPerfTrace.section("Mundru:vortex-layer-update") {
+            // 严格单调的空间汇聚与展开（始终 <= 1.0f，绝不过冲回缩）
+            val p2 = p * p
+            val s = (1f - 0.48f * p2).coerceIn(0.50f, 1f)
+            scaleX = s
+            scaleY = s
+            val fade = (1f - ((p - 0.68f) / 0.32f).coerceIn(0f, 1f)).coerceIn(0f, 1f)
+            if (inlineFade && fade <= 0.004f) {
+                alpha = 0f
+                renderEffect = null
+                rotationZ = 0f
+                return@section
+            }
 
-        // 中高端设备满血启用单通道 AGSL 光学旋涡折射；完全透明奇点帧跳过无效全屏着色器计算
-        if (useAgslVortex && shader != null && p > 0.008f && alpha > 0.004f && size.width > 4f && size.height > 4f) {
-            shader.setFloatUniform("resolution", size.width, size.height)
-            shader.setFloatUniform("progress", p)
-            shader.setFloatUniform("direction", state.direction)
-            renderEffect = RenderEffect.createRuntimeShaderEffect(shader, "content").asComposeRenderEffect()
-        } else {
-            renderEffect = null
+            val applyShader = shader != null && !MundruPerfTrace.skipVortexEffect &&
+                p > 0.008f && fade > 0.004f && size.width > 4f && size.height > 4f
+            alpha = if (inlineFade && applyShader) 1f else fade
+            rotationZ = if (alignCards && !applyShader) 0f else state.direction * p2 * 14f
+            renderEffect = if (applyShader) {
+                MundruPerfTrace.section("Mundru:vortex-render-effect") {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        shader.setFloatUniform("resolution", size.width, size.height)
+                        shader.setFloatUniform("progress", p)
+                        shader.setFloatUniform("direction", state.direction)
+                        RenderEffect.createRuntimeShaderEffect(shader, "content").asComposeRenderEffect()
+                    } else null
+                }
+            } else null
+            if (BuildConfig.PERFORMANCE_PROFILE && p > 0.008f) state.measureLayerUpdate()
         }
     }
 }

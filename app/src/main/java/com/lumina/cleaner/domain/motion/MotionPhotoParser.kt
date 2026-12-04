@@ -1,9 +1,8 @@
 package com.lumina.cleaner.domain.motion
 
-import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
-import android.provider.MediaStore
+import android.os.ParcelFileDescriptor
 import androidx.exifinterface.media.ExifInterface
 import java.io.InputStream
 import java.util.Locale
@@ -25,13 +24,30 @@ typealias MotionPhotoMetadata = ParsedMediaMetadata
  * 支持厂商：Google Pixel、华为/荣耀、小米、vivo/iQOO、OPPO/一加、三星
  * 特性：
  * - 非 JPEG/HEIF 格式（PNG/GIF/WebP/BMP）秒级跳过 EXIF 与尾部 MP4 扫描；
- * - 尾部扫描采用可复用 64KB 分块滑窗（带 8 字节跨块重叠），彻底消除 512KB LOS 大数组垃圾与 GC 尖峰。
+ * - 尾部扫描采用可复用 64KB 分块滑窗（跨块保留完整 MP4 头），彻底消除 512KB LOS 大数组垃圾与 GC 尖峰。
  */
 object MotionPhotoParser {
 
-    internal const val TAIL_SCAN_LIMIT_BYTES = 512 * 1024L
+    internal const val TAIL_SCAN_LIMIT_BYTES = 8 * 1024 * 1024L
     internal const val TAIL_CHUNK_BYTES = 64 * 1024
-    private const val OVERLAP_BYTES = 8
+    private const val FTYP_HEADER_BYTES = 16
+    private const val OVERLAP_BYTES = FTYP_HEADER_BYTES - 1
+    private val itemTagPattern = Regex("""<(?:rdf:li|rdf:Description|Container:Item)\b[^>]*>""", RegexOption.IGNORE_CASE)
+    private val semanticPattern = attributePattern("Item:Semantic")
+    private val lengthPattern = attributePattern("Item:Length")
+    private val offsetPattern = attributePattern(
+        "(?:(?:GCamera|Camera|HwMicroVideo|Huawei|vivo|OPPO|OnePlus|Xiaomi|Samsung):)?(?:MicroVideoOffset|LivePhotoVideoOffset)"
+    )
+    private val hdrHint = Regex(
+        """\b(?:ultra[ _-]?hdr|pro[ _-]?xdr|hdr10|hlg|gain[ _-]?map|hdr_?gm|hdr[ _-]gain[ _-]map|hdrgainmap[a-z0-9_]*)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    internal fun hasHdrHint(vararg metadata: String?): Boolean =
+        metadata.any { it != null && hdrHint.containsMatchIn(it) }
+    private val videoBrands = setOf("isom", "iso2", "iso4", "iso5", "iso6", "mp41", "mp42", "avc1", "hvc1", "hev1", "M4V ", "qt  ", "MSNV", "3gp4", "3gp5", "dash")
+        .map { brand -> brand.fold(0L) { value, character -> (value shl 8) or character.code.toLong() } }
+        .toSet()
 
     fun allocateScratchBuffer(): ByteArray = ByteArray(TAIL_CHUNK_BYTES)
 
@@ -51,161 +67,96 @@ object MotionPhotoParser {
         displayName: String? = null,
         scratchBuffer: ByteArray? = null
     ): ParsedMediaMetadata {
-        val resolver = context.contentResolver
-        var isHdr = detectHdrFromMediaStore(resolver, uri)
-
-        // PNG/GIF/WebP/BMP 不可能携带 JPEG/HEIF 尾部拼接 MP4 实况切片，直接跳过重型 IO 与尾扫
-        if (!canContainMotionPhotoTail(displayName)) {
-            return ParsedMediaMetadata(isMotionPhoto = false, isHdr = isHdr)
-        }
-
-        val fileLength = queryContentLength(resolver, uri) ?: return ParsedMediaMetadata(false, isHdr = isHdr)
-
-        // Step 1: 读取 XMP 与 Exif 提示
-        var xmp: String? = null
-        try {
-            resolver.openInputStream(uri)?.use { input ->
-                val exif = ExifInterface(input)
-                xmp = exif.getAttribute(ExifInterface.TAG_XMP)
-
-                if (!isHdr) {
-                    val software = exif.getAttribute(ExifInterface.TAG_SOFTWARE)?.lowercase() ?: ""
-                    val desc = exif.getAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION)?.lowercase() ?: ""
-                    val comment = exif.getAttribute(ExifInterface.TAG_USER_COMMENT)?.lowercase() ?: ""
-                    val xmpLower = xmp?.lowercase() ?: ""
-
-                    isHdr = software.contains("hdr") || software.contains("ultra hdr") || software.contains("pro xdr") || software.contains("proxdr") ||
-                        desc.contains("hdr") || desc.contains("ultra hdr") ||
-                        comment.contains("hdr") ||
-                        xmpLower.contains("gainmap") || xmpLower.contains("ultrahdr") || xmpLower.contains("hdr_gm") || xmpLower.contains("hdr10")
-                }
-            }
-        } catch (_: Exception) { }
-
-        if (xmp != null) {
-            val itemLength = extractMotionPhotoLength(xmp!!)
-            if (itemLength != null && itemLength in 1 until fileLength) {
-                return ParsedMediaMetadata(
-                    isMotionPhoto = true,
-                    videoOffset = fileLength - itemLength,
-                    videoLength = itemLength,
-                    isHdr = isHdr
-                )
-            }
-
-            val microVideoOffset = extractMicroVideoOffset(xmp!!)
-            if (microVideoOffset != null && microVideoOffset in 1 until fileLength) {
-                return ParsedMediaMetadata(
-                    isMotionPhoto = true,
-                    videoOffset = fileLength - microVideoOffset,
-                    videoLength = microVideoOffset,
-                    isHdr = isHdr
-                )
-            }
-        }
-
-        // Step 2: 64KB 分块滑窗扫描文件末尾查找 MP4 "ftyp" 标记（零 512KB LOS 大对象分配）
-        val tailResult = scanTailForMp4(resolver, uri, fileLength, scratchBuffer)
-        if (tailResult != null) {
-            return ParsedMediaMetadata(
-                isMotionPhoto = true,
-                videoOffset = tailResult.videoOffset,
-                videoLength = tailResult.videoLength,
-                isHdr = isHdr
-            )
-        }
-
-        return ParsedMediaMetadata(
-            isMotionPhoto = false,
-            videoOffset = 0L,
-            videoLength = 0L,
-            isHdr = isHdr
-        )
-    }
-
-    private fun detectHdrFromMediaStore(resolver: ContentResolver, uri: Uri): Boolean {
+        if (!canContainMotionPhotoTail(displayName)) return ParsedMediaMetadata(false)
+        var hdr = false
         return try {
-            val columns = arrayOf("color_transfer", "is_hdr")
-            resolver.query(uri, columns, null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val ctIdx = cursor.getColumnIndex("color_transfer")
-                    if (ctIdx >= 0 && cursor.getInt(ctIdx) >= 6) return true // ST2084 or HLG
-                    val hdrIdx = cursor.getColumnIndex("is_hdr")
-                    if (hdrIdx >= 0 && cursor.getInt(hdrIdx) > 0) return true
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { file ->
+                val length = file.length
+                ParcelFileDescriptor.AutoCloseInputStream(file.parcelFileDescriptor).use stream@{ input ->
+                    input.channel.position(file.startOffset)
+                    val exif = try {
+                        ExifInterface(input)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val xmp = exif?.getAttribute(ExifInterface.TAG_XMP)
+                    hdr = hasHdrHint(
+                        xmp,
+                        exif?.getAttribute(ExifInterface.TAG_SOFTWARE),
+                        exif?.getAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION),
+                        exif?.getAttribute(ExifInterface.TAG_USER_COMMENT)
+                    )
+
+                    if (length < FTYP_HEADER_BYTES) return@stream ParsedMediaMetadata(false, isHdr = hdr)
+                    val videoLength = xmp?.let(::extractMotionPhotoLength)
+                    if (videoLength != null && videoLength in FTYP_HEADER_BYTES.toLong() until length) {
+                        val offset = length - videoLength
+                        input.channel.position(file.startOffset + offset)
+                        val header = ByteArray(FTYP_HEADER_BYTES)
+                        if (readHeader(input, header) && isVideoFileType(header, 0, videoLength)) {
+                            return@stream ParsedMediaMetadata(true, offset, videoLength, hdr)
+                        }
+                    }
+                    input.channel.position(file.startOffset)
+                    findMp4FtypInTailStream(input, length, scratchBuffer)?.copy(isHdr = hdr)
+                        ?: ParsedMediaMetadata(false, isHdr = hdr)
                 }
-                false
-            } ?: false
+            } ?: ParsedMediaMetadata(false)
         } catch (_: Exception) {
-            false
+            ParsedMediaMetadata(false, isHdr = hdr)
         }
     }
 
-    private fun extractMotionPhotoLength(xmp: String): Long? {
-        val tagPattern = Regex("<(?:rdf:li|Container:Item)[^>]*(?:>|/>)", RegexOption.IGNORE_CASE)
-        for (match in tagPattern.findAll(xmp)) {
+    internal fun extractMotionPhotoLength(xmp: String): Long? {
+        for (match in itemTagPattern.findAll(xmp)) {
             val tag = match.value
-            val semantic = extractAttribute(tag, "Item:Semantic")
-            val length = extractAttribute(tag, "Item:Length")?.toLongOrNull()
-            if (length != null && length > 0) {
-                if (semantic.equals("MotionPhoto", ignoreCase = true) ||
-                    semantic.equals("MotionPhotoVideo", ignoreCase = true)
-                ) {
-                    return length
-                }
+            val semantic = extractAttribute(tag, semanticPattern)
+            val length = extractAttribute(tag, lengthPattern)?.toLongOrNull()
+            if (length != null && length > 0 &&
+                (semantic.equals("MotionPhoto", ignoreCase = true) ||
+                    semantic.equals("MotionPhotoVideo", ignoreCase = true))
+            ) {
+                return length
             }
         }
-        return null
+        return extractAttribute(xmp, offsetPattern)?.toLongOrNull()
     }
 
-    private fun extractMicroVideoOffset(xmp: String): Long? {
-        val keys = listOf(
-            "GCamera:MicroVideoOffset",
-            "Camera:MicroVideoOffset",
-            "HwMicroVideo:MicroVideoOffset",
-            "Huawei:MicroVideoOffset",
-            "vivo:MicroVideoOffset",
-            "vivo:LivePhotoVideoOffset",
-            "OPPO:MicroVideoOffset",
-            "OnePlus:MicroVideoOffset",
-            "Xiaomi:MicroVideoOffset",
-            "Samsung:MicroVideoOffset",
-            "MicroVideoOffset"
-        )
-        for (key in keys) {
-            extractAttribute(xmp, key)?.toLongOrNull()?.let { return it }
-        }
-        return null
-    }
+    private fun attributePattern(name: String): Regex =
+        Regex("""(?<![\w:-])$name\s*=\s*(?:"([^"]+)"|'([^']+)')""", RegexOption.IGNORE_CASE)
 
-    private fun extractAttribute(tag: String, name: String): String? {
-        val pattern = Regex(
-            "$name\\s*=\\s*\"([^\"]+)\"|$name\\s*=\\s*'([^']+)'",
-            RegexOption.IGNORE_CASE
-        )
+    private fun extractAttribute(tag: String, pattern: Regex): String? {
         val match = pattern.find(tag) ?: return null
         return match.groups[1]?.value ?: match.groups[2]?.value
     }
 
-    private fun scanTailForMp4(
-        resolver: ContentResolver,
-        uri: Uri,
-        fileLength: Long,
-        scratchBuffer: ByteArray?
-    ): ParsedMediaMetadata? {
-        if (fileLength < 1024L) return null
-        return try {
-            resolver.openInputStream(uri)?.use { input ->
-                findMp4FtypInTailStream(input, fileLength, scratchBuffer)
-            }
-        } catch (_: Exception) {
-            null
+    private fun readHeader(input: InputStream, header: ByteArray): Boolean {
+        var offset = 0
+        while (offset < header.size) {
+            val count = input.read(header, offset, header.size - offset)
+            if (count <= 0) return false
+            offset += count
         }
+        return true
+    }
+
+    private fun uint32(buffer: ByteArray, offset: Int): Long {
+        var value = 0L
+        for (i in offset until offset + 4) value = (value shl 8) or (buffer[i].toLong() and 255)
+        return value
+    }
+
+    private fun isVideoFileType(buffer: ByteArray, offset: Int, remaining: Long): Boolean {
+        if (uint32(buffer, offset + 4) != 0x66747970L) return false // ftyp
+        val boxSize = uint32(buffer, offset)
+        return boxSize in FTYP_HEADER_BYTES.toLong()..remaining &&
+            boxSize % 4L == 0L && uint32(buffer, offset + 8) in videoBrands
     }
 
     /**
      * 纯 JVM 可单测的尾部滑窗 MP4 "ftyp" 探测器：
      * - 仅使用单块 64KB 缓冲（可跨多张照片复用），避免每次分配 512KB LOS 对象；
-     * - 保留 8 字节滑窗重叠，确保跨块边界的 boxHeader + "ftyp" 100% 命中。
+     * - 保留头部跨块重叠，校验 box 大小和品牌。
      */
     internal fun findMp4FtypInTailStream(
         input: InputStream,
@@ -247,22 +198,12 @@ object MotionPhotoParser {
             remainingToRead -= bytesRead
 
             val validLen = carry + bytesRead
-            val limit = validLen - 8
-            for (i in 0 until limit) {
-                if (buffer[i + 4] == 0x66.toByte() &&
-                    buffer[i + 5] == 0x74.toByte() &&
-                    buffer[i + 6] == 0x79.toByte() &&
-                    buffer[i + 7] == 0x70.toByte()
-                ) {
-                    val videoStart = windowFileOffset + i
-                    val videoLength = fileLength - videoStart
-                    if (videoLength in 1024L until maxVideoLength) {
-                        return ParsedMediaMetadata(
-                            isMotionPhoto = true,
-                            videoOffset = videoStart,
-                            videoLength = videoLength
-                        )
-                    }
+            for (i in 0..validLen - FTYP_HEADER_BYTES) {
+                if (buffer[i + 4] != 'f'.code.toByte()) continue
+                val videoStart = windowFileOffset + i
+                val videoLength = fileLength - videoStart
+                if (videoLength in 1024L until maxVideoLength && isVideoFileType(buffer, i, videoLength)) {
+                    return ParsedMediaMetadata(true, videoStart, videoLength)
                 }
             }
 
@@ -274,27 +215,6 @@ object MotionPhotoParser {
             } else {
                 carry = validLen
             }
-        }
-        return null
-    }
-
-    private fun queryContentLength(resolver: ContentResolver, uri: Uri): Long? {
-        try {
-            resolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
-                if (afd.length >= 0) return afd.length
-            }
-        } catch (_: Exception) { }
-
-        try {
-            resolver.query(uri, arrayOf(MediaStore.MediaColumns.SIZE), null, null, null)?.use { cursor ->
-                val sizeCol = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
-                if (sizeCol >= 0 && cursor.moveToFirst()) {
-                    val size = cursor.getLong(sizeCol)
-                    if (size > 0) return size
-                }
-            }
-        } catch (_: SecurityException) {
-            // The selected media grant may change between the scan and the read.
         }
         return null
     }

@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
 import android.os.Build
+import android.util.Log
 import coil.Coil
 import coil.ImageLoader
 import coil.ImageLoaderFactory
@@ -14,7 +15,10 @@ import coil.memory.MemoryCache
 import com.lumina.cleaner.core.database.MundruDatabase
 import com.lumina.cleaner.core.database.PhotoWriteQueue
 import com.lumina.cleaner.core.database.ReviewWriteCoalescer
+import com.lumina.cleaner.core.util.MundruPerfTrace
 import com.lumina.cleaner.ui.deck.DeckFastThumbCache
+import com.lumina.cleaner.ui.glass.DevicePerformanceClassifier
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -33,7 +37,11 @@ import java.io.File
  */
 class MundruApp : Application(), ImageLoaderFactory {
     // Accepted database writes outlive Activity recreation; no UI work belongs to this scope.
-    private val appWriteScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val appWriteScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, error ->
+            Log.e("MundruApp", "Background write failed", error)
+        }
+    )
     internal val deckFastThumbCache by lazy {
         appWriteScope.launch {
             File(cacheDir, "deck_thumbs_v1").deleteRecursively()
@@ -46,6 +54,7 @@ class MundruApp : Application(), ImageLoaderFactory {
                 .build()
         )
     }
+    internal val libraryDeletionGeneration = java.util.concurrent.atomic.AtomicInteger()
     internal val photoWrites = PhotoWriteQueue(appWriteScope)
     internal val reviewCoalescer: ReviewWriteCoalescer by lazy {
         val dao = MundruDatabase.getInstance(this).photoDao()
@@ -60,27 +69,26 @@ class MundruApp : Application(), ImageLoaderFactory {
         super.onCreate()
         // 双重确保全局 ImageLoader 立即挂载并支持 GIF 动图解析播放
         Coil.setImageLoader(this)
+        DevicePerformanceClassifier.initialize(this, appWriteScope)
     }
 
-    /**
-     * 构建全局 Coil ImageLoader：
-     * - 显式将强引用显存缓存封顶在 32MB~64MB（可同时驻留 10~14 张完整卡片，涵盖当前栈 + 撤回 + 预解码），
-     *   并关闭 weakReferencesEnabled，彻底避免旧批次 Hardware Bitmap 滞留 Gralloc 涨破 260MB 触发 200ms Explicit GC；
-     * - 限制并发 BitmapFactory 解码数为 2，保障极速连滑期间 UI/RenderThread 核心不被后台解码抢满。
-     */
+    /** Coil 强引用内存缓存限定为 32–56 MB，弱引用缓存关闭。 */
     override fun newImageLoader(): ImageLoader {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memClassMb = (am?.memoryClass ?: 256).coerceAtLeast(128)
         val maxCacheBytes = (memClassMb * 1024L * 1024L / 5L)
-            .coerceIn(32L * 1024L * 1024L, 64L * 1024L * 1024L)
+            .coerceIn(32L * 1024L * 1024L, 56L * 1024L * 1024L)
             .toInt()
 
         return ImageLoader.Builder(this)
+            .apply { MundruPerfTrace.configureImageLoader(this) }
             .memoryCache {
-                MemoryCache.Builder(this)
-                    .maxSizeBytes(maxCacheBytes)
-                    .weakReferencesEnabled(false)
-                    .build()
+                MundruPerfTrace.wrapCache(
+                    MemoryCache.Builder(this)
+                        .maxSizeBytes(maxCacheBytes)
+                        .strongReferencesEnabled(true)
+                        .weakReferencesEnabled(false)
+                )
             }
             .bitmapFactoryMaxParallelism(2)
             .components {

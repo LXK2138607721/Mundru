@@ -65,6 +65,9 @@ class LiquidBackdropState internal constructor(
     internal var layoutCoords: LayoutCoordinates? = null
     internal var hasRecorded: Boolean = false
     internal var invalidationToken: Any? = null
+    // The generation is checked during drawing and does not schedule a new frame.
+    // Static consumers must also change their backdropCacheKey when a source-only change
+    // should wake them. Observing every source recording would keep cached surfaces redrawing.
     internal var recordGeneration: Int = 0
 
     /**

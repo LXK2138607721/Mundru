@@ -93,10 +93,15 @@ internal data class PhotoTransform(
     val x: Float = 0f,
     val y: Float = 0f
 ) {
-    fun transformed(zoom: Float, panX: Float, panY: Float, width: Int, height: Int): PhotoTransform {
+    fun transformed(
+        zoom: Float, panX: Float, panY: Float, width: Int, height: Int,
+        aspectRatio: Float = width.toFloat() / height.coerceAtLeast(1)
+    ): PhotoTransform {
         val newScale = (scale * zoom).coerceIn(1f, 5f)
-        val maxX = width * (newScale - 1f) / 2f
-        val maxY = height * (newScale - 1f) / 2f
+        val imageWidth = min(width.toFloat(), height * aspectRatio)
+        val imageHeight = if (aspectRatio > 0f) imageWidth / aspectRatio else 0f
+        val maxX = ((imageWidth * newScale - width) / 2f).coerceAtLeast(0f)
+        val maxY = ((imageHeight * newScale - height) / 2f).coerceAtLeast(0f)
         return PhotoTransform(newScale, (x + panX).coerceIn(-maxX, maxX), (y + panY).coerceIn(-maxY, maxY))
     }
 

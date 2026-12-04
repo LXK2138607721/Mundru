@@ -3,11 +3,7 @@ package com.lumina.cleaner.ui.onboarding
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -50,6 +46,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
@@ -216,11 +213,13 @@ fun OnboardingScreen(
                         alpha = 1f - 0.55f * pageOffset
                     }
 
+                val isActivePage = pagerState.currentPage == page
                 Box(modifier = pageModifier) {
                     when (page) {
-                        0 -> BrandProloguePage(isDark = isDark)
+                        0 -> BrandProloguePage(isDark = isDark, isActivePage = isActivePage)
                         1 -> GesturePlaygroundPage(
                             isDark = isDark,
+                            isActivePage = isActivePage,
                             doneLeft = doneLeft,
                             doneUp = doneUp,
                             doneRight = doneRight,
@@ -231,7 +230,7 @@ fun OnboardingScreen(
                         else -> OfflinePledgePage(
                             isDark = isDark,
                             isReplayMode = isReplayMode,
-                            isVisible = pagerState.currentPage == 2
+                            isVisible = isActivePage
                         )
                     }
                 }
@@ -312,26 +311,21 @@ fun OnboardingScreen(
  * 第 1 幕：动态星轨光学环 + 三层微呼吸胶片影卡 + 原版黑白小猫徽标
  */
 @Composable
-private fun BrandProloguePage(isDark: Boolean) {
-    val infinite = rememberInfiniteTransition(label = "prologue_motion")
-    val orbitDeg by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(14000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "prologue_orbit"
-    )
-    val floatWave by infinite.animateFloat(
-        initialValue = -1f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(2800, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "prologue_float"
-    )
+private fun BrandProloguePage(isDark: Boolean, isActivePage: Boolean) {
+    val orbit = remember { Animatable(0f) }
+    val floatWaveState = remember { Animatable(0f) }
+    LaunchedEffect(isActivePage) {
+        if (isActivePage) {
+            orbit.snapTo(0f)
+            floatWaveState.snapTo(0f)
+            launch { orbit.animateTo(58f, tween(2000, easing = FastOutSlowInEasing)) }
+            launch {
+                floatWaveState.animateTo(1f, tween(800, easing = FastOutSlowInEasing))
+                floatWaveState.animateTo(0f, tween(1050, easing = FastOutSlowInEasing))
+            }
+        }
+    }
+    val floatWave by floatWaveState.asState()
 
     val ringInk = MaterialTheme.colorScheme.onBackground
 
@@ -347,50 +341,34 @@ private fun BrandProloguePage(isDark: Boolean) {
             modifier = Modifier.size(178.dp),
             contentAlignment = Alignment.Center
         ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val c = Offset(size.width * 0.5f, size.height * 0.5f)
-                val rOuter = size.minDimension * 0.46f
-                val rInner = size.minDimension * 0.36f
-                drawCircle(
-                    color = ringInk.copy(alpha = if (isDark) 0.08f else 0.06f),
-                    radius = rOuter,
-                    center = c,
-                    style = Stroke(width = 0.8.dp.toPx())
+            Box(Modifier.fillMaxSize().drawWithCache {
+                val center = Offset(size.width * 0.5f, size.height * 0.5f)
+                val outerRadius = size.minDimension * 0.46f
+                val innerRadius = size.minDimension * 0.36f
+                val baseStroke = Stroke(width = 0.8.dp.toPx())
+                val outerStroke = Stroke(width = 1.4.dp.toPx())
+                val innerStroke = Stroke(width = 1.dp.toPx())
+                val outerBrush = Brush.sweepGradient(
+                    0f to Color.Transparent,
+                    0.25f to ringInk.copy(alpha = if (isDark) 0.38f else 0.26f),
+                    0.42f to Color.Transparent,
+                    0.72f to ringInk.copy(alpha = if (isDark) 0.18f else 0.14f),
+                    1f to Color.Transparent,
+                    center = center
                 )
-                rotate(degrees = orbitDeg, pivot = c) {
-                    drawCircle(
-                        brush = Brush.sweepGradient(
-                            colorStops = arrayOf(
-                                0.00f to Color.Transparent,
-                                0.25f to ringInk.copy(alpha = if (isDark) 0.38f else 0.26f),
-                                0.42f to Color.Transparent,
-                                0.72f to ringInk.copy(alpha = if (isDark) 0.18f else 0.14f),
-                                1.00f to Color.Transparent
-                            ),
-                            center = c
-                        ),
-                        radius = rOuter,
-                        center = c,
-                        style = Stroke(width = 1.4.dp.toPx())
-                    )
+                val innerBrush = Brush.sweepGradient(
+                    0f to Color.Transparent,
+                    0.35f to ringInk.copy(alpha = if (isDark) 0.22f else 0.14f),
+                    0.55f to Color.Transparent,
+                    1f to Color.Transparent,
+                    center = center
+                )
+                onDrawBehind {
+                    drawCircle(ringInk.copy(alpha = if (isDark) 0.08f else 0.06f), outerRadius, center, style = baseStroke)
+                    rotate(orbit.value, center) { drawCircle(outerBrush, outerRadius, center, style = outerStroke) }
+                    rotate(-orbit.value * 0.65f, center) { drawCircle(innerBrush, innerRadius, center, style = innerStroke) }
                 }
-                rotate(degrees = -orbitDeg * 0.65f, pivot = c) {
-                    drawCircle(
-                        brush = Brush.sweepGradient(
-                            colorStops = arrayOf(
-                                0.00f to Color.Transparent,
-                                0.35f to ringInk.copy(alpha = if (isDark) 0.22f else 0.14f),
-                                0.55f to Color.Transparent,
-                                1.00f to Color.Transparent
-                            ),
-                            center = c
-                        ),
-                        radius = rInner,
-                        center = c,
-                        style = Stroke(width = 1.dp.toPx())
-                    )
-                }
-            }
+            })
 
             // 左右两张呼吸轻摆的半透明单色影卡，呼应相册卡堆物理意象
             val ghostShape = remember { RoundedCornerShape(18.dp) }
@@ -509,6 +487,7 @@ private fun BrandProloguePage(isDark: Boolean) {
 @Composable
 private fun GesturePlaygroundPage(
     isDark: Boolean,
+    isActivePage: Boolean,
     doneLeft: Boolean,
     doneUp: Boolean,
     doneRight: Boolean,
@@ -545,6 +524,7 @@ private fun GesturePlaygroundPage(
 
         OnboardingPlayground(
             isDark = isDark,
+            isActivePage = isActivePage,
             doneLeft = doneLeft,
             doneUp = doneUp,
             doneRight = doneRight,
@@ -564,14 +544,7 @@ private fun OfflinePledgePage(
     isReplayMode: Boolean,
     isVisible: Boolean
 ) {
-    val pulse = rememberInfiniteTransition(label = "pledge_pulse")
-    val wave1 by pulse.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(2600, easing = LinearEasing)),
-        label = "pledge_ring_1"
-    )
-    val wave2 = (wave1 + 0.5f) % 1f
+    val wave = remember { Animatable(1f) }
 
     val row0 = remember { Animatable(0f) }
     val row1 = remember { Animatable(0f) }
@@ -579,6 +552,8 @@ private fun OfflinePledgePage(
 
     LaunchedEffect(isVisible) {
         if (isVisible) {
+            wave.snapTo(0f)
+            launch { wave.animateTo(1f, tween(2000, easing = LinearEasing)) }
             row0.snapTo(0f); row1.snapTo(0f); row2.snapTo(0f)
             launch { row0.animateTo(1f, spring(dampingRatio = 0.84f, stiffness = 420f)) }
             launch { delay(65L); row1.animateTo(1f, spring(dampingRatio = 0.84f, stiffness = 420f)) }
@@ -604,7 +579,9 @@ private fun OfflinePledgePage(
                 val c = Offset(size.width * 0.5f, size.height * 0.5f)
                 val baseR = size.minDimension * 0.28f
                 val maxR = size.minDimension * 0.48f
-                listOf(wave1, wave2).forEach { w ->
+                for (ring in 0..1) {
+                    val w = (wave.value * 1.5f - ring * 0.5f).coerceIn(0f, 1f)
+                    if (w <= 0f || w >= 1f) continue
                     val r = baseR + (maxR - baseR) * w
                     val a = (1f - w) * (if (isDark) 0.24f else 0.16f)
                     drawCircle(

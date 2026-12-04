@@ -28,6 +28,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -131,7 +132,7 @@ internal fun LiquidGlassToastHost(
     val activeMessage = controller.current
     var renderedMessage by remember { mutableStateOf<LiquidToastMessage?>(null) }
     if (activeMessage != null) {
-        renderedMessage = activeMessage
+        SideEffect { renderedMessage = activeMessage }
     }
 
     LaunchedEffect(activeMessage?.id) {

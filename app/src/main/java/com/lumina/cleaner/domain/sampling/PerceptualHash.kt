@@ -2,8 +2,9 @@ package com.lumina.cleaner.domain.sampling
 
 import android.content.ContentResolver
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.net.Uri
+import kotlinx.coroutines.CancellationException
 import com.lumina.cleaner.core.model.PhotoItem
 import kotlin.math.abs
 
@@ -69,34 +70,22 @@ object PerceptualHash {
     /** 低内存降采样解码并计算 64-bit dHash，失败时安全返回 null */
     fun computeFromUri(contentResolver: ContentResolver, uri: Uri): Long? {
         return try {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            contentResolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, bounds)
+            val source = ImageDecoder.createSource(contentResolver, uri)
+            val decoded = ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                decoder.setTargetSize(GRID_WIDTH, GRID_HEIGHT)
             }
-            val srcW = bounds.outWidth
-            val srcH = bounds.outHeight
-            if (srcW <= 0 || srcH <= 0) return null
-
-            var sampleSize = 1
-            val targetMin = 48
-            while ((srcW / (sampleSize * 2)) >= targetMin && (srcH / (sampleSize * 2)) >= targetMin) {
-                sampleSize *= 2
-            }
-
-            val decodeOpts = BitmapFactory.Options().apply {
-                inSampleSize = sampleSize
-                inPreferredConfig = Bitmap.Config.RGB_565
-            }
-            val decoded = contentResolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, decodeOpts)
-            } ?: return null
 
             try {
                 computeFromBitmap(decoded)
             } finally {
                 decoded.recycle()
             }
-        } catch (_: Throwable) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        } catch (_: OutOfMemoryError) {
             null
         }
     }
@@ -105,7 +94,8 @@ object PerceptualHash {
     fun findTimeNeighborCandidates(
         photos: List<PhotoItem>,
         existingDHashes: Map<Long, Long>,
-        maxCandidates: Int = 24
+        maxCandidates: Int = 24,
+        skipIds: Set<Long> = emptySet()
     ): List<PhotoItem> {
         if (photos.size < 2 || maxCandidates <= 0) return emptyList()
         val result = ArrayList<PhotoItem>(maxCandidates)
@@ -121,11 +111,11 @@ object PerceptualHash {
                 val ta = a.effectiveTimestamp()
                 val tb = b.effectiveTimestamp()
                 if (ta > 0L && tb > 0L && abs(ta - tb) <= NEIGHBOR_CANDIDATE_WINDOW_MS) {
-                    if (a.id !in existingDHashes && added.add(a.id)) {
+                    if (a.id !in existingDHashes && a.id !in skipIds && added.add(a.id)) {
                         result.add(a)
                         if (result.size >= maxCandidates) return result
                     }
-                    if (b.id !in existingDHashes && added.add(b.id)) {
+                    if (b.id !in existingDHashes && b.id !in skipIds && added.add(b.id)) {
                         result.add(b)
                         if (result.size >= maxCandidates) return result
                     }

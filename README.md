@@ -8,7 +8,7 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.1.0-7F52FF?style=flat-square&logo=kotlin&logoColor=white)](#)
 [![Jetpack Compose](https://img.shields.io/badge/Compose-BOM%202024.12.01-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white)](#)
 [![Privacy](https://img.shields.io/badge/Internet%20Permission-0%20(Pure%20Offline)-00C853?style=flat-square)](#)
-[![Package Size](https://img.shields.io/badge/APK%20Size-~3.3%20MB%20(R8%20Minified)-blue?style=flat-square)](#)
+[![Package Size](https://img.shields.io/badge/APK%20Size-~3.4%20MB%20(R8%20Minified)-blue?style=flat-square)](#)
 [![Developer](https://img.shields.io/badge/Developer-Muran-orange?style=flat-square)](#)
 
 </div>
@@ -19,7 +19,7 @@
 
 [下载安装包 Mundru.apk](https://github.com/LXK2138607721/Mundru/releases/download/v1.7.0/Mundru.apk) · [本次更新公告](RELEASE_NOTES_v1.7.0.md)
 
-启动秒开与暗房显影过渡、无白圈纯净漩涡刷新（连按与长静置后均丝滑跟手）、末卡顺滑景深衔接完成页；全界面与桌面小组件统一液态玻璃，重构极速连滑交接、修复右滑返回闪烁，并大幅降低显存与内存占用、静置零帧待机。
+启动秒开与暗房显影过渡、修复外删残留导致冷启批次缩水；无白圈纯净漩涡刷新（连按与长静置后均丝滑跟手）、末卡顺滑景深衔接完成页；全界面与桌面小组件统一液态玻璃，极速连滑与连续右滑回看落指即跟手、看大图严格防误切、修复右滑返回闪烁，并收紧显存与内存占用、静止待机零帧唤醒。
 
 **升级说明：** 沿用 1.5.0 正式签名，已安装 1.5.0–1.6.0（或早期 1.7.0）的用户可直接覆盖安装；仍在使用 1.0.0–1.4.0 的用户需先卸载旧版再安装（卸载仅清除应用内记录和设置，不会删除手机相册中的照片）。
 
@@ -74,9 +74,10 @@ Mundru 摒弃了一切社交干扰、商业云推销与臃肿算法，回归相�
 - 兼容 Android 9 ~ 16+（真机实测在 Android 16 上运行良好），Android 12+ 采用 `VibratorManager` 与 `VibrationAttributes.USAGE_TOUCH`；
 - 贯穿卡片拖拽阈值微顿挫、丢进回收站阻尼确认、保留轻击与结算双脉冲。
 
-### 8. 🕶️ 后台多任务防窥双保险
-- **底层窗口防御**：开启后由系统级 WindowManager 长效维持 `FLAG_SECURE`，阻断多任务界面截屏与录屏；
-- **瞬时焦点捕获**：重写 `onWindowFocusChanged`，在用户手势上滑呼出多任务的一瞬间（焦点丢失）立即激活 Compose 顶层纯净遮罩（居中展示 Mundru 标识与“Mundru 隐私保护中”），彻底封堵 Android 手势导航提前截屏泄露相册的漏洞。
+### 8. 🕶️ 屏幕防窥
+
+- 默认开启，防止前台截屏和录屏，并隐藏系统多任务预览。切到后台时显示 Mundru 隐私遮罩。
+- 在设置的「指南与隐私」中关闭「屏幕防窥」即可恢复系统屏幕捕获。
 
 ### 9. 🌗 三模式外观与沉浸深黑转场
 - 自由切换「跟随系统」、「白天模式」与「夜间模式」，状态栏与导航栏时间/图标毫秒级自动反色联动；

@@ -38,9 +38,11 @@ fun AnimatedTrashIcon(
     tint: Color,
     lidOpenDegrees: () -> Float,
     modifier: Modifier = Modifier,
-    size: Dp = 20.dp
+    size: Dp = 20.dp,
+    tintOnDraw: (() -> Color)? = null
 ) {
     Canvas(modifier = modifier.size(size)) {
+        val drawTint = tintOnDraw?.invoke() ?: tint
         val w = this.size.width
         val h = this.size.height
         val stroke = (w * 0.095f).coerceAtLeast(1.5f)
@@ -54,7 +56,7 @@ fun AnimatedTrashIcon(
         val bodyH = bodyBottom - bodyTop
 
         drawRoundRect(
-            color = tint,
+            color = drawTint,
             topLeft = Offset(bodyLeft, bodyTop),
             size = Size(bodyW, bodyH),
             cornerRadius = CornerRadius(w * 0.11f, w * 0.11f),
@@ -65,14 +67,14 @@ fun AnimatedTrashIcon(
         val ribTop = bodyTop + bodyH * 0.24f
         val ribBottom = bodyBottom - bodyH * 0.22f
         drawLine(
-            color = tint,
+            color = drawTint,
             start = Offset(w * 0.42f, ribTop),
             end = Offset(w * 0.42f, ribBottom),
             strokeWidth = stroke * 0.85f,
             cap = StrokeCap.Round
         )
         drawLine(
-            color = tint,
+            color = drawTint,
             start = Offset(w * 0.58f, ribTop),
             end = Offset(w * 0.58f, ribBottom),
             strokeWidth = stroke * 0.85f,
@@ -85,7 +87,7 @@ fun AnimatedTrashIcon(
         rotate(degrees = angle, pivot = pivot) {
             // 盖沿横杠
             drawLine(
-                color = tint,
+                color = drawTint,
                 start = Offset(w * 0.16f, h * 0.25f),
                 end = Offset(w * 0.84f, h * 0.25f),
                 strokeWidth = stroke,
@@ -93,7 +95,7 @@ fun AnimatedTrashIcon(
             )
             // 顶部提手
             drawRoundRect(
-                color = tint,
+                color = drawTint,
                 topLeft = Offset(w * 0.38f, h * 0.12f),
                 size = Size(w * 0.24f, h * 0.13f),
                 cornerRadius = CornerRadius(w * 0.06f, w * 0.06f),

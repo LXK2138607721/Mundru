@@ -53,6 +53,13 @@ internal object ColdStartLoadPolicy {
         frontState: DecodeState
     ): Boolean = batchSize <= 0 || frontState == DecodeState.FAILED
 
+    /** 判断冷启快启在剔除已外删幽灵行后是否仍不足期望批次张数（不足则回退全库扫描确保满批） */
+    fun isFastBatchStunted(
+        verifiedCount: Int,
+        requestedBatchSize: Int,
+        sampledCount: Int
+    ): Boolean = verifiedCount < minOf(requestedBatchSize, sampledCount)
+
     /** 判断冷启动耗时是否超过隐形门控阈值，应显示三层景深玻璃骨架 */
     fun shouldRevealSkeleton(isLoading: Boolean, elapsedLoadingMs: Long): Boolean =
         isLoading && elapsedLoadingMs >= SKELETON_REVEAL_DELAY_MS

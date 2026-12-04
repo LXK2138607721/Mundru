@@ -2,11 +2,13 @@ package com.lumina.cleaner.domain.album
 
 import android.content.ContentResolver
 import android.database.ContentObserver
+import android.net.Uri
 import android.provider.MediaStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.callbackFlow
-import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.mapNotNull
 
@@ -38,6 +40,7 @@ internal data class SettingsVisibleIdsState(
     )
 
     fun onExitSettings(): SettingsVisibleIdsState = copy(
+        visitToken = visitToken + 1,
         liveIds = null,
         liveIdsVisitToken = -1
     )
@@ -79,6 +82,7 @@ internal class ActiveLibraryCountCache {
 }
 
 /** Observe only while the statistics are on screen. Refresh once on each subscription. */
+@OptIn(FlowPreview::class)
 internal fun ContentResolver.visibleImageIds() = callbackFlow<Unit> {
     val observer = object : ContentObserver(null) {
         override fun onChange(selfChange: Boolean) { trySend(Unit) }
@@ -87,13 +91,42 @@ internal fun ContentResolver.visibleImageIds() = callbackFlow<Unit> {
     registerContentObserver(images, true, observer)
     trySend(Unit)
     awaitClose { unregisterContentObserver(observer) }
-}.conflate().mapNotNull {
+}.debounce(100L).mapNotNull {
     try {
         query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, arrayOf(MediaStore.Images.Media._ID),
             null, null, null)?.use { cursor ->
-            buildSet { while (cursor.moveToNext()) add(cursor.getLong(0)) }
+            buildSet(cursor.count) { while (cursor.moveToNext()) add(cursor.getLong(0)) }
         }
     } catch (_: SecurityException) {
         emptySet<Long>() // permission changed between resume and the query
     }
 }.flowOn(Dispatchers.IO)
+
+/** A missing URI is confirmed only when its whole collection query succeeds. */
+internal fun ContentResolver.checkMediaPresence(uris: List<Uri>): Map<Uri, Boolean> {
+    val result = HashMap<Uri, Boolean>(uris.size)
+    val items = uris.mapNotNull { uri ->
+        if (uri.scheme != "content" || uri.authority != MediaStore.AUTHORITY) return@mapNotNull null
+        val id = uri.lastPathSegment?.toLongOrNull() ?: return@mapNotNull null
+        val path = uri.encodedPath?.substringBeforeLast('/') ?: return@mapNotNull null
+        val collection = uri.buildUpon().encodedPath(path).clearQuery().build()
+        Triple(collection, id, uri)
+    }
+    val idColumn = MediaStore.Images.Media._ID
+    for ((collection, members) in items.groupBy { it.first }) {
+        for (chunk in members.chunked(500)) {
+            val arguments = chunk.map { it.second.toString() }.toTypedArray()
+            val placeholders = chunk.joinToString(",") { "?" }
+            val presentIds = try {
+                query(collection, arrayOf(idColumn), "$idColumn IN ($placeholders)", arguments, null)
+                    ?.use { cursor ->
+                        buildSet<Long> { while (cursor.moveToNext()) add(cursor.getLong(0)) }
+                    }
+            } catch (_: SecurityException) {
+                null
+            } ?: continue
+            for ((_, id, uri) in chunk) result[uri] = id in presentIds
+        }
+    }
+    return result
+}

@@ -69,6 +69,7 @@ private data class DemoCardSlot(val role: DemoSlotRole, val card: DemoArtCard)
 @Composable
 internal fun OnboardingPlayground(
     isDark: Boolean,
+    isActivePage: Boolean,
     doneLeft: Boolean,
     doneUp: Boolean,
     doneRight: Boolean,
@@ -120,12 +121,12 @@ internal fun OnboardingPlayground(
         }
     }
 
-    LaunchedEffect(isUserTouching, isCommitting, remainingDirections, hasUserSwipedOnce) {
-        if (isUserTouching || isCommitting || remainingDirections.isEmpty()) {
+    LaunchedEffect(isActivePage, isUserTouching, isCommitting, remainingDirections, hasUserSwipedOnce) {
+        if (!isActivePage || isUserTouching || isCommitting || remainingDirections.isEmpty()) {
             coachState.resetImmediate()
             return@LaunchedEffect
         }
-        runDemoCoachLoop(
+        runDemoCoach(
             state = coachState,
             density = density.density,
             directions = remainingDirections,
@@ -203,7 +204,6 @@ internal fun OnboardingPlayground(
                             val down = awaitFirstDown(requireUnconsumed = false)
                             if (isCommitting) return@awaitEachGesture
 
-                            activeMotionJob?.cancel()
                             isUserTouching = true
                             coachState.resetImmediate()
 
@@ -227,6 +227,7 @@ internal fun OnboardingPlayground(
                                         accX += delta.x
                                         accY += delta.y
                                         if (abs(accX) > slop * 0.42f || abs(accY) > slop * 0.42f) {
+                                            activeMotionJob?.cancel()
                                             dragging = true
                                             activeDragAxis = if (accY < 0f && abs(accY) >= abs(accX) * 0.85f) {
                                                 DemoDragAxis.VERTICAL_UP

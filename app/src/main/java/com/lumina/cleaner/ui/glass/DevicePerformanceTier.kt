@@ -4,8 +4,11 @@ import android.app.ActivityManager
 import android.content.Context
 import android.os.Build
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.runtime.mutableStateOf
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
@@ -33,8 +36,9 @@ internal data class DeviceHardwareSignals(
 )
 
 object DevicePerformanceClassifier {
-    @Volatile
-    private var cachedTier: DevicePerformanceTier? = null
+    private val cachedTier = mutableStateOf(DevicePerformanceTier.LOW)
+    internal val currentTier: DevicePerformanceTier
+        get() = cachedTier.value
 
     private val knownLowSocTokens = listOf(
         "SM6225", // Snapdragon 680 / 685
@@ -87,11 +91,19 @@ object DevicePerformanceClassifier {
         "S5E9945"
     )
 
-    fun tier(context: Context): DevicePerformanceTier {
-        cachedTier?.let { return it }
-        val resolved = classify(readSignals(context.applicationContext))
-        cachedTier = resolved
-        return resolved
+    /** Called from Application.onCreate, before the first composition. */
+    internal fun initialize(context: Context, scope: CoroutineScope) {
+        val signals = readSignals(context.applicationContext)
+        val baseline = classify(signals)
+        cachedTier.value = baseline
+        if (baseline != DevicePerformanceTier.MEDIUM || signals.cpuCores < 8 || signals.totalRamMb < 6800L) return
+
+        scope.launch(Dispatchers.Main) {
+            val frequency = withContext(Dispatchers.IO) { readMaxCpuFreqMHz(signals.cpuCores) }
+            if (classify(signals.copy(maxCpuFreqMHz = frequency)) == DevicePerformanceTier.HIGH) {
+                cachedTier.value = DevicePerformanceTier.HIGH
+            }
+        }
     }
 
     internal fun classify(signals: DeviceHardwareSignals): DevicePerformanceTier {
@@ -118,7 +130,7 @@ object DevicePerformanceClassifier {
         }
         if (signals.sdkInt >= Build.VERSION_CODES.S &&
             signals.totalRamMb >= 5200L &&
-            signals.maxCpuFreqMHz >= 2200 &&
+            (signals.maxCpuFreqMHz >= 2200 || signals.maxCpuFreqMHz == 0) &&
             signals.cpuCores >= 6
         ) {
             return DevicePerformanceTier.MEDIUM
@@ -137,7 +149,6 @@ object DevicePerformanceClassifier {
         }
         val isLowRam = am?.isLowRamDevice == true
         val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
-        val maxFreqMHz = readMaxCpuFreqMHz(cores)
         val perfClass = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             Build.VERSION.MEDIA_PERFORMANCE_CLASS
         } else {
@@ -153,7 +164,7 @@ object DevicePerformanceClassifier {
             isLowRamDevice = isLowRam,
             totalRamMb = totalRamMb,
             cpuCores = cores,
-            maxCpuFreqMHz = maxFreqMHz,
+            maxCpuFreqMHz = 0,
             mediaPerformanceClass = perfClass,
             socModel = socModel
         )
@@ -173,7 +184,5 @@ object DevicePerformanceClassifier {
 }
 
 @Composable
-internal fun rememberDevicePerformanceTier(): DevicePerformanceTier {
-    val context = LocalContext.current
-    return remember(context) { DevicePerformanceClassifier.tier(context) }
-}
+internal fun rememberDevicePerformanceTier(): DevicePerformanceTier =
+    DevicePerformanceClassifier.currentTier

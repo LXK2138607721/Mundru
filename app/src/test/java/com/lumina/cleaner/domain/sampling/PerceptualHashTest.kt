@@ -76,4 +76,14 @@ class PerceptualHashTest {
         val candidates = PerceptualHash.findTimeNeighborCandidates(photos, existing, maxCandidates = 10)
         assertEquals(setOf(1L, 2L), candidates.map { it.id }.toSet())
     }
+
+    @Test
+    fun failedPhotosDoNotUseUpTheIndexingBurst() {
+        val photos = (1L..16L).map { id -> photo(id, 1_700_000_000_000L + id * 1000L) }
+        val badPhotos = (9L..16L).toSet()
+        val eligible = PerceptualHash.findTimeNeighborCandidates(
+            photos, emptyMap(), maxCandidates = 8, skipIds = badPhotos
+        )
+        assertEquals((1L..8L).toSet(), eligible.map { it.id }.toSet())
+    }
 }

@@ -16,7 +16,8 @@ import com.lumina.cleaner.core.model.PhotoReviewState
     indices = [
         Index(value = ["dateModified"]),
         Index(value = ["bucketName"]),
-        Index(value = ["lastViewedAt"])
+        Index(value = ["lastViewedAt"]),
+        Index(value = ["uriString"])
     ]
 )
 data class PhotoEntity(
@@ -45,12 +46,18 @@ data class PhotoEntity(
  * 擦除设计：在发起物理删除前作为中间缓冲池，避免频繁弹出系统授权弹窗，
  * 支持用户在应用内多选撤销与单次聚合批量彻底销毁。
  */
-@Entity(tableName = "local_trash")
+@Entity(tableName = "local_trash", indices = [Index(value = ["uriString"])])
 data class LocalTrashEntity(
     @PrimaryKey val photoId: Long,
     val uriString: String,
     val size: Long,
     val deletedAt: Long
+)
+
+@Entity(tableName = "deleted_photo_reviews")
+data class DeletedPhotoReviews(
+    @PrimaryKey val id: Int = 1,
+    val count: Long
 )
 
 /**

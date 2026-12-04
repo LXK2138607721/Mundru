@@ -12,7 +12,7 @@ class DevicePerformanceTierTest {
             isLowRamDevice = false,
             totalRamMb = 7297L,
             cpuCores = 8,
-            maxCpuFreqMHz = 2995,
+            maxCpuFreqMHz = 0,
             mediaPerformanceClass = 31,
             socModel = "SM8450"
         )
@@ -59,6 +59,15 @@ class DevicePerformanceTierTest {
             socModel = "FUTURE_SOC_X1"
         )
         assertEquals(DevicePerformanceTier.HIGH, DevicePerformanceClassifier.classify(signals))
+    }
+
+    @Test
+    fun unknownEightCoreSocRemainsMediumIfFrequencyIsUnavailable() {
+        val signals = DeviceHardwareSignals(
+            sdkInt = 35, isLowRamDevice = false, totalRamMb = 7500L, cpuCores = 8,
+            maxCpuFreqMHz = 0, mediaPerformanceClass = 0, socModel = "Unknown SoC"
+        )
+        assertEquals(DevicePerformanceTier.MEDIUM, DevicePerformanceClassifier.classify(signals))
     }
 
     @Test

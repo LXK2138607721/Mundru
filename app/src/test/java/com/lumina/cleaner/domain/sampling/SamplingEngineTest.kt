@@ -205,24 +205,24 @@ class SamplingEngineTest {
         assertTrue(engine.isJunkCandidate(normalCam, setOf(4L), now))
     }
 
-    @Test fun `junk partition preserves seeded results and random consumption in mixed and single pools`() {
-        val mixed = listOf(4L, 12L, 2L, 28L, 32L, 8L, 30L, 21L, 33L, 9L, 22L, 6L, 20L)
-        val single = listOf(18L, 34L, 30L, 1L, 9L, 25L, 7L, 11L, 29L, 26L, 6L, 8L, 17L)
+    @Test fun `partial sampling preserves quotas and unreviewed priority across pool types`() {
         val reviewStates = (1L..21L).associateWith { Review(now - 15 * day, 2) }
         val normal = (1L..35L).map { photo(it, now - (100 - it) * day) }
         val scenarios = listOf(
-            Triple(normal.map { if (it.id % 2L == 0L) it else it.copy(bucketName = "Screenshots") }, mixed, -2089495164),
-            Triple(normal, single, -1186691112),
-            Triple(normal.map { it.copy(bucketName = "Screenshots") }, single, -1186691112)
+            normal.map { if (it.id % 2L == 0L) it else it.copy(bucketName = "Screenshots") },
+            normal,
+            normal.map { it.copy(bucketName = "Screenshots") }
         )
-        for ((photos, expected, nextInt) in scenarios) {
-            val random = object : Random() {
-                private val seeded = Random(23)
-                override fun nextBits(bitCount: Int) = seeded.nextBits(bitCount)
+        for (photos in scenarios) {
+            val batch = SamplingEngine({ now }, Random(23)).getStratifiedRandomBatch(photos, 13, reviewStates)
+            val repeated = SamplingEngine({ now }, Random(23)).getStratifiedRandomBatch(photos, 13, reviewStates)
+            assertEquals(batch, repeated)
+            assertEquals(13, batch.map { it.id }.toSet().size)
+            val ids = batch.map { it.id }
+            assertTrue(ids.count { it > 21L } in 4..6)
+            for (first in 1L..29L step 7) {
+                assertTrue(ids.count { it in first until first + 7 } in 2..3)
             }
-            val batch = SamplingEngine({ now }, random).getStratifiedRandomBatch(photos, 13, reviewStates)
-            assertEquals(expected, batch.map { it.id })
-            assertEquals(nextInt, random.nextInt())
         }
     }
 
@@ -253,5 +253,37 @@ class SamplingEngineTest {
             val sIdxB = batch.indexOfFirst { it.id == 21L }
             assertEquals("dHash similar pair must be strictly adjacent", 1, kotlin.math.abs(sIdxA - sIdxB))
         }
+    }
+
+    @Test fun unknownDatesDoNotCreateAnEpochMonth() {
+        val months = engine.extractMonthBuckets(
+            listOf(photo(1L, taken = 0L, modified = 0L), photo(2L, taken = 0L, modified = now))
+        )
+        assertEquals(1, months.size)
+        assertEquals(2026, months.single().year)
+        assertEquals(1, months.single().month)
+        assertEquals(1, months.single().count)
+    }
+
+    @Test fun unreviewedPhotosWinOverReviewedAnniversaryPhotos() {
+        val anniversary = photo(1L, time("2025-01-02"))
+        val unreviewed = photo(2L, time("2025-05-01"))
+        val history = reviews(mapOf(1L to now - 30 * day), mapOf(1L to 1))
+        assertEquals(listOf(unreviewed), engine.getTimeCapsuleBatch(listOf(anniversary, unreviewed), 1, history))
+    }
+
+    @Test fun burstCompanionDoesNotReplaceAnUnreviewedPhoto() {
+        val base = time("2024-01-01")
+        val burstSeed = photo(1L, base)
+        val reviewedCompanion = photo(2L, base + 1_000L)
+        val independent = photo(3L, base + 15_000L, album = "Travel")
+        val otherStrata = (4L..15L).map { photo(it, base + it * day) }
+        val history = reviews(mapOf(2L to now - 30 * day), mapOf(2L to 2))
+        val stratified = engine.getStratifiedRandomBatch(
+            listOf(burstSeed, reviewedCompanion, independent) + otherStrata, 10, history
+        )
+        assertTrue(stratified.any { it.id == burstSeed.id })
+        assertTrue(stratified.any { it.id == independent.id })
+        assertFalse(stratified.any { it.id == reviewedCompanion.id })
     }
 }

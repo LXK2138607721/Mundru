@@ -85,12 +85,14 @@ internal object PhotoDisplayAspectCache {
  *
  * 相册整理模式，与模式菜单显示顺序一致。
  */
-enum class SamplingMode(val title: String, val icon: ImageVector, val description: String) {
-    RANDOM_WALK("随机漫步", Icons.Rounded.Casino, "随机浏览全库"),
-    TIME_CAPSULE("时光考古", Icons.Rounded.History, "重温往日旧照"),
-    ALBUM_CLEANUP("图集专清", Icons.Rounded.Folder, "按相册清理"),
-    MONTH_CLEANUP("月份专清", Icons.Rounded.CalendarMonth, "按月份清理"),
-    LARGE_PHOTO_CLEANUP("大图专清", Icons.Rounded.Storage, "优先清理大图")
+enum class SamplingMode(val title: String, iconFactory: () -> ImageVector, val description: String) {
+    RANDOM_WALK("随机漫步", { Icons.Rounded.Casino }, "随机浏览全库"),
+    TIME_CAPSULE("时光考古", { Icons.Rounded.History }, "重温往日旧照"),
+    ALBUM_CLEANUP("图集专清", { Icons.Rounded.Folder }, "按相册清理"),
+    MONTH_CLEANUP("月份专清", { Icons.Rounded.CalendarMonth }, "按月份清理"),
+    LARGE_PHOTO_CLEANUP("大图专清", { Icons.Rounded.Storage }, "优先清理大图");
+
+    val icon: ImageVector by lazy(iconFactory)
 }
 
 /**

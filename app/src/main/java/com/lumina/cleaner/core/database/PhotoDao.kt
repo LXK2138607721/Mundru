@@ -77,7 +77,10 @@ interface PhotoDao {
     /**
      * 获取累计审阅浏览相片总次数
      */
-    @Query("SELECT SUM(viewCount) FROM photos")
+    @Query("""
+        SELECT COALESCE((SELECT SUM(viewCount) FROM photos), 0) +
+               COALESCE((SELECT count FROM deleted_photo_reviews WHERE id = 1), 0)
+    """)
     suspend fun getTotalReviewedCount(): Long?
 
     /**
@@ -164,13 +167,23 @@ interface PhotoDao {
      * 批量恢复相片（从回收站移除暂存）
      */
     @Query("DELETE FROM local_trash WHERE photoId IN (:photoIds)")
-    suspend fun restoreFromTrashBatch(photoIds: List<Long>)
+    suspend fun restoreFromTrashChunk(photoIds: List<Long>)
+
+    @Transaction
+    suspend fun restoreFromTrashBatch(photoIds: List<Long>) {
+        photoIds.distinct().chunked(900).forEach { restoreFromTrashChunk(it) }
+    }
 
     /**
      * 批量标记相片已被审阅（重置冷却保护时间戳）
      */
     @Query("UPDATE photos SET viewCount = viewCount + 1, lastViewedAt = :viewedAt WHERE id IN (:ids)")
-    suspend fun markViewedBatch(ids: List<Long>, viewedAt: Long)
+    suspend fun markViewedChunk(ids: List<Long>, viewedAt: Long)
+
+    @Transaction
+    suspend fun markViewedBatch(ids: List<Long>, viewedAt: Long) {
+        ids.distinct().chunked(900).forEach { markViewedChunk(it, viewedAt) }
+    }
 
     /**
      * 根据 PhotoId 查询单张相片元数据
@@ -180,5 +193,24 @@ interface PhotoDao {
 
     /** 仅移除与本次系统操作相符的 URI。 */
     @Query("DELETE FROM local_trash WHERE uriString IN (:uriStrings)")
-    suspend fun deleteFromTrashByUris(uriStrings: List<String>)
+    suspend fun deleteTrashChunkByUris(uriStrings: List<String>)
+
+    @Query("""
+        INSERT OR REPLACE INTO deleted_photo_reviews (id, count)
+        SELECT 1, COALESCE((SELECT count FROM deleted_photo_reviews WHERE id = 1), 0) +
+                  COALESCE((SELECT SUM(viewCount) FROM photos WHERE uriString IN (:uris)), 0)
+    """)
+    suspend fun archiveDeletedReviewCount(uris: List<String>)
+
+    @Query("DELETE FROM photos WHERE uriString IN (:uris)")
+    suspend fun deletePhotosByUris(uris: List<String>)
+
+    @Transaction
+    suspend fun removeConfirmedDeletedPhotos(uris: List<String>) {
+        uris.distinct().chunked(900).forEach {
+            archiveDeletedReviewCount(it)
+            deletePhotosByUris(it)
+            deleteTrashChunkByUris(it)
+        }
+    }
 }

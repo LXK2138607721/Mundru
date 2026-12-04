@@ -55,12 +55,14 @@ import androidx.compose.ui.unit.offset
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.lumina.cleaner.core.util.profileImageSource
 import coil.size.Precision
 import coil.size.Scale
 import com.lumina.cleaner.MundruApp
 import com.lumina.cleaner.core.model.PhotoDisplayAspectCache
 import com.lumina.cleaner.core.model.PhotoItem
 import com.lumina.cleaner.core.util.HapticFeedback
+import com.lumina.cleaner.core.util.MundruPerfTrace
 import com.lumina.cleaner.core.util.formatFileSize
 import com.lumina.cleaner.ui.glass.LiquidGlassSurface
 import com.lumina.cleaner.ui.glass.liquidBackdropSource
@@ -91,14 +93,14 @@ internal fun deckCardAspectRatio(aspectRatio: Float): Float {
 internal fun deckCardTargetWidthPx(screenWidthDp: Int, density: Float): Int =
     ((screenWidthDp - 48).coerceAtLeast(240) * density).roundToInt().coerceIn(360, 1280)
 
-private data class DeckCardImageSpec(
+internal data class DeckCardImageSpec(
     val width: Int,
     val height: Int,
     val cacheKey: String,
     val useFastThumb: Boolean
 )
 
-private fun deckCardImageSpec(photo: PhotoItem, targetWidthPx: Int): DeckCardImageSpec {
+internal fun deckCardImageSpec(photo: PhotoItem, targetWidthPx: Int): DeckCardImageSpec {
     val width = targetWidthPx.coerceIn(360, 1280)
     // The measured display ratio can change after decoding. Keep request dimensions stable
     // throughout prewarming, rendering and undo by sizing from the same media metadata.
@@ -127,11 +129,13 @@ internal fun hasFastThumbOnDisk(context: Context, photo: PhotoItem, targetWidthP
 internal fun buildDeckCardImageRequest(
     context: Context,
     photo: PhotoItem,
-    targetWidthPx: Int
+    targetWidthPx: Int,
+    origin: String = "deck-display"
 ): ImageRequest {
     val spec = deckCardImageSpec(photo, targetWidthPx)
     return ImageRequest.Builder(context)
         .data(photo.uri)
+        .profileImageSource(origin)
         .size(spec.width, spec.height)
         .scale(Scale.FILL)
         .precision(Precision.INEXACT)
@@ -197,9 +201,12 @@ fun DeckCard(
     isFront: Boolean = enableGestures,
     isLivePressingExternal: Boolean = false,
     isVortexActive: Boolean = false,
+    hideRimStroke: () -> Boolean = { isVortexActive },
     showLoadingSurface: Boolean = false,
-    onImageLoaded: ((succeeded: Boolean) -> Unit)? = null
+    onImageLoaded: ((succeeded: Boolean) -> Unit)? = null,
+    onInteractiveDraw: (() -> Unit)? = null
 ) {
+    val interactiveDraw by rememberUpdatedState(onInteractiveDraw)
     val context = LocalContext.current
     val density = LocalDensity.current
     val configuration = LocalConfiguration.current
@@ -268,6 +275,7 @@ fun DeckCard(
     val applySmoothOutline = smoothOutline && !photo.isHdr
 
     // 点击播放单次标志
+    var badgeImageReady by remember(photo.id, cardImageRequest) { mutableStateOf(false) }
     var isLivePlaying by remember(photo.id, isFront) { mutableStateOf(false) }
     // 按住卡片主体/徽标临时预览标志
     var isLivePressingLocal by remember(photo.id, isFront) { mutableStateOf(false) }
@@ -324,13 +332,25 @@ fun DeckCard(
         modifier = modifier
             .fillMaxWidth()
             .aspectRatio(cardAspectRatio)
-            .then(if (reuseMovingLayer) MovingCardLayer else Modifier)
-            .shadow(
-                elevation = 20.dp,
-                shape = PhotoShape,
-                clip = false,
-                ambientColor = Color.Black.copy(alpha = 0.06f),
-                spotColor = Color.Black.copy(alpha = 0.10f)
+            .then(if (reuseMovingLayer && !applySmoothOutline) MovingCardLayer else Modifier)
+            .then(
+                if (MundruPerfTrace.skipVortexCardShadow) {
+                    Modifier.graphicsLayer {
+                        shadowElevation = if (hideRimStroke()) 0f else 20.dp.toPx()
+                        shape = PhotoShape
+                        clip = false
+                        ambientShadowColor = Color.Black.copy(alpha = 0.06f)
+                        spotShadowColor = Color.Black.copy(alpha = 0.10f)
+                    }
+                } else {
+                    Modifier.shadow(
+                        elevation = 20.dp,
+                        shape = PhotoShape,
+                        clip = false,
+                        ambientColor = Color.Black.copy(alpha = 0.06f),
+                        spotColor = Color.Black.copy(alpha = 0.10f)
+                    )
+                }
             )
             .then(if (applySmoothOutline) SmoothPhotoOutline else Modifier)
             .then(gestureModifier)
@@ -338,10 +358,15 @@ fun DeckCard(
         val contentBoxModifier = Modifier
             .fillMaxSize()
             .graphicsLayer {
-                if (blurCache != null) {
-                    val blurDp = depthBlurRadiusDp()
-                    val px = with(density) { blurDp.dp.toPx() }
-                    renderEffect = blurCache.at(if (blurDp > 0.5f && px > 1f) px else 0f)
+                val blurDp = depthBlurRadiusDp()
+                val px = with(density) { blurDp.dp.toPx() }
+                val blurEffect = if (blurDp > 0.5f && px > 1f) blurCache?.at(px) else null
+                renderEffect = blurEffect
+                // 漩涡期间 2/3 号卡内容与模糊半径恒定，临时缓存模糊后的硬件图层避免每帧重跑双通道高斯模糊；落定即还原 Auto 零静息占用
+                compositingStrategy = if (blurEffect != null && hideRimStroke()) {
+                    CompositingStrategy.Offscreen
+                } else {
+                    CompositingStrategy.Auto
                 }
             }
             .drawWithCache {
@@ -384,11 +409,12 @@ fun DeckCard(
 
                 onDrawWithContent {
                     drawContent()
+                    interactiveDraw?.let { if (badgeImageReady) it() }
                     // 上滑回收蓄力期：Draw-Phase 零重组零分配绘制精致朱红光学高光边与顶部柔和晕染；
                     // 常态下以单层半透微光斜角玻璃相框包边（深浅照片皆立体通透，绝无双圈感）
                     val glow = trashGlowAlpha().coerceIn(0f, 1f)
                     val glassAlpha = (1f - glow * 1.15f).coerceIn(0f, 1f)
-                    if (glassAlpha > 0.01f) {
+                    if (!hideRimStroke() && glassAlpha > 0.01f) {
                         drawRoundRect(
                             color = sealColor.copy(alpha = sealColor.alpha * glassAlpha),
                             topLeft = sealTopLeft,
@@ -434,7 +460,11 @@ fun DeckCard(
                     )
                     .then(
                         if (cardBackdrop != null) {
-                            Modifier.liquidBackdropSource(cardBackdrop, enabled = enableBadgeBackdrop)
+                            Modifier.liquidBackdropSource(
+                                cardBackdrop,
+                                enabled = enableBadgeBackdrop,
+                                invalidationKey = badgeImageReady
+                            )
                         } else Modifier
                     )
             ) {
@@ -442,6 +472,7 @@ fun DeckCard(
                     AsyncImage(
                         model = cardImageRequest,
                         onSuccess = { state ->
+                            badgeImageReady = true
                             val drawable = state.result.drawable
                             val anim = drawable as? Animatable
                             animatedFace = anim != null
@@ -517,7 +548,7 @@ fun DeckCard(
                             elevation = 4.dp,
                             pressBounce = false,
                             staticBackdropCache = true,
-                            backdropCacheKey = photo.id,
+                            backdropCacheKey = photo.id to badgeImageReady,
                             modifier = Modifier.pointerInput(photo.id, enableBadgeGestures) {
                                 if (!enableBadgeGestures) return@pointerInput
                                 detectTapGestures(onTap = { HapticFeedback.tick(context) })
@@ -544,7 +575,7 @@ fun DeckCard(
                             elevation = 4.dp,
                             pressBounce = false,
                             staticBackdropCache = true,
-                            backdropCacheKey = photo.id,
+                            backdropCacheKey = photo.id to badgeImageReady,
                             modifier = Modifier.pointerInput(photo.id, enableBadgeGestures) {
                                 if (!enableBadgeGestures) return@pointerInput
                                 detectTapGestures(onTap = { HapticFeedback.tick(context) })
@@ -571,19 +602,24 @@ fun DeckCard(
                             elevation = 4.dp,
                             pressBounce = false,
                             staticBackdropCache = !isPlayingLive,
-                            backdropCacheKey = photo.id,
-                            modifier = Modifier.pointerInput(photo.id, enableBadgeGestures) {
-                                if (!enableBadgeGestures) return@pointerInput
+                            backdropCacheKey = photo.id to badgeImageReady,
+                            modifier = Modifier.pointerInput(photo.id, enableBadgeGestures, photo.motionVideoLength) {
+                                if (!enableBadgeGestures || photo.motionVideoLength <= 0) return@pointerInput
                                 detectTapGestures(
                                     onTap = {
                                         HapticFeedback.click(context)
                                         isLivePlaying = !isLivePlaying
                                     },
-                                    onPress = {
-                                        if (!isLivePlaying && photo.motionVideoLength > 0) {
+                                    onLongPress = {
+                                        if (!isLivePlaying) {
                                             HapticFeedback.tick(context)
                                             isLivePressingLocal = true
+                                        }
+                                    },
+                                    onPress = {
+                                        try {
                                             tryAwaitRelease()
+                                        } finally {
                                             isLivePressingLocal = false
                                         }
                                     }

@@ -4,7 +4,10 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerInputScope
+import androidx.compose.ui.input.pointer.changedToUp
+import androidx.compose.ui.input.pointer.isOutOfBounds
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
@@ -44,7 +47,23 @@ suspend fun PointerInputScope.detectSnappyTapAndLivePress(
         }
 
         val firstUp = try {
-            waitForUpOrCancellation()
+            if (longPressJob == null) {
+                waitForUpOrCancellation()
+            } else {
+                var up: androidx.compose.ui.input.pointer.PointerInputChange? = null
+                while (true) {
+                    val event = awaitPointerEvent()
+                    if (event.changes.any { it.id != down.id && it.pressed }) break
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (change.changedToUp()) {
+                        up = change
+                        break
+                    }
+                    if (change.isConsumed || change.isOutOfBounds(size, extendedTouchPadding)) break
+                    if (awaitPointerEvent(PointerEventPass.Final).changes.any { it.isConsumed }) break
+                }
+                up
+            }
         } finally {
             longPressJob?.cancel()
             if (longPressed) {
@@ -61,21 +80,17 @@ suspend fun PointerInputScope.detectSnappyTapAndLivePress(
         }
 
         val secondDown = withTimeoutOrNull(doubleTapWindowMs) {
-            val candidate = awaitFirstDown(requireUnconsumed = true)
-            if ((candidate.position - firstUp.position).getDistance() <= doubleTapSlopPx) {
-                candidate
-            } else {
-                null
-            }
+            awaitFirstDown(requireUnconsumed = true)
         }
-
         if (secondDown == null) {
             onTap(firstUp.position)
         } else {
+            val matchesFirst = (secondDown.position - firstUp.position).getDistance() <= doubleTapSlopPx
+            if (!matchesFirst) onTap(firstUp.position)
             val secondUp = waitForUpOrCancellation()
             if (secondUp != null) {
                 secondUp.consume()
-                onDoubleTap(secondUp.position)
+                if (matchesFirst) onDoubleTap(secondUp.position) else onTap(secondUp.position)
             }
         }
     }

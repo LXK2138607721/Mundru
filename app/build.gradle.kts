@@ -17,6 +17,7 @@ android {
         versionName = "1.7.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField("boolean", "PERFORMANCE_PROFILE", "false")
     }
 
     buildTypes {
@@ -32,6 +33,11 @@ android {
         debug {
             isMinifyEnabled = false
         }
+        create("performance") {
+            initWith(getByName("release"))
+            matchingFallbacks += "release"
+            buildConfigField("boolean", "PERFORMANCE_PROFILE", "true")
+        }
     }
 
     compileOptions {
@@ -45,13 +51,19 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
+
+    sourceSets.getByName("androidTest").assets.srcDir("$projectDir/schemas")
+}
+
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
 }
 
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
-    implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.exifinterface)
 
@@ -73,9 +85,6 @@ dependencies {
     // Coil
     implementation(libs.coil.compose)
     implementation(libs.coil.gif)
-
-    // Konfetti
-    implementation(libs.konfetti.compose)
 
     // Coroutines
     implementation(libs.kotlinx.coroutines.android)

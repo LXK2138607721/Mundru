@@ -3,7 +3,7 @@ package com.lumina.cleaner.ui.viewer
 import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -36,6 +36,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -56,6 +57,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
@@ -77,6 +79,7 @@ import com.lumina.cleaner.core.util.HapticFeedback
 import com.lumina.cleaner.ui.glass.LiquidBackdropState
 import com.lumina.cleaner.ui.glass.LiquidGlassSurface
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -164,17 +167,18 @@ internal fun PhotoDetailHud(
         }
     }
 
-    val dragOffsetY = remember(photo.id) { Animatable(0f) }
-    LaunchedEffect(expanded) {
-        if (expanded) {
-            dragOffsetY.snapTo(0f)
-        } else if (dragOffsetY.value != 0f) {
-            // 下拉触发收起时与主形变弹簧同步回弹至底部胶囊原位，避免悬空折叠
-            dragOffsetY.animateTo(
-                targetValue = 0f,
-                animationSpec = spring(dampingRatio = 0.96f, stiffness = 460f)
-            )
+    var dragOffsetY by remember(photo.id) { mutableFloatStateOf(0f) }
+    var reboundJob by remember(photo.id) { mutableStateOf<Job?>(null) }
+    fun resetDrag() {
+        reboundJob?.cancel()
+        reboundJob = coroutineScope.launch {
+            animate(dragOffsetY, 0f, animationSpec = spring(dampingRatio = 0.82f, stiffness = 580f)) { value, _ ->
+                dragOffsetY = value
+            }
         }
+    }
+    LaunchedEffect(expanded) {
+        if (dragOffsetY != 0f) resetDrag()
     }
 
     val captureTimestamp = remember(photo.dateTaken, photo.dateModified) {
@@ -253,12 +257,12 @@ internal fun PhotoDetailHud(
                 originInRootOverride = { pillGeo.origin },
                 staticBackdropCache = true,
                 backdropCacheKey = backdropCacheKey,
-                onClick = {
-                    if (!currentExpanded.value) {
+                onClick = if (!expanded) {
+                    {
                         HapticFeedback.click(context)
                         onExpandedChange(true)
                     }
-                },
+                } else null,
                 pressBounce = true,
                 modifier = Modifier.graphicsLayer {
                     val p = expandProgressProvider().coerceIn(0f, 1f)
@@ -369,7 +373,7 @@ internal fun PhotoDetailHud(
                                 clip = true
                                 scaleX = 1f
                                 scaleY = 1f
-                                translationY = dragOffsetY.value
+                                translationY = dragOffsetY
                                 return@graphicsLayer
                             }
                             if (w > 2f && h > 2f) {
@@ -392,7 +396,7 @@ internal fun PhotoDetailHud(
                             val breathScale = 0.985f + 0.015f * p
                             scaleX = breathScale
                             scaleY = breathScale
-                            translationY = dragOffsetY.value
+                            translationY = dragOffsetY
                         }
                         .then(
                             if (expanded) {
@@ -419,37 +423,31 @@ internal fun PhotoDetailHud(
                                                 accumX += delta.x
                                                 accumY += delta.y
                                                 if (abs(accumY) > touchSlop && abs(accumY) > abs(accumX)) {
+                                                    reboundJob?.cancel()
                                                     dragging = true
                                                 }
                                             }
                                             if (dragging) {
                                                 velocityTracker.addPosition(change.uptimeMillis, change.position)
-                                                val current = dragOffsetY.value
+                                                val current = dragOffsetY
                                                 val step = if (current + delta.y < 0f) delta.y * 0.14f else delta.y * 0.78f
-                                                coroutineScope.launch {
-                                                    dragOffsetY.snapTo((current + step).coerceAtLeast(-18f))
-                                                }
+                                                dragOffsetY = (current + step).coerceAtLeast(-18f)
                                                 change.consume()
                                             }
                                         }
 
                                         if (dragging) {
                                             val velY = velocityTracker.calculateVelocity().y
-                                            if (dragOffsetY.value > collapseDragThresholdPx || velY > 650f) {
+                                            if (dragOffsetY > collapseDragThresholdPx || velY > 650f) {
                                                 HapticFeedback.tick(context)
                                                 onExpandedChange(false)
                                             } else {
-                                                coroutineScope.launch {
-                                                    dragOffsetY.animateTo(
-                                                        0f,
-                                                        spring(dampingRatio = 0.78f, stiffness = 580f)
-                                                    )
-                                                }
+                                                resetDrag()
                                             }
                                         }
                                     }
                                 }
-                            } else Modifier
+                            } else Modifier.clearAndSetSemantics { }
                         )
                 ) {
                     // 烟熏暗晶渐变底幕（独立叶子层，0 子树重绘、随形变丝滑由 33% 胶囊通透度过渡至 75% 暗房高可读底色）
@@ -748,7 +746,7 @@ internal fun PhotoDetailHud(
                                     val top = size.height - curH
                                     val curCorner = lerpFloat(startH * 0.5f, 22.dp.toPx(), p)
                                         .coerceAtMost(minOf(curW, curH) * 0.5f)
-                                    translate(top = dragOffsetY.value) {
+                                    translate(top = dragOffsetY) {
                                         drawRoundRect(
                                             color = Color.White.copy(alpha = 0.28f * rimFade),
                                             topLeft = Offset(left, top),

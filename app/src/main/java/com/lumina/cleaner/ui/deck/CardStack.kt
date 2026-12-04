@@ -3,6 +3,7 @@ package com.lumina.cleaner.ui.deck
 import android.os.Build
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import kotlinx.coroutines.CancellationException
@@ -33,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.graphicsLayer
@@ -51,6 +53,7 @@ import androidx.compose.ui.zIndex
 import com.lumina.cleaner.core.model.PhotoDisplayAspectCache
 import com.lumina.cleaner.core.model.PhotoItem
 import com.lumina.cleaner.core.util.HapticFeedback
+import com.lumina.cleaner.core.util.MundruPerfTrace
 import com.lumina.cleaner.ui.glass.LiquidBackdropState
 import com.lumina.cleaner.ui.viewer.PhotoTransform
 import kotlinx.coroutines.Job
@@ -58,7 +61,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
-private enum class DeckRole { FOURTH, THIRD, NEXT, FRONT, PREVIOUS }
+private enum class DeckRole { FOURTH, THIRD, NEXT, FRONT, PREVIOUS, PREVIOUS_2 }
 
 enum class CardSwipeAction {
     KEEP,
@@ -117,7 +120,8 @@ fun CardStack(
     completionCardPreview: (@Composable (isTrashingLastPhoto: Boolean, contentBlurModifier: Modifier) -> Unit)? = null,
     gesturesEnabled: Boolean = true,
     startupPlaceholderIds: Set<Long> = emptySet(),
-    onPhotoLoad: ((photoId: Long, succeeded: Boolean) -> Unit)? = null
+    onPhotoLoad: ((photoId: Long, succeeded: Boolean) -> Unit)? = null,
+    onInteractiveDraw: ((photoId: Long) -> Unit)? = null
 ) {
     if (photos.isEmpty() || currentIndex >= photos.size) {
         return
@@ -141,6 +145,7 @@ fun CardStack(
     val horizontalThreshold = screenWidthPx * 0.13f
     val verticalThreshold = screenHeightPx * 0.065f
 
+    val prev2Photo = if (currentIndex > 1) photos.getOrNull(currentIndex - 2) else null
     val prevPhoto = if (currentIndex > 0) photos.getOrNull(currentIndex - 1) else null
     val currentPhoto = photos[currentIndex]
     val nextPhoto = photos.getOrNull(currentIndex + 1)
@@ -158,6 +163,15 @@ fun CardStack(
     val exitingLeftSnappedRef = remember { booleanArrayOf(true) }
     val exitingLeftFallbackXRef = remember { floatArrayOf(0f) }
     val exitingLeftJobRef = remember { arrayOfNulls<Job>(1) }
+
+    // 连续快速右滑立即抢断时的纯视觉收尾：前卡消化残余入场偏移、旧卡平滑沉入第二层（绝不延迟或阻塞手势）
+    var settlingReturnPhotoId by remember { mutableStateOf<Long?>(null) }
+    var settlingReturnStart by remember { mutableStateOf<DeckReturnCardMetrics?>(null) }
+    val settlingReturnProgress = remember { Animatable(1f) }
+    val settlingReturnJobRef = remember { arrayOfNulls<Job>(1) }
+    var incomingReturnPhotoId by remember { mutableStateOf<Long?>(null) }
+    val incomingReturnOffsetX = remember { Animatable(0f) }
+    val incomingReturnJobRef = remember { arrayOfNulls<Job>(1) }
 
     fun acquireFreshMotion(photoId: Long): DeckCardMotionState =
         DeckCardMotionState(photoId).also { motionPool[photoId] = it }
@@ -193,6 +207,10 @@ fun CardStack(
     val latestDensity by rememberUpdatedState(density.density)
     val latestHiddenBaseOffset by rememberUpdatedState(hiddenBaseOffset)
     val latestVortexActive by rememberUpdatedState(isVortexActive)
+    val flattenVortexCards = MundruPerfTrace.flattenVortexCards
+    val hideVortexRims: () -> Boolean = remember(flattenVortexCards) {
+        { flattenVortexCards && latestVortexActive }
+    }
     val latestGesturesEnabled by rememberUpdatedState(gesturesEnabled)
 
     fun cancelExitingLeftGlide() {
@@ -219,6 +237,63 @@ fun CardStack(
                 )
                 if (exitingLeftPhotoId == photoId) {
                     exitingLeftPhotoId = null
+                }
+            } catch (_: CancellationException) {
+            }
+        }
+    }
+
+    fun cancelSettlingReturn() {
+        settlingReturnJobRef[0]?.cancel()
+        settlingReturnJobRef[0] = null
+        settlingReturnPhotoId = null
+        settlingReturnStart = null
+    }
+
+    fun startSettlingReturn(photoId: Long, fromFrame: DeckReturnCardMetrics, returnProgress: Float) {
+        settlingReturnJobRef[0]?.cancel()
+        settlingReturnPhotoId = photoId
+        settlingReturnStart = fromFrame
+        val durationMs = DeckReturnModel.computeInterruptedReturnSettleDurationMs(returnProgress)
+        settlingReturnJobRef[0] = coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                settlingReturnProgress.snapTo(0f)
+                settlingReturnProgress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = durationMs, easing = FastOutSlowInEasing)
+                )
+                if (settlingReturnPhotoId == photoId) {
+                    settlingReturnPhotoId = null
+                    settlingReturnStart = null
+                }
+            } catch (_: CancellationException) {
+            }
+        }
+    }
+
+    fun cancelIncomingReturnSettle() {
+        incomingReturnJobRef[0]?.cancel()
+        incomingReturnJobRef[0] = null
+        incomingReturnPhotoId = null
+    }
+
+    fun startIncomingReturnSettle(photoId: Long, fromOffsetX: Float, returnProgress: Float) {
+        incomingReturnJobRef[0]?.cancel()
+        if (abs(fromOffsetX) < 1f) {
+            incomingReturnPhotoId = null
+            return
+        }
+        incomingReturnPhotoId = photoId
+        val durationMs = DeckReturnModel.computeInterruptedReturnSettleDurationMs(returnProgress)
+        incomingReturnJobRef[0] = coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                incomingReturnOffsetX.snapTo(fromOffsetX)
+                incomingReturnOffsetX.animateTo(
+                    targetValue = 0f,
+                    animationSpec = tween(durationMillis = durationMs, easing = FastOutSlowInEasing)
+                )
+                if (incomingReturnPhotoId == photoId) {
+                    incomingReturnPhotoId = null
                 }
             } catch (_: CancellationException) {
             }
@@ -254,6 +329,10 @@ fun CardStack(
             horizontalPauseSettleJobRef[0] = null
             exitingLeftJobRef[0]?.cancel()
             exitingLeftJobRef[0] = null
+            settlingReturnJobRef[0]?.cancel()
+            settlingReturnJobRef[0] = null
+            incomingReturnJobRef[0]?.cancel()
+            incomingReturnJobRef[0] = null
             horizontalOnlySwipeState?.value = false
         }
     }
@@ -263,8 +342,16 @@ fun CardStack(
             promotedPhotoId = null
             flushedPhotoId = null
             cancelExitingLeftGlide()
+            cancelSettlingReturn()
+            cancelIncomingReturnSettle()
             coordinator.clearPendingHandoff()
         }
+    }
+
+    val batchHeadId = photos.firstOrNull()?.id
+    LaunchedEffect(batchHeadId) {
+        cancelSettlingReturn()
+        cancelIncomingReturnSettle()
     }
 
     DisposableEffect(backdropState, motion, ambientMotionSignal) {
@@ -297,6 +384,14 @@ fun CardStack(
         if (exiting != null && photos.none { it.id == exiting }) {
             cancelExitingLeftGlide()
         }
+        val settling = settlingReturnPhotoId
+        if (settling != null && photos.none { it.id == settling }) {
+            cancelSettlingReturn()
+        }
+        val incoming = incomingReturnPhotoId
+        if (incoming != null && photos.none { it.id == incoming }) {
+            cancelIncomingReturnSettle()
+        }
         motionPool.keys.retainAll { id ->
             id == currentPhoto.id || id == promotedPhotoId || id == coordinator.currentPhotoId
         }
@@ -326,12 +421,13 @@ fun CardStack(
     fun GraphicsLayerScope.applyFrontMotionTransform(targetMotion: DeckCardMotionState) {
         val returning = targetMotion.returnStart
         val trashing = targetMotion.trashArcStart
+        val incomingExtraX = if (incomingReturnPhotoId == targetMotion.photoId) incomingReturnOffsetX.value else 0f
         when {
             returning != null -> {
                 val frame = DeckReturnModel.currentCard(targetMotion.returnProgress.value, returning, density.density)
                 scaleX = frame.scale
                 scaleY = frame.scale
-                translationX = frame.x
+                translationX = frame.x + incomingExtraX
                 translationY = frame.y
                 rotationZ = frame.rotation
                 rotationX = 0f
@@ -341,7 +437,7 @@ fun CardStack(
                 val frame = DeckTrashArcModel.frameAt(targetMotion.trashArcProgress.value, trashing, density.density)
                 scaleX = frame.scaleX
                 scaleY = frame.scaleY
-                translationX = frame.x
+                translationX = frame.x + incomingExtraX * (1f - targetMotion.trashArcProgress.value)
                 translationY = frame.y
                 rotationZ = frame.rotationZ
                 rotationX = 0f
@@ -361,13 +457,13 @@ fun CardStack(
                     scaleY = s
                     translationX = targetMotion.offsetX.value
                     translationY = targetMotion.offsetY.value
-                    rotationZ = -4f * (1f - bloom)
+                    rotationZ = if (MundruPerfTrace.alignVortexCards) 0f else -4f * (1f - bloom)
                     rotationX = 0f
                     alpha = (bloom / 0.28f).coerceIn(0f, 1f)
                 } else {
                     scaleX = 1f
                     scaleY = 1f
-                    translationX = targetMotion.offsetX.value
+                    translationX = targetMotion.offsetX.value + incomingExtraX
                     translationY = targetMotion.offsetY.value
                     cameraDistance = 14f * density.density
                     rotationX = DeckTrashArcModel.dragTiltXDegrees(pull)
@@ -388,7 +484,8 @@ fun CardStack(
         nextPhoto?.let { DeckRole.NEXT to it },
         thirdPhoto?.let { DeckRole.THIRD to it },
         fourthPhoto?.let { DeckRole.FOURTH to it },
-        prevPhoto?.let { DeckRole.PREVIOUS to it }
+        prevPhoto?.let { DeckRole.PREVIOUS to it },
+        prev2Photo?.takeIf { promotedPhotoId != null && promotedPhotoId == prevPhoto?.id }?.let { DeckRole.PREVIOUS_2 to it }
     )
 
     Box(
@@ -403,8 +500,9 @@ fun CardStack(
 
                 var pendingTapJob: Job? = null
                 var lastTapPhotoId: Long = -1L
-                var lastTapTimeMs: Long = 0L
+                var lastTapUpUptimeMs: Long = 0L
                 var lastTapStagePos: Offset = Offset.Zero
+                var isPointerPressed = false
 
                 fun resolveTargetAfterCommit(
                     photosNow: List<PhotoItem>,
@@ -448,12 +546,28 @@ fun CardStack(
 
                     if (coordinator.isCommittingSwipe) {
                         val oldId = coordinator.currentPhotoId
-                        val oldOffsetX = motionPool[oldId]?.offsetX?.value ?: 0f
+                        val oldMotion = motionPool[oldId]
+                        val oldOffsetX = oldMotion?.offsetX?.value ?: 0f
+                        val oldReturnStart = oldMotion?.returnStart
+                        val oldReturnP = oldMotion?.returnProgress?.value ?: 1f
                         val flushed = coordinator.flushCommitWithTarget() ?: return@awaitEachGesture
                         if (flushed.direction == ReleaseAction.COMMIT_LEFT &&
                             oldOffsetX > -(latestScreenW - latestPadPx) + 24f
                         ) {
                             startExitingLeftGlide(flushed.fromPhotoId, oldOffsetX)
+                        } else if (flushed.direction == ReleaseAction.COMMIT_RIGHT &&
+                            oldReturnStart != null &&
+                            oldReturnP < 0.98f
+                        ) {
+                            // 立即跟手抢断右滑，同时用纯视觉短时缓动消化旧卡沉降与新卡残余入场位移，杜绝瞬移跳帧与断触
+                            val oldFrame = DeckReturnModel.currentCard(oldReturnP, oldReturnStart, latestDensity)
+                            startSettlingReturn(flushed.fromPhotoId, oldFrame, oldReturnP)
+                            val incomingX = DeckReturnModel.previousX(
+                                oldReturnP,
+                                latestHiddenBaseOffset + oldReturnStart.x,
+                                oldReturnStart.vx
+                            )
+                            flushed.targetPhotoId?.let { startIncomingReturnSettle(it, incomingX, oldReturnP) }
                         }
                         val targetId = flushed.targetPhotoId ?: return@awaitEachGesture
                         val expectedPhoto = photosNow.firstOrNull { it.id == targetId } ?: return@awaitEachGesture
@@ -528,13 +642,19 @@ fun CardStack(
                     var totalDx = 0f
                     var totalDy = 0f
                     var lastChangePos = downPos
+                    var upUptimeMs = downTimeMs
                     var upConsumedByChild = false
                     var gestureCanceled = false
                     val velocityTracker = VelocityTracker()
+                    isPointerPressed = true
 
                     try {
                         while (true) {
                             val event = awaitPointerEvent()
+                            if (latestVortexActive || !latestGesturesEnabled) {
+                                gestureCanceled = true
+                                break
+                            }
                             val change = event.changes.firstOrNull { it.id == down.id }
                             if (change == null) {
                                 gestureCanceled = true
@@ -543,6 +663,7 @@ fun CardStack(
 
                             if (!change.pressed) {
                                 lastChangePos = change.position
+                                upUptimeMs = change.uptimeMillis
                                 upConsumedByChild = change.isConsumed
                                 break
                             }
@@ -664,6 +785,7 @@ fun CardStack(
                             }
                         }
                     } finally {
+                        isPointerPressed = false
                         longPressJob?.cancel()
                         if (longPressed) {
                             livePressingPhotoId = null
@@ -676,7 +798,7 @@ fun CardStack(
                         val vThresh = latestVThreshold
                         val softSpring = spring<Float>(dampingRatio = 0.68f, stiffness = 380f)
 
-                        if (gestureCanceled) {
+                        if (gestureCanceled || !latestGesturesEnabled || latestVortexActive) {
                             activeMotion.hasTriggeredThresholdHaptic = false
                             trashPullState?.floatValue = 0f
                             trashThresholdState?.value = false
@@ -861,7 +983,9 @@ fun CardStack(
 
                     // 3B. 非拖拽纯点击（支持左滑后毫秒级秒开大图 + 135ms 极速双击放大，且绝不阻塞下一次立即拖拽）
                     setHorizontalSwipePause(active = false, immediate = true)
-                    if (longPressed || upConsumedByChild || gestureCanceled) return@awaitEachGesture
+                    if (longPressed || upConsumedByChild || gestureCanceled || !latestGesturesEnabled || latestVortexActive) {
+                        return@awaitEachGesture
+                    }
 
                     val layout = stageLayoutRef[0]
                     val rootTap = layout?.localToRoot(lastChangePos)
@@ -872,10 +996,9 @@ fun CardStack(
                     }
                     if (!hitCard) return@awaitEachGesture
 
-                    val nowMs = System.currentTimeMillis()
-                    val isDoubleTap = pendingTapJob?.isActive == true &&
-                        lastTapPhotoId == activePhoto.id &&
-                        (nowMs - lastTapTimeMs) <= doubleTapWindowMs &&
+                    val isDoubleTap = lastTapPhotoId == activePhoto.id &&
+                        (downTimeMs - lastTapUpUptimeMs) in 0L..doubleTapWindowMs &&
+                        (upUptimeMs - downTimeMs) <= 250L &&
                         (lastChangePos - lastTapStagePos).getDistance() <= doubleTapSlopPx
 
                     if (isDoubleTap) {
@@ -898,15 +1021,24 @@ fun CardStack(
                     } else {
                         pendingTapJob?.cancel()
                         lastTapPhotoId = activePhoto.id
-                        lastTapTimeMs = nowMs
+                        lastTapUpUptimeMs = upUptimeMs
                         lastTapStagePos = lastChangePos
 
                         val tappedPhoto = activePhoto
                         val tappedBounds = cardBounds
                         pendingTapJob = coroutineScope.launch {
                             delay(doubleTapWindowMs)
+                            // 若用户已再次落指（准备双击或极速左/右滑），绝不抢开大图，彻底杜绝大图与底层划卡并发穿透
+                            if (isPointerPressed) return@launch
                             lastTapPhotoId = -1L
-                            latestOnClickPhoto(tappedPhoto, tappedBounds ?: latestFrontBoundsRef[0])
+                            if (!latestVortexActive &&
+                                latestGesturesEnabled &&
+                                !coordinator.isDragging &&
+                                !coordinator.isCommittingSwipe &&
+                                latestPhotos.getOrNull(latestIndex)?.id == tappedPhoto.id
+                            ) {
+                                latestOnClickPhoto(tappedPhoto, tappedBounds ?: latestFrontBoundsRef[0])
+                            }
                         }
                     }
                 }
@@ -918,6 +1050,7 @@ fun CardStack(
         val promotedRoleOffset = when {
             promotedId != null && promotedId == nextPhoto?.id -> 1
             promotedId != null && promotedId == thirdPhoto?.id -> 2
+            promotedId != null && promotedId == fourthPhoto?.id -> 3
             promotedId != null && promotedId == prevPhoto?.id -> -1
             else -> 0
         }
@@ -929,7 +1062,7 @@ fun CardStack(
             else -> motion
         }
         val activeFrontHasPrev = when (promotedRoleOffset) {
-            1, 2 -> true
+            1, 2, 3 -> true
             -1 -> (currentIndex - 1) > 0
             else -> prevPhoto != null
         }
@@ -937,6 +1070,7 @@ fun CardStack(
             0 -> nextPhoto == null
             1 -> thirdPhoto == null
             2 -> fourthPhoto == null
+            3 -> currentIndex + 4 >= photos.size
             else -> false
         }
 
@@ -993,6 +1127,7 @@ fun CardStack(
             // The same card moves between layers; its loaded painter stays alive at handoff.
             val isFront = role == DeckRole.FRONT
             val baseSlot = when (role) {
+                DeckRole.PREVIOUS_2 -> -2
                 DeckRole.PREVIOUS -> -1
                 DeckRole.FRONT -> 0
                 DeckRole.NEXT -> 1
@@ -1025,7 +1160,9 @@ fun CardStack(
                             rotationZ = exX * 0.035f
                             alpha = 1f
                             shadowElevation = 0f
-                        } else if (role == DeckRole.PREVIOUS && promotedRoleOffset == 0) {
+                        } else if ((role == DeckRole.PREVIOUS && promotedRoleOffset == 0) ||
+                            (role == DeckRole.PREVIOUS_2 && promotedRoleOffset == -1)
+                        ) {
                             val returning = activeFrontMotion.returnStart
                             if (returning != null) {
                                 val progress = activeFrontMotion.returnProgress.value
@@ -1058,6 +1195,7 @@ fun CardStack(
                     visualSlot == 1 -> {
                         val keepSettled = flushedPhotoId == currentPhoto.id && promotedRoleOffset == 0
                         val metrics = nextLayerMetricsFor(activeFrontMotion, keepSettled)
+                        val settleStart = if (settlingReturnPhotoId == photo.id) settlingReturnStart else null
                         if (bloom < 1f) {
                             val localP = ((bloom - 0.08f) / 0.92f).coerceIn(0f, 1f)
                             val eased = 1f - (1f - localP) * (1f - localP)
@@ -1066,6 +1204,16 @@ fun CardStack(
                             scaleY = waveScale
                             translationY = with(density) { (metrics.offsetYDp * (0.45f + 0.55f * eased)).dp.toPx() }
                             alpha = (localP / 0.35f).coerceIn(0f, 1f)
+                        } else if (settleStart != null) {
+                            val t = settlingReturnProgress.value.coerceIn(0f, 1f)
+                            val targetY = with(density) { metrics.offsetYDp.dp.toPx() }
+                            val blendedScale = settleStart.scale + (metrics.scale - settleStart.scale) * t
+                            scaleX = blendedScale
+                            scaleY = blendedScale
+                            translationX = settleStart.x * (1f - t)
+                            translationY = settleStart.y + (targetY - settleStart.y) * t
+                            rotationZ = settleStart.rotation * (1f - t)
+                            alpha = 1f
                         } else {
                             scaleX = metrics.scale
                             scaleY = metrics.scale
@@ -1104,9 +1252,19 @@ fun CardStack(
                         }
                     }
                 }
+                compositingStrategy = if (flattenVortexCards && latestVortexActive &&
+                    visualSlot in 1..2 && bloom < 1f && alpha < 1f
+                ) {
+                    CompositingStrategy.ModulateAlpha
+                } else {
+                    CompositingStrategy.Auto
+                }
             }
             val onPhotoLoadedCallback = remember(onPhotoLoad, photo.id) {
                 onPhotoLoad?.let { callback -> { succeeded: Boolean -> callback(photo.id, succeeded) } }
+            }
+            val onInteractiveDrawCallback = remember(onInteractiveDraw, photo.id) {
+                onInteractiveDraw?.let { callback -> { callback(photo.id) } }
             }
             Box(Modifier.fillMaxWidth().zIndex(role.ordinal.toFloat()).then(layerModifier)) {
                 DeckCard(
@@ -1115,11 +1273,15 @@ fun CardStack(
                     isFront = isFront,
                     isLivePressingExternal = livePressingPhotoId == photo.id,
                     isVortexActive = isFront && isVortexActive,
+                    hideRimStroke = hideVortexRims,
                     smoothOutline = isFront && !isVortexActive,
                     cacheMovingCard = !isVortexActive && (isFront && motion.returnStart == null && motion.trashArcStart == null),
                     deferImage = role == DeckRole.FOURTH && promotedRoleOffset == 0 && (isVortexActive || !gesturesEnabled),
                     showLoadingSurface = photo.id in startupPlaceholderIds,
                     onImageLoaded = onPhotoLoadedCallback,
+                    onInteractiveDraw = onInteractiveDrawCallback?.takeIf {
+                        isFront && gesturesEnabled && !isVortexActive && photo.id !in startupPlaceholderIds
+                    },
                     modifier = if (isVisualFront) {
                         Modifier
                             .then(
@@ -1177,14 +1339,19 @@ fun CardStack(
                                 }
                             }
                             visualSlot == 2 -> {
-                                // 吸入期保持已缓存的 16dp 模糊不翻动（避免中途失效 RenderNode）；仅在旋展初段延迟启用，降低冷唤醒旋展 GPU 压力
-                                if (bloom <= 0.55f) 0f else DeckDepthModel.interpolateThirdLayer(0f).blurDp
+                                // 漩涡吸入与旋出全程保持 16dp 模糊（bloom <= 0.16f 时外层 alpha=0 短路不绘，显形首帧即模糊，杜绝先清后糊）
+                                DeckDepthModel.interpolateThirdLayer(0f).blurDp
                             }
                             visualSlot == 1 -> {
-                                if (bloom <= 0.08f) 0f
-                                else {
-                                    val keepSettled = flushedPhotoId == currentPhoto.id && promotedRoleOffset == 0
-                                    nextLayerMetricsFor(activeFrontMotion, keepSettled).blurDp
+                                // 漩涡吸入与旋出全程保持景深模糊（bloom <= 0.08f 时外层 alpha=0 短路不绘，显形首帧即模糊，杜绝先清后糊）
+                                val keepSettled = flushedPhotoId == currentPhoto.id && promotedRoleOffset == 0
+                                val targetBlur = nextLayerMetricsFor(activeFrontMotion, keepSettled).blurDp
+                                val settleStart = if (settlingReturnPhotoId == photo.id && bloom >= 1f) settlingReturnStart else null
+                                if (settleStart != null) {
+                                    val t = settlingReturnProgress.value.coerceIn(0f, 1f)
+                                    settleStart.blurDp + (targetBlur - settleStart.blurDp) * t
+                                } else {
+                                    targetBlur
                                 }
                             }
                             visualSlot == 0 -> if (activeFrontMotion.returnStart == null) 0f else DeckReturnModel.blurDp(activeFrontMotion.returnProgress.value)
@@ -1198,7 +1365,14 @@ fun CardStack(
                             visualSlot == 2 -> DeckDepthModel.interpolateThirdLayer(p).scrimAlpha
                             visualSlot == 1 -> {
                                 val keepSettled = flushedPhotoId == currentPhoto.id && promotedRoleOffset == 0
-                                nextLayerMetricsFor(activeFrontMotion, keepSettled).scrimAlpha
+                                val targetScrim = nextLayerMetricsFor(activeFrontMotion, keepSettled).scrimAlpha
+                                val settleStart = if (settlingReturnPhotoId == photo.id) settlingReturnStart else null
+                                if (settleStart != null) {
+                                    val t = settlingReturnProgress.value.coerceIn(0f, 1f)
+                                    settleStart.scrimAlpha + (targetScrim - settleStart.scrimAlpha) * t
+                                } else {
+                                    targetScrim
+                                }
                             }
                             visualSlot == 0 -> if (activeFrontMotion.returnStart == null) 0f else DeckReturnModel.scrimAlpha(activeFrontMotion.returnProgress.value)
                             else -> 0f

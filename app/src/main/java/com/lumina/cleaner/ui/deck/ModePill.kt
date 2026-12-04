@@ -33,6 +33,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -172,15 +173,16 @@ fun ModeSelectionOverlay(
     }
 
     if (!keepMounted && !visible) return
+    var lastBackdropKey by remember { mutableStateOf(backdropCacheKey) }
+    if (visible) SideEffect { lastBackdropKey = backdropCacheKey }
 
-    BackHandler(enabled = visible) {
-        HapticFeedback.click(context)
-        onDismiss()
+    BackHandler {
+        if (visible) {
+            HapticFeedback.click(context)
+            onDismiss()
+        }
     }
 
-    val currentProgress = animProgress.value
-    val scale = 0.36f + 0.64f * currentProgress
-    val alpha = currentProgress.coerceIn(0f, 1f)
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -224,14 +226,16 @@ fun ModeSelectionOverlay(
                 pressBounce = false,
                 originInRootOverride = { unscaledOrigin },
                 staticBackdropCache = true,
-                backdropCacheKey = backdropCacheKey ?: isDark,
+                backdropCacheKey = (if (visible) backdropCacheKey else lastBackdropKey) ?: isDark,
                 modifier = Modifier
                     .fillMaxWidth()
                     .graphicsLayer {
+                        val progress = animProgress.value
+                        val scale = 0.36f + 0.64f * progress
                         scaleX = scale
                         scaleY = scale
                         transformOrigin = TransformOrigin(0.5f, 0f)
-                        this.alpha = alpha
+                        alpha = progress.coerceIn(0f, 1f)
                     }
             ) {
             Column(

@@ -22,6 +22,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -51,14 +52,17 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -131,7 +135,7 @@ private class TileReflowTrack {
 @Composable
 fun RecycleBinScreen(
     trashItems: List<LocalTrashEntity>,
-    onRestore: (List<Long>) -> Unit,
+    onRestore: (List<Long>, onFailure: () -> Unit) -> Unit,
     onPermanentDelete: (uris: List<Uri>, deferSystemConsentMs: Long, onCompleted: (Set<String>) -> Unit) -> Unit,
     onBack: () -> Unit,
     onResolvePhotoItem: (suspend (Long) -> PhotoItem?)? = null,
@@ -140,6 +144,7 @@ fun RecycleBinScreen(
     canDirectDelete: Boolean = false
 ) {
     val context = LocalContext.current
+    val activeNow by rememberUpdatedState(isActive)
     val density = LocalDensity.current
     val coroutineScope = rememberCoroutineScope()
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
@@ -251,6 +256,7 @@ fun RecycleBinScreen(
             previewPhoto = null
             selectedIds = emptySet()
             exitingActions = emptyMap()
+            optimisticallyRemovedIds = emptySet()
             isReflowing = false
             reflowSettleJobRef[0]?.cancel()
             reflowSettleJobRef[0] = null
@@ -339,7 +345,7 @@ fun RecycleBinScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 itemsIndexed(displayItems, key = { _, it -> it.photoId }) { index, item ->
-                    val isSelected = item.photoId in selectedIds
+                    val isSelected by remember(item.photoId) { derivedStateOf { item.photoId in selectedIds } }
                     val exitingAction = exitingActions[item.photoId]
                     val isExiting = exitingAction != null
                     val track = remember(item.photoId) {
@@ -351,15 +357,15 @@ fun RecycleBinScreen(
                         onDispose {
                             liveTilePositions.remove(item.photoId)
                             track.animJob?.cancel()
-                            track.animJob = null
-                            track.pendingStart = false
+                            tileTracks.remove(item.photoId)
                         }
                     }
 
                     var lastExitingAction by remember(item.photoId) { mutableStateOf<RecycleBinConfirmAction?>(null) }
-                    if (exitingAction != null) {
-                        lastExitingAction = exitingAction
+                    if (exitingAction != null && exitingAction != lastExitingAction) {
+                        SideEffect { lastExitingAction = exitingAction }
                     }
+                    val visualExitingAction = exitingAction ?: lastExitingAction
                     val selectScaleState = animateFloatAsState(
                         targetValue = if (isSelected && !isExiting) 0.94f else 1f,
                         animationSpec = spring(dampingRatio = 0.74f, stiffness = 480f),
@@ -370,19 +376,6 @@ fun RecycleBinScreen(
                         animationSpec = tween(durationMillis = 155, easing = FastOutSlowInEasing),
                         label = "trash_tile_exit"
                     )
-                    val uri = remember(item.uriString) { Uri.parse(item.uriString) }
-                    var loadFailed by remember(item.uriString) { mutableStateOf(false) }
-                    val thumbRequest = remember(context, item) {
-                        ImageRequest.Builder(context)
-                            .data(uri)
-                            .size(320, 320)
-                            .scale(Scale.FILL)
-                            .precision(Precision.INEXACT)
-                            .memoryCacheKey("trash_thumb_${item.uriString}_${item.deletedAt}_${item.size}")
-                            .crossfade(false)
-                            .build()
-                    }
-
                     Box(
                         modifier = Modifier
                             .zIndex(activeZOrder)
@@ -460,14 +453,14 @@ fun RecycleBinScreen(
                                 val ep = exitProgressState.value.coerceIn(0f, 1f)
                                 val exitEaseIn = ep * ep
                                 val exitEaseOut = 1f - (1f - ep) * (1f - ep)
-                                val exitScale = when (lastExitingAction) {
+                                val exitScale = when (visualExitingAction) {
                                     RecycleBinConfirmAction.DELETE -> 1f - 0.30f * exitEaseIn
                                     RecycleBinConfirmAction.RESTORE -> 1f - 0.22f * exitEaseIn
                                     null -> 1f
                                 }
                                 val exitAlpha = 1f - (ep / 0.94f).coerceIn(0f, 1f)
-                                val exitLiftDp = if (lastExitingAction == RecycleBinConfirmAction.RESTORE) -24f * exitEaseOut else 0f
-                                val exitTiltDeg = if (lastExitingAction == RecycleBinConfirmAction.DELETE) -2.4f * ep else 0f
+                                val exitLiftDp = if (visualExitingAction == RecycleBinConfirmAction.RESTORE) -24f * exitEaseOut else 0f
+                                val exitTiltDeg = if (visualExitingAction == RecycleBinConfirmAction.DELETE) -2.4f * ep else 0f
                                 val s = selectScaleState.value * exitScale * airScale
                                 scaleX = s
                                 scaleY = s
@@ -501,84 +494,15 @@ fun RecycleBinScreen(
                                 }
                             )
                     ) {
-                        if (!loadFailed) {
-                            AsyncImage(
-                                model = thumbRequest,
-                                contentDescription = null,
-                                contentScale = ContentScale.Crop,
-                                onSuccess = { state ->
-                                    (state.result.drawable as? android.graphics.drawable.Animatable)?.stop()
-                                    if (index < 15) {
-                                        visibleThumbLoadCount += 1
-                                    }
-                                },
-                                onError = { loadFailed = true },
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        } else {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(MaterialTheme.colorScheme.surfaceVariant),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.Center,
-                                    modifier = Modifier.padding(4.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.BrokenImage,
-                                        contentDescription = "无法读取",
-                                        tint = MaterialTheme.colorScheme.error.copy(alpha = 0.7f),
-                                        modifier = Modifier.size(24.dp)
-                                    )
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(
-                                        text = "无法读取原图",
-                                        fontSize = 9.sp,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
+                        RecycleBinGridTile(
+                            item = item,
+                            isSelected = isSelected,
+                            isExiting = isExiting,
+                            onLoaded = { if (index < 15) visibleThumbLoadCount += 1 },
+                            onToggleSelection = {
+                                selectedIds = if (isSelected) selectedIds - item.photoId else selectedIds + item.photoId
                             }
-                        }
-
-                        // 右上角独立 40dp 勾选触控热区
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .size(40.dp)
-                                .clickable(enabled = !isExiting) {
-                                    HapticFeedback.tick(context)
-                                    selectedIds = if (isSelected) selectedIds - item.photoId else selectedIds + item.photoId
-                                },
-                            contentAlignment = Alignment.TopEnd
-                        ) {
-                            Box(modifier = Modifier.padding(6.dp)) {
-                                if (isSelected) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(22.dp)
-                                            .clip(CircleShape)
-                                            .background(MaterialTheme.colorScheme.primary),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Check,
-                                            contentDescription = "Selected",
-                                            tint = MaterialTheme.colorScheme.onPrimary,
-                                            modifier = Modifier.size(14.dp)
-                                        )
-                                    }
-                                } else {
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = Color.Black.copy(alpha = 0.35f),
-                                        modifier = Modifier.size(20.dp)
-                                    ) { }
-                                }
-                            }
-                        }
+                        )
                     }
                 }
             }
@@ -795,7 +719,7 @@ fun RecycleBinScreen(
                 displayItems.filter { it.photoId in selectedIds }
             }
             if (targets.isEmpty()) {
-                pendingConfirmAction = null
+                SideEffect { pendingConfirmAction = null }
             } else {
                 RecycleBinConfirmSheet(
                     action = action,
@@ -821,7 +745,9 @@ fun RecycleBinScreen(
                                     delay(140L)
                                     triggerReflowRemoval(targetIdSet, hideOptimistically = true)
                                     exitingActions = exitingActions - targetIdSet
-                                    onRestore(targetIds)
+                                    onRestore(targetIds) {
+                                        if (activeNow) optimisticallyRemovedIds = optimisticallyRemovedIds - targetIdSet
+                                    }
                                 }
                             }
                             RecycleBinConfirmAction.DELETE -> {
@@ -832,7 +758,10 @@ fun RecycleBinScreen(
                                     scheduleGlassReflowSettle(durationMs = 660L)
                                     // 立即在 MainActivity 作用域启动后台 IO 预检与静默删图预构建，
                                     // 并在 640ms（整套两拍级联补位 100% 丝滑落定后）才触发静默系统放行，零白洞、零抢焦截断
+                                    var completedUris: Set<String>? = null
                                     onPermanentDelete(targetUris, 640L) { deletedUriSet ->
+                                        completedUris = deletedUriSet
+                                        if (!activeNow) return@onPermanentDelete
                                         val notDeletedIds = targetIdByUri
                                             .filterKeys { it !in deletedUriSet }
                                             .values
@@ -845,8 +774,11 @@ fun RecycleBinScreen(
                                     coroutineScope.launch {
                                         // 第 1 拍缩散微倾淡出 140ms 后零停顿衔接第 2 拍 120fps 桌面级多米诺自动补位
                                         delay(140L)
-                                        triggerReflowRemoval(targetIdSet, hideOptimistically = true)
-                                        exitingActions = exitingActions - targetIdSet
+                                        if (activeNow) {
+                                            val confirmed = completedUris?.mapNotNull(targetIdByUri::get)?.toSet()
+                                            triggerReflowRemoval(confirmed ?: targetIdSet, hideOptimistically = true)
+                                            exitingActions = exitingActions - targetIdSet
+                                        }
                                     }
                                 } else {
                                     scheduleGlassReflowSettle(durationMs = 620L)
@@ -865,6 +797,105 @@ fun RecycleBinScreen(
                 photo = previewPhoto!!,
                 onDismiss = { previewPhoto = null }
             )
+        }
+    }
+}
+
+@Composable
+private fun BoxScope.RecycleBinGridTile(
+    item: LocalTrashEntity,
+    isSelected: Boolean,
+    isExiting: Boolean,
+    onLoaded: () -> Unit,
+    onToggleSelection: () -> Unit
+) {
+    val context = LocalContext.current
+    val uri = remember(item.uriString) { Uri.parse(item.uriString) }
+    var loadFailed by remember(item.uriString) { mutableStateOf(false) }
+    val thumbRequest = remember(context, item) {
+        ImageRequest.Builder(context)
+            .data(uri)
+            .size(320, 320)
+            .scale(Scale.FILL)
+            .precision(Precision.INEXACT)
+            .memoryCacheKey("trash_thumb_${item.uriString}_${item.deletedAt}_${item.size}")
+            .crossfade(false)
+            .build()
+    }
+    if (!loadFailed) {
+        AsyncImage(
+            model = thumbRequest,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            onSuccess = { state ->
+                (state.result.drawable as? android.graphics.drawable.Animatable)?.stop()
+                onLoaded()
+            },
+            onError = { loadFailed = true },
+            modifier = Modifier.fillMaxSize()
+        )
+    } else {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.surfaceVariant),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier.padding(4.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.BrokenImage,
+                    contentDescription = "无法读取",
+                    tint = MaterialTheme.colorScheme.error.copy(alpha = 0.7f),
+                    modifier = Modifier.size(24.dp)
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "无法读取原图",
+                    fontSize = 9.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+
+    // 右上角独立 40dp 勾选触控热区
+    Box(
+        modifier = Modifier
+            .align(Alignment.TopEnd)
+            .size(40.dp)
+            .clickable(enabled = !isExiting) {
+                HapticFeedback.tick(context)
+                onToggleSelection()
+            },
+        contentAlignment = Alignment.TopEnd
+    ) {
+        Box(modifier = Modifier.padding(6.dp)) {
+            if (isSelected) {
+                Box(
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = "已选中",
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            } else {
+                Surface(
+                    shape = CircleShape,
+                    color = Color.Black.copy(alpha = 0.35f),
+                    modifier = Modifier.size(20.dp)
+                ) { }
+            }
         }
     }
 }

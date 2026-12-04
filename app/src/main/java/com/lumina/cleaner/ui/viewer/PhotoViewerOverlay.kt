@@ -57,6 +57,7 @@ import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.input.pointer.util.VelocityTracker
@@ -78,11 +79,14 @@ import androidx.core.view.WindowInsetsControllerCompat
 import coil.Coil
 import coil.compose.AsyncImage
 import coil.memory.MemoryCache
+import coil.request.CachePolicy
 import coil.request.ImageRequest
 import coil.size.Precision
 import com.lumina.cleaner.core.model.PhotoDisplayAspectCache
 import com.lumina.cleaner.core.model.PhotoItem
 import com.lumina.cleaner.core.util.HapticFeedback
+import com.lumina.cleaner.core.util.MundruPerfTrace
+import com.lumina.cleaner.core.util.profileImageSource
 import com.lumina.cleaner.ui.deck.deckCardMemoryCacheKey
 import com.lumina.cleaner.ui.deck.deckCardTargetWidthPx
 import com.lumina.cleaner.ui.deck.detectSnappyTapAndLivePress
@@ -180,8 +184,10 @@ fun PhotoViewerOverlay(
     }
     DisposableEffect(view, viewerBackdrop) {
         onDispose {
-            restoreSystemBars()
-            viewerBackdrop.releaseOffscreenCache()
+            MundruPerfTrace.section("Mundru:viewer-dispose") {
+                restoreSystemBars()
+                viewerBackdrop.releaseOffscreenCache()
+            }
         }
     }
 
@@ -207,8 +213,8 @@ fun PhotoViewerOverlay(
         }
     }
 
-    val pullOffsetX = remember(photo.id) { Animatable(0f) }
-    val pullOffsetY = remember(photo.id) { Animatable(0f) }
+    var pullOffset by remember(photo.id) { mutableStateOf(Offset.Zero) }
+    var pullRebound by remember(photo.id) { mutableStateOf<Job?>(null) }
     var isPulling by remember(photo.id) { mutableStateOf(false) }
 
     var dismissOriginTx by remember(photo.id) { mutableFloatStateOf(0f) }
@@ -223,7 +229,22 @@ fun PhotoViewerOverlay(
     var fullResLoaded by remember(photo.id) { mutableStateOf(false) }
 
     val isGif = remember(photo.displayName) { photo.displayName.endsWith(".gif", ignoreCase = true) }
-    val deckWidth = deckCardTargetWidthPx(LocalConfiguration.current.screenWidthDp, LocalDensity.current.density)
+    val configuration = LocalConfiguration.current
+    val density = LocalDensity.current
+    val deckWidth = deckCardTargetWidthPx(configuration.screenWidthDp, density.density)
+    val fitMax = remember(configuration.screenWidthDp, configuration.screenHeightDp, density.density) {
+        with(density) { maxOf(configuration.screenWidthDp, configuration.screenHeightDp).dp.roundToPx() }
+            .coerceIn(1440, 2048)
+    }
+    val viewerFitCacheKey = remember(photo.uri, photo.dateModified, photo.size, fitMax) {
+        MemoryCache.Key("viewer_fit_${photo.uri}_${photo.dateModified}_${photo.size}_$fitMax")
+    }
+    DisposableEffect(context, viewerFitCacheKey) {
+        onDispose {
+            val removed = Coil.imageLoader(context).memoryCache?.remove(viewerFitCacheKey) == true
+            if (removed) MundruPerfTrace.section("Mundru:viewer-fit-evicted") { }
+        }
+    }
     val rawPreviewKey = deckCardMemoryCacheKey(photo, deckWidth)
     val previewCacheKey = remember(rawPreviewKey) { MemoryCache.Key(rawPreviewKey) }
     val previewBitmap = remember(context, previewCacheKey, isGif) {
@@ -315,8 +336,10 @@ fun PhotoViewerOverlay(
         }
     }
 
-    LaunchedEffect(photo.id, initialZoomFocus, viewportSize, effectiveAspectRatio) {
-        if (initialZoomFocus != null && viewportSize != IntSize.Zero) {
+    var initialZoomApplied by remember(photo.id) { mutableStateOf(false) }
+    LaunchedEffect(photo.id, initialZoomFocus, viewportSize) {
+        if (!initialZoomApplied && initialZoomFocus != null && viewportSize != IntSize.Zero) {
+            initialZoomApplied = true
             animateTransform(
                 PhotoTransform.zoomedAtImageFocus(
                     initialZoomFocus.x, initialZoomFocus.y, effectiveAspectRatio, viewportSize.width, viewportSize.height
@@ -341,7 +364,7 @@ fun PhotoViewerOverlay(
 
     fun currentPullFraction(): Float {
         val vh = viewportSize.height.toFloat().coerceAtLeast(1f)
-        return (abs(pullOffsetY.value) / (vh * 0.38f)).coerceIn(0f, 1f)
+        return (abs(pullOffset.y) / (vh * 0.38f)).coerceIn(0f, 1f)
     }
 
     fun dismissWithAnimation(fromPull: Boolean = false) {
@@ -352,8 +375,8 @@ fun PhotoViewerOverlay(
 
         if (fromPull) {
             val pullFrac = currentPullFraction()
-            dismissOriginTx = pullOffsetX.value
-            dismissOriginTy = pullOffsetY.value
+            dismissOriginTx = pullOffset.x
+            dismissOriginTy = pullOffset.y
             dismissOriginScale = (1f - 0.30f * pullFrac).coerceIn(0.68f, 1f)
             dismissOriginCorner = pullFrac
             dismissFromPull = true
@@ -401,17 +424,20 @@ fun PhotoViewerOverlay(
             return (((animProgress.value - 0.78f) / 0.22f).coerceIn(0f, 1f) * hudAlpha.value).coerceIn(0f, 1f)
         }
         val pullFade = (1f - currentPullFraction() * 2.6f).coerceIn(0f, 1f)
-        val zoomFade = if (transform.scale > 1.15f) 0f else 1f
+        val zoomFade = if (transform.scale > 1.15f && !isDetailOverlayMounted) 0f else 1f
         return (hudAlpha.value * pullFade * zoomFade).coerceIn(0f, 1f)
     }
 
     val canLiveLongPress = photo.isLivePhoto && photo.motionVideoLength > 0
+    val showViewerControls by remember {
+        derivedStateOf { transform.scale <= 1.15f && currentPullFraction() < 1f / 2.6f }
+    }
 
     Box(
         modifier = modifier
             .fillMaxSize()
             .onSizeChanged { viewportSize = it }
-            .pointerInput(photo.id) {
+            .pointerInput(photo.id, effectiveAspectRatio) {
                 val touchSlop = viewConfiguration.touchSlop
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
@@ -443,7 +469,10 @@ fun PhotoViewerOverlay(
                             if (multiTouch || zoomMotion > touchSlop || panMotion > touchSlop) {
                                 pastTouchSlop = true
                                 pullActive = !multiTouch && !zoomedIn && abs(totalPan.y) >= abs(totalPan.x) * 0.8f
-                                if (pullActive) isPulling = true
+                                if (pullActive) {
+                                    pullRebound?.cancel()
+                                    isPulling = true
+                                }
                             }
                         }
 
@@ -451,19 +480,14 @@ fun PhotoViewerOverlay(
                             if (multiTouch && pullActive) {
                                 pullActive = false
                                 isPulling = false
-                                coroutineScope.launch {
-                                    pullOffsetX.snapTo(0f)
-                                    pullOffsetY.snapTo(0f)
-                                }
+                                pullRebound?.cancel()
+                                pullOffset = Offset.Zero
                             }
 
                             if (pullActive) {
                                 val first = pressedChanges.first()
                                 velocityTracker.addPosition(first.uptimeMillis, first.position)
-                                coroutineScope.launch {
-                                    pullOffsetX.snapTo(pullOffsetX.value + panChange.x * 0.65f)
-                                    pullOffsetY.snapTo(pullOffsetY.value + panChange.y)
-                                }
+                                pullOffset += Offset(panChange.x * 0.65f, panChange.y)
                                 changes.forEach { if (it.positionChanged()) it.consume() }
                             } else if (multiTouch || zoomedIn) {
                                 if (zoomChange != 1f || panChange != Offset.Zero) {
@@ -471,7 +495,7 @@ fun PhotoViewerOverlay(
                                     transformJob = null
                                     transform = transform.transformed(
                                         zoomChange, panChange.x, panChange.y,
-                                        viewportSize.width, viewportSize.height
+                                        viewportSize.width, viewportSize.height, effectiveAspectRatio
                                     )
                                     requestedScale = transform.scale
                                     changes.forEach { if (it.positionChanged()) it.consume() }
@@ -485,20 +509,23 @@ fun PhotoViewerOverlay(
                     if (pullActive && !isDismissing) {
                         val velY = velocityTracker.calculateVelocity().y
                         val dismissThreshold = (viewportSize.height * 0.14f).coerceAtLeast(140f)
-                        if (abs(pullOffsetY.value) > dismissThreshold || abs(velY) > 950f) {
+                        if (abs(pullOffset.y) > dismissThreshold || abs(velY) > 950f) {
                             currentDismiss(true)
                         } else {
                             isPulling = false
-                            val bounceSpring = spring<Float>(dampingRatio = 0.70f, stiffness = 440f)
-                            coroutineScope.launch { pullOffsetX.animateTo(0f, bounceSpring) }
-                            coroutineScope.launch { pullOffsetY.animateTo(0f, bounceSpring) }
+                            val start = pullOffset
+                            pullRebound = coroutineScope.launch {
+                                animate(1f, 0f, animationSpec = spring(dampingRatio = 0.70f, stiffness = 440f)) { fraction, _ ->
+                                    pullOffset = start * fraction
+                                }
+                            }
                         }
                     } else {
                         isPulling = false
                     }
                 }
             }
-            .pointerInput(photo.id, canLiveLongPress) {
+            .pointerInput(photo.id, canLiveLongPress, effectiveAspectRatio) {
                 detectSnappyTapAndLivePress(
                     doubleTapWindowMs = 180L,
                     enableLongPress = canLiveLongPress,
@@ -518,17 +545,30 @@ fun PhotoViewerOverlay(
                     onDoubleTap = { position ->
                         if (!isDismissing && !isPulling && !showDetailSheet) {
                             HapticFeedback.click(context)
-                            val target = PhotoTransform.doubleTapTarget(
-                                requestedScale,
-                                position.x / size.width,
-                                position.y / size.height,
-                                size.width,
-                                size.height
-                            )
+                            val target = if (requestedScale > 1.2f) PhotoTransform() else {
+                                val imageWidth = minOf(size.width.toFloat(), size.height * effectiveAspectRatio)
+                                val imageHeight = imageWidth / effectiveAspectRatio
+                                PhotoTransform.zoomedAtImageFocus(
+                                    0.5f + (position.x - size.width * 0.5f) / imageWidth,
+                                    0.5f + (position.y - size.height * 0.5f) / imageHeight,
+                                    effectiveAspectRatio, size.width, size.height
+                                ).transformed(1f, 0f, 0f, size.width, size.height, effectiveAspectRatio)
+                            }
                             animateTransform(target, 230)
                         }
                     }
                 )
+            }
+            // 兜底触摸隔离屏障：在 PointerEventPass.Final 阶段消费所有剩余事件（绝不干扰 Main 阶段的缩放、单击退出与双击放大），
+            // 确保进出场与 1x 左右划期间绝不向底层穿透。
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Final)
+                        event.changes.forEach { it.consume() }
+                        if (event.changes.none { it.pressed }) break
+                    }
+                }
             }
     ) {
         // 第 1 层：全屏背景与主照片内容（仅落定静止时采样 1 次，高清图到位按需刷新 1 次，详情卡舒展与进出场 0 离屏重录）
@@ -571,8 +611,8 @@ fun PhotoViewerOverlay(
                             contentScale = geomScale * pullScale * transform.scale
                             scaleX = contentScale
                             scaleY = contentScale
-                            translationX = lerpFloat(geom.startX, 0f, progress) + pullOffsetX.value + transform.x
-                            translationY = lerpFloat(geom.startY, 0f, progress) + pullOffsetY.value + transform.y
+                            translationX = lerpFloat(geom.startX, 0f, progress) + pullOffset.x + transform.x
+                            translationY = lerpFloat(geom.startY, 0f, progress) + pullOffset.y + transform.y
                         }
 
                         alpha = if (isDismissing) {
@@ -629,6 +669,7 @@ fun PhotoViewerOverlay(
                             photo.dateModified,
                             photo.size,
                             previewCacheKey,
+                            viewerFitCacheKey,
                             needsUltraRes,
                             isGif
                         ) {
@@ -636,12 +677,27 @@ fun PhotoViewerOverlay(
                                 .data(photo.uri)
                                 .setParameter("viewer_file_version", "${photo.dateModified}_${photo.size}")
                                 .apply {
-                                    if (!needsUltraRes && !isGif) {
-                                        size(2560, 2560)
-                                        precision(Precision.INEXACT)
-                                    }
-                                    if (!isGif) {
-                                        placeholderMemoryCacheKey(previewCacheKey)
+                                    when {
+                                        needsUltraRes -> {
+                                            profileImageSource("viewer-ultra")
+                                            memoryCachePolicy(CachePolicy.DISABLED)
+                                            if (!isGif) {
+                                                // AsyncImage's implicit viewport size can be smaller than the fit bitmap.
+                                                // Keep the previous 2560-pixel decode quality after bypassing the cache.
+                                                size(2560, 2560)
+                                                precision(Precision.INEXACT)
+                                                val fitCached = Coil.imageLoader(context).memoryCache?.get(viewerFitCacheKey) != null
+                                                placeholderMemoryCacheKey(if (fitCached) viewerFitCacheKey else previewCacheKey)
+                                            }
+                                        }
+                                        !isGif -> {
+                                            profileImageSource("viewer-fit")
+                                            size(fitMax, fitMax)
+                                            precision(Precision.INEXACT)
+                                            memoryCacheKey(viewerFitCacheKey.key)
+                                            placeholderMemoryCacheKey(previewCacheKey)
+                                        }
+                                        else -> profileImageSource("viewer-gif")
                                     }
                                 }
                                 .crossfade(false)
@@ -707,7 +763,7 @@ fun PhotoViewerOverlay(
                         scaleType = MotionScaleType.FIT,
                         photoWidth = photo.width,
                         photoHeight = photo.height,
-                        onPlaybackComplete = { isLivePlaying = false },
+                        onPlaybackComplete = { isLivePlaying = false; isLivePressing = false },
                         modifier = Modifier.fillMaxSize()
                     )
                 }
@@ -715,7 +771,7 @@ fun PhotoViewerOverlay(
         }
 
         // 第 2 层：左上角真·液态玻璃 HDR / LIVE / GIF 徽标组（延迟至展开落定后挂载，首帧 0 着色器编译与测量开销）
-        if (isViewerSettled && (photo.isHdr || photo.isLivePhoto || isGif)) {
+        if (isViewerSettled && showViewerControls && !isDetailOverlayMounted && (photo.isHdr || photo.isLivePhoto || isGif)) {
             Row(
                 modifier = Modifier
                     .align(Alignment.TopStart)
@@ -789,17 +845,23 @@ fun PhotoViewerOverlay(
                         staticBackdropCache = true,
                         backdropCacheKey = "${photo.id}_badge",
                         pressBounce = false,
-                        modifier = Modifier.pointerInput(photo.id) {
+                        modifier = Modifier.pointerInput(photo.id, canLiveLongPress) {
+                            if (!canLiveLongPress) return@pointerInput
                             detectTapGestures(
                                 onTap = {
                                     HapticFeedback.click(context)
                                     isLivePlaying = !isLivePlaying
                                 },
-                                onPress = {
-                                    if (!isLivePlaying && photo.motionVideoLength > 0) {
+                                onLongPress = {
+                                    if (!isLivePlaying) {
                                         HapticFeedback.tick(context)
                                         isLivePressing = true
+                                    }
+                                },
+                                onPress = {
+                                    try {
                                         tryAwaitRelease()
+                                    } finally {
                                         isLivePressing = false
                                     }
                                 }
@@ -844,7 +906,7 @@ fun PhotoViewerOverlay(
         }
 
         // 底部暗房一体式 120fps 纯 GPU 预烘焙液态玻璃胶囊 / 舒展浮卡（落定后再挂载，首帧 0 着色器/EXIF/排版开销）
-        if (isViewerSettled) {
+        if (isViewerSettled && (showViewerControls || isDetailOverlayMounted)) {
             PhotoDetailHud(
                 photo = photo,
                 backdrop = activeGlassBackdrop,

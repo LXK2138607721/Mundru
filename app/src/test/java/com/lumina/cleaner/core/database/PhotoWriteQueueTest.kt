@@ -12,6 +12,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PhotoWriteQueueTest {
+    @Test fun failedWriteDoesNotCancelTheNextWrite() = runBlocking {
+        val failure = java.io.IOException("database full")
+        val errors = mutableListOf<Exception>()
+        val queue = PhotoWriteQueue(this, Dispatchers.Unconfined, onWriteFailure = { errors.add(it) })
+        var completed = false
+        queue.enqueue { throw failure }
+        queue.enqueue { completed = true }
+        queue.awaitPendingWrites()
+        assertEquals(listOf(failure), errors)
+        assertTrue(completed)
+    }
+
     @Test fun `undo waits for slow delete and a batch read waits for both`() = runBlocking {
         val queue = PhotoWriteQueue(this, Dispatchers.Unconfined)
         val releaseDelete = CompletableDeferred<Unit>()

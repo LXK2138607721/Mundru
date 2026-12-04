@@ -2,10 +2,12 @@ package com.lumina.cleaner.core.util
 
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
 import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import androidx.annotation.RequiresApi
 
 /**
  * 触觉强度档位
@@ -36,8 +38,9 @@ enum class HapticIntensity(val level: Int, val title: String, val scale: Float) 
 object HapticFeedback {
 
     private var vibrator: Vibrator? = null
-    private var lastVibrateTime = 0L
-    private const val MIN_INTERVAL_MS = 35L
+    private var hasVibrator: Boolean? = null
+    private val supportedEffects = HashMap<Int, Boolean>()
+    private val throttle = HapticThrottle()
 
     // 全局设置状态
     var isEnabled: Boolean = true
@@ -68,7 +71,9 @@ object HapticFeedback {
                 appContext.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
             }
         }
-        return vibrator
+        val device = vibrator ?: return null
+        if (hasVibrator == null) hasVibrator = device.hasVibrator()
+        return device.takeIf { hasVibrator == true }
     }
 
     private fun canVibrate(): Boolean {
@@ -89,11 +94,7 @@ object HapticFeedback {
      * 极轻触觉微顿挫（用于拖拽卡片划过触发判定线、刻度滑动）
      */
     fun tick(context: Context, force: Boolean = false) {
-        if (!force && (!canVibrate() || !isSwipeHapticsEnabled)) return
-
-        val now = System.currentTimeMillis()
-        if (now - lastVibrateTime < MIN_INTERVAL_MS) return
-        lastVibrateTime = now
+        if (!throttle.allowTick(SystemClock.elapsedRealtime(), canVibrate(), isSwipeHapticsEnabled, force)) return
 
         executeHaptic(
             context = context,
@@ -109,9 +110,7 @@ object HapticFeedback {
     fun click(context: Context) {
         if (!canVibrate()) return
 
-        val now = System.currentTimeMillis()
-        if (now - lastVibrateTime < MIN_INTERVAL_MS) return
-        lastVibrateTime = now
+        if (!throttle.allowTap(SystemClock.elapsedRealtime())) return
 
         executeHaptic(
             context = context,
@@ -127,9 +126,7 @@ object HapticFeedback {
     fun heavy(context: Context) {
         if (!canVibrate()) return
 
-        val now = System.currentTimeMillis()
-        if (now - lastVibrateTime < MIN_INTERVAL_MS) return
-        lastVibrateTime = now
+        if (!throttle.allowCommit(SystemClock.elapsedRealtime())) return
 
         executeHaptic(
             context = context,
@@ -145,15 +142,13 @@ object HapticFeedback {
     fun doublePulse(context: Context) {
         if (!canVibrate()) return
 
-        val now = System.currentTimeMillis()
-        if (now - lastVibrateTime < 80L) return
-        lastVibrateTime = now
+        if (!throttle.allowCommit(SystemClock.elapsedRealtime(), intervalMs = 80L)) return
 
         try {
             val v = getVibrator(context) ?: return
-            if (!v.hasVibrator()) return
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && v.areEffectsSupported(VibrationEffect.EFFECT_DOUBLE_CLICK).firstOrNull() == Vibrator.VIBRATION_EFFECT_SUPPORT_YES) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && intensity == HapticIntensity.MEDIUM &&
+                supportsEffect(v, VibrationEffect.EFFECT_DOUBLE_CLICK)) {
                 performVibrate(v, VibrationEffect.createPredefined(VibrationEffect.EFFECT_DOUBLE_CLICK))
                 return
             }
@@ -179,7 +174,6 @@ object HapticFeedback {
 
         try {
             val v = getVibrator(context) ?: return
-            if (!v.hasVibrator()) return
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val amp = resolveAmplitude(140)
@@ -201,7 +195,6 @@ object HapticFeedback {
 
         try {
             val v = getVibrator(context) ?: return
-            if (!v.hasVibrator()) return
 
             val duration = resolveDuration(24L, previewIntensity.scale)
             val amplitude = resolveAmplitude(130, previewIntensity.scale)
@@ -223,13 +216,11 @@ object HapticFeedback {
     ) {
         try {
             val v = getVibrator(context) ?: return
-            if (!v.hasVibrator()) return
 
             // 优先检查硬件是否原生支持该预设效果（仅在强度为适中标准时优先走系统原味预设）
             if (predefinedEffect != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && intensity == HapticIntensity.MEDIUM) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    val supported = v.areEffectsSupported(predefinedEffect).firstOrNull()
-                    if (supported == Vibrator.VIBRATION_EFFECT_SUPPORT_YES) {
+                    if (supportsEffect(v, predefinedEffect)) {
                         performVibrate(v, VibrationEffect.createPredefined(predefinedEffect))
                         return
                     }
@@ -254,14 +245,43 @@ object HapticFeedback {
         } catch (_: Exception) { }
     }
 
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.R)
+    private fun supportsEffect(vibrator: Vibrator, effect: Int): Boolean =
+        supportedEffects.getOrPut(effect) {
+            vibrator.areEffectsSupported(effect).firstOrNull() == Vibrator.VIBRATION_EFFECT_SUPPORT_YES
+        }
+
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private object TouchVibration {
+        val attributes = VibrationAttributes.Builder().setUsage(VibrationAttributes.USAGE_TOUCH).build()
+    }
+
     private fun performVibrate(vibrator: Vibrator, effect: VibrationEffect) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val attributes = VibrationAttributes.Builder()
-                .setUsage(VibrationAttributes.USAGE_TOUCH)
-                .build()
-            vibrator.vibrate(effect, attributes)
+            vibrator.vibrate(effect, TouchVibration.attributes)
         } else {
             vibrator.vibrate(effect)
         }
+    }
+}
+
+internal class HapticThrottle {
+    private var lastTapMs = -80L
+    private var lastCommitMs = -80L
+
+    fun allowTick(nowMs: Long, enabled: Boolean, swipeEnabled: Boolean, force: Boolean): Boolean =
+        enabled && (swipeEnabled || force) && allowTap(nowMs)
+
+    fun allowTap(nowMs: Long): Boolean {
+        if (nowMs - lastTapMs < 35L) return false
+        lastTapMs = nowMs
+        return true
+    }
+
+    fun allowCommit(nowMs: Long, intervalMs: Long = 35L): Boolean {
+        if (nowMs - lastCommitMs < intervalMs) return false
+        lastCommitMs = nowMs
+        lastTapMs = nowMs
+        return true
     }
 }

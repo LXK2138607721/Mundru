@@ -11,16 +11,15 @@ import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.RenderEffect
 import android.graphics.RenderNode
-import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.hardware.HardwareBuffer
 import android.media.ImageReader
 import android.os.Build
-import android.os.Trace
+import com.lumina.cleaner.core.util.MundruPerfTrace
 import androidx.annotation.RequiresApi
 import com.lumina.cleaner.ui.glass.DevicePerformanceClassifier
 import com.lumina.cleaner.ui.glass.DevicePerformanceTier
-import com.lumina.cleaner.ui.glass.LIQUID_VORTEX_AGSL
+import com.lumina.cleaner.ui.glass.createVortexShader
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -41,50 +40,49 @@ internal object DeckShaderWarmup {
      */
     fun prepareVortexShader(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
-        if (DevicePerformanceClassifier.tier(context) == DevicePerformanceTier.LOW) return
+        if (DevicePerformanceClassifier.currentTier == DevicePerformanceTier.LOW) return
         if (!vortexAttempted.compareAndSet(false, true)) return
 
-        Trace.beginSection("Mundru:warmup-vortex-agsl")
         try {
-            val size = 32
-            val picture = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-            Canvas(picture).drawColor(0xFF202228.toInt())
-            val reader = ImageReader.newInstance(
-                size, size, PixelFormat.RGBA_8888, 2,
-                HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_GPU_COLOR_OUTPUT
-            )
-            try {
-                val renderer = HardwareRenderer()
+            MundruPerfTrace.section("Mundru:warmup-vortex-agsl") {
+                val size = 32
+                val picture = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+                Canvas(picture).drawColor(0xFF202228.toInt())
+                val reader = ImageReader.newInstance(
+                    size, size, PixelFormat.RGBA_8888, 2,
+                    HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_GPU_COLOR_OUTPUT
+                )
                 try {
-                    renderer.setSurface(reader.surface)
-                    val root = RenderNode("MundruVortexWarmupRoot")
-                    root.setPosition(0, 0, size, size)
-                    val shader = RuntimeShader(LIQUID_VORTEX_AGSL).apply {
-                        setFloatUniform("resolution", size.toFloat(), size.toFloat())
-                        setFloatUniform("progress", 0.45f)
-                        setFloatUniform("direction", 1f)
-                    }
-                    root.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "content"))
-                    root.beginRecording().apply {
-                        drawBitmap(picture, 0f, 0f, null)
-                    }
-                    root.endRecording()
-                    renderer.setContentRoot(root)
-                    val result = renderer.createRenderRequest().setWaitForPresent(true).syncAndDraw()
-                    if (result == HardwareRenderer.SYNC_OK) {
-                        reader.acquireNextImage()?.close()
+                    val renderer = HardwareRenderer()
+                    try {
+                        renderer.setSurface(reader.surface)
+                        val root = RenderNode("MundruVortexWarmupRoot")
+                        root.setPosition(0, 0, size, size)
+                        val shader = createVortexShader().apply {
+                            setFloatUniform("resolution", size.toFloat(), size.toFloat())
+                            setFloatUniform("progress", 0.45f)
+                            setFloatUniform("direction", 1f)
+                        }
+                        root.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "content"))
+                        root.beginRecording().apply {
+                            drawBitmap(picture, 0f, 0f, null)
+                        }
+                        root.endRecording()
+                        renderer.setContentRoot(root)
+                        val result = renderer.createRenderRequest().setWaitForPresent(true).syncAndDraw()
+                        if (result == HardwareRenderer.SYNC_OK) {
+                            reader.acquireNextImage()?.close()
+                        }
+                    } finally {
+                        renderer.destroy()
                     }
                 } finally {
-                    renderer.destroy()
+                    reader.close()
+                    picture.recycle()
                 }
-            } finally {
-                reader.close()
-                picture.recycle()
             }
         } catch (_: RuntimeException) {
             // 离屏预热失败不影响主渲染管线
-        } finally {
-            Trace.endSection()
         }
     }
 
@@ -100,16 +98,15 @@ internal object DeckShaderWarmup {
         val stamp = "$updated:${Build.FINGERPRINT}:$density"
         if (prefs.getString("blur_warmup", null) == stamp || !stillLoading()) return
 
-        Trace.beginSection("Mundru:warmup-offscreen")
         try {
-            // Do not re-pay a partial warmup on the next launch if loading finished early.
-            if (renderSamples(density, stillLoading)) {
-                prefs.edit().putString("blur_warmup", stamp).apply()
+            MundruPerfTrace.section("Mundru:warmup-offscreen") {
+                // Stamp only after all radius groups complete.
+                if (renderSamples(density, stillLoading)) {
+                    prefs.edit().putString("blur_warmup", stamp).apply()
+                }
             }
         } catch (_: RuntimeException) {
             // Offscreen surfaces are optional; the regular window renderer remains in use.
-        } finally {
-            Trace.endSection()
         }
     }
 
@@ -129,7 +126,7 @@ internal object DeckShaderWarmup {
                 val root = RenderNode("MundruBlurWarmupRoot")
                 root.setPosition(0, 0, SIDE * COLUMNS, SIDE)
                 renderer.setContentRoot(root)
-                var rendered = false
+                var groupsRendered = 0
                 for (start in radiiDp.indices step COLUMNS) {
                     if (!stillLoading()) break
                     val canvas = root.beginRecording()
@@ -153,17 +150,21 @@ internal object DeckShaderWarmup {
                     if (!stillLoading()) break
                     val result = renderer.createRenderRequest().setWaitForPresent(true).syncAndDraw()
                     if (result != HardwareRenderer.SYNC_OK) break
-                    rendered = true
                     // A submitted buffer must be consumed before the next group.
                     val frame = reader.acquireNextImage() ?: break
                     frame.close()
+                    groupsRendered++
                 }
-                return rendered
+                return groupsRendered * COLUMNS >= radiiDp.size
             } finally {
                 renderer.destroy()
             }
         } finally {
-            reader.close()
+            try {
+                reader.close()
+            } finally {
+                picture.recycle()
+            }
         }
     }
 }
