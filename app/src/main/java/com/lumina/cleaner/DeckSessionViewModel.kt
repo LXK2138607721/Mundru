@@ -9,6 +9,12 @@ import com.lumina.cleaner.core.model.SamplingMode
 import com.lumina.cleaner.ui.deck.DeckSessionState
 import java.util.concurrent.ConcurrentHashMap
 
+enum class ActiveScreen {
+    MAIN,
+    SETTINGS,
+    RECYCLE_BIN
+}
+
 internal class DeckSessionViewModel : ViewModel() {
     var session by mutableStateOf(DeckSessionState())
     var mode by mutableStateOf(SamplingMode.RANDOM_WALK)

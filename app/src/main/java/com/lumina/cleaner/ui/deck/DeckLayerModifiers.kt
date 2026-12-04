@@ -1,0 +1,445 @@
+package com.lumina.cleaner.ui.deck
+
+import android.os.Build
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.MutableFloatState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.GraphicsLayerScope
+import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import com.lumina.cleaner.core.model.PhotoItem
+import com.lumina.cleaner.core.util.MundruPerfTrace
+import kotlin.math.abs
+
+// 稳定对象复用（避免在每帧 graphicsLayer 中重复分配 Shape）
+internal val CardCornerShape = RoundedCornerShape(24.dp)
+
+internal fun nextLayerMetricsFor(
+    targetMotion: DeckCardMotionState,
+    keepSettled: Boolean
+): DeckDepthMetrics {
+    if (keepSettled) {
+        // 上一张已被同步打断提交但重组尚未落帧，保持第二层处于 1.0 清晰就位态，杜绝 1 帧闪回模糊
+        return DeckDepthModel.interpolateSecondLayer(1f)
+    }
+    return targetMotion.returnStart?.let {
+        DeckReturnModel.nextLayer(targetMotion.returnProgress.value, it.depth)
+    } ?: DeckDepthModel.interpolateSecondLayer(targetMotion.depthProgress.value)
+}
+
+internal fun currentDragTrashPull(
+    targetMotion: DeckCardMotionState,
+    verticalThreshold: Float
+): Float {
+    if (targetMotion.returnStart != null || targetMotion.trashArcStart != null) return 0f
+    return DeckTrashArcModel.dragTrashPull(targetMotion.offsetX.value, targetMotion.offsetY.value, verticalThreshold)
+}
+
+internal fun GraphicsLayerScope.applyFrontMotionTransform(
+    targetMotion: DeckCardMotionState,
+    controller: DeckStageMotionController,
+    densityPx: Float,
+    verticalThreshold: Float,
+    vortexBloomProgress: () -> Float
+) {
+    val returning = targetMotion.returnStart
+    val trashing = targetMotion.trashArcStart
+    val incomingExtraX = if (controller.incomingReturnPhotoId == targetMotion.photoId) {
+        controller.incomingReturnOffsetX.value
+    } else 0f
+    when {
+        returning != null -> {
+            val frame = DeckReturnModel.currentCard(targetMotion.returnProgress.value, returning, densityPx)
+            scaleX = frame.scale
+            scaleY = frame.scale
+            translationX = frame.x + incomingExtraX
+            translationY = frame.y
+            rotationZ = frame.rotation
+            rotationX = 0f
+            alpha = 1f
+        }
+        trashing != null -> {
+            val frame = DeckTrashArcModel.frameAt(targetMotion.trashArcProgress.value, trashing, densityPx)
+            scaleX = frame.scaleX
+            scaleY = frame.scaleY
+            translationX = frame.x + incomingExtraX * (1f - targetMotion.trashArcProgress.value)
+            translationY = frame.y
+            rotationZ = frame.rotationZ
+            rotationX = 0f
+            alpha = frame.alpha
+        }
+        else -> {
+            val pull = DeckTrashArcModel.dragTrashPull(
+                targetMotion.offsetX.value,
+                targetMotion.offsetY.value,
+                verticalThreshold
+            )
+            val bloom = vortexBloomProgress().coerceIn(0f, 1f)
+            if (bloom < 1f) {
+                // 严格单调舒展（0.86x -> 1.000x，绝不过冲变大再回缩抖动）
+                val s = 0.86f + 0.14f * bloom
+                scaleX = s
+                scaleY = s
+                translationX = targetMotion.offsetX.value
+                translationY = targetMotion.offsetY.value
+                rotationZ = if (MundruPerfTrace.alignVortexCards) 0f else -4f * (1f - bloom)
+                rotationX = 0f
+                alpha = (bloom / 0.28f).coerceIn(0f, 1f)
+            } else {
+                scaleX = 1f
+                scaleY = 1f
+                translationX = targetMotion.offsetX.value + incomingExtraX
+                translationY = targetMotion.offsetY.value
+                cameraDistance = 14f * densityPx
+                rotationX = DeckTrashArcModel.dragTiltXDegrees(pull)
+                rotationZ = when {
+                    pull > 0.05f -> (targetMotion.offsetX.value * 0.02f) + pull * 4.5f
+                    targetMotion.offsetX.value < 0f -> targetMotion.offsetX.value * 0.035f
+                    else -> targetMotion.offsetX.value * 0.012f
+                }
+                alpha = 1f
+            }
+        }
+    }
+}
+
+/**
+ * 末卡底层液态玻璃结算卡实时预显：当滑到批次最后一张 (nextPhoto == null 或抢滑预显末卡) 时，
+ * 随左滑/上滑 1:1 跟手淡入、上浮推进，并仅在圆角玻璃容器内部对内容施加 TileMode.DECAL 柔焦对焦。
+ */
+@Composable
+internal fun DeckCompletionPreviewLayer(
+    activeFrontMotion: DeckCardMotionState,
+    flushedPhotoId: Long?,
+    currentPhotoId: Long,
+    promotedRoleOffset: Int,
+    trashPullState: MutableFloatState?,
+    density: Density,
+    vortexBloomProgress: () -> Float,
+    completionCardPreview: @Composable (isTrashingLastPhoto: Boolean, contentBlurModifier: Modifier) -> Unit
+) {
+    val completionBlurCache = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) remember {
+        DeckBlurCache { px ->
+            android.graphics.RenderEffect.createBlurEffect(
+                px, px, android.graphics.Shader.TileMode.DECAL
+            ).asComposeRenderEffect()
+        }
+    } else null
+    val isTrashingLastPhoto by remember(activeFrontMotion, trashPullState) {
+        derivedStateOf {
+            activeFrontMotion.trashArcStart != null || (trashPullState?.floatValue ?: 0f) > 0.35f
+        }
+    }
+    val contentBlurModifier = Modifier.graphicsLayer {
+        if (completionBlurCache == null || activeFrontMotion.returnStart != null || vortexBloomProgress() < 0.99f) {
+            renderEffect = null
+            return@graphicsLayer
+        }
+        val p = if (flushedPhotoId == currentPhotoId && promotedRoleOffset == 0) 1f else activeFrontMotion.depthProgress.value
+        val metrics = DeckDepthModel.interpolateCompletionLayer(p)
+        val blurPx = with(density) { metrics.blurDp.dp.toPx() }
+        renderEffect = completionBlurCache.at(
+            if (metrics.blurDp > 0.5f && blurPx > 1f) blurPx else 0f
+        )
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .graphicsLayer {
+                if (activeFrontMotion.returnStart != null || vortexBloomProgress() < 0.99f) {
+                    alpha = 0f
+                    return@graphicsLayer
+                }
+                val p = if (flushedPhotoId == currentPhotoId && promotedRoleOffset == 0) 1f else activeFrontMotion.depthProgress.value
+                val metrics = DeckDepthModel.interpolateCompletionLayer(p)
+                scaleX = metrics.scale
+                scaleY = metrics.scale
+                translationY = with(density) { metrics.offsetYDp.dp.toPx() }
+                alpha = metrics.alpha
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        completionCardPreview(isTrashingLastPhoto, contentBlurModifier)
+    }
+}
+
+internal fun Modifier.deckRoleLayerTransform(
+    role: DeckRole,
+    photo: PhotoItem,
+    visualSlot: Int,
+    promotedRoleOffset: Int,
+    currentPhotoId: Long,
+    activeFrontMotion: DeckCardMotionState,
+    controller: DeckStageMotionController,
+    hiddenBaseOffset: Float,
+    verticalThreshold: Float,
+    density: Density,
+    vortexBloomProgress: () -> Float,
+    flattenVortexCards: Boolean,
+    latestVortexActiveProvider: () -> Boolean
+): Modifier = graphicsLayer {
+    val bloom = vortexBloomProgress().coerceIn(0f, 1f)
+    when {
+        visualSlot == 0 -> {
+            if (role == DeckRole.FRONT && controller.flushedPhotoId == currentPhotoId && promotedRoleOffset == 0) {
+                alpha = 0f
+            } else {
+                applyFrontMotionTransform(
+                    targetMotion = activeFrontMotion,
+                    controller = controller,
+                    densityPx = density.density,
+                    verticalThreshold = verticalThreshold,
+                    vortexBloomProgress = vortexBloomProgress
+                )
+            }
+        }
+        visualSlot < 0 -> {
+            if (controller.exitingLeftPhotoId == photo.id &&
+                activeFrontMotion.returnStart == null &&
+                activeFrontMotion.offsetX.value <= 0f
+            ) {
+                val exX = if (controller.exitingLeftSnappedRef[0]) controller.exitingLeftOffsetX.value else controller.exitingLeftFallbackXRef[0]
+                scaleX = 1f
+                scaleY = 1f
+                translationX = exX
+                translationY = 0f
+                rotationZ = exX * 0.035f
+                alpha = 1f
+                shadowElevation = 0f
+            } else if ((role == DeckRole.PREVIOUS && promotedRoleOffset == 0) ||
+                (role == DeckRole.PREVIOUS_2 && promotedRoleOffset == -1)
+            ) {
+                val returning = activeFrontMotion.returnStart
+                if (returning != null) {
+                    val progress = activeFrontMotion.returnProgress.value
+                    translationX = DeckReturnModel.previousX(progress, hiddenBaseOffset + returning.x, returning.vx)
+                    alpha = DeckReturnModel.previousAlpha(progress, returning)
+                    shadowElevation = with(density) { DeckReturnModel.previousShadowDp(progress, returning).dp.toPx() }
+                } else {
+                    translationX = hiddenBaseOffset + activeFrontMotion.offsetX.value
+                    val isSwipingRight = activeFrontMotion.offsetX.value > 0f
+                    alpha = if (isSwipingRight) 1f else 0.001f
+                    shadowElevation = if (isSwipingRight) with(density) { 16.dp.toPx() } else 0f
+                }
+                ambientShadowColor = Color.Black.copy(alpha = 0.08f)
+                spotShadowColor = Color.Black.copy(alpha = 0.18f)
+                shape = CardCornerShape
+                clip = false
+            } else if (promotedRoleOffset == 1 && role == DeckRole.FRONT && activeFrontMotion.offsetX.value > 0f) {
+                translationX = hiddenBaseOffset + activeFrontMotion.offsetX.value
+                alpha = 1f
+                shadowElevation = with(density) { 16.dp.toPx() }
+                ambientShadowColor = Color.Black.copy(alpha = 0.08f)
+                spotShadowColor = Color.Black.copy(alpha = 0.18f)
+                shape = CardCornerShape
+                clip = false
+            } else {
+                alpha = 0f
+                shadowElevation = 0f
+            }
+        }
+        visualSlot == 1 -> {
+            val keepSettled = controller.flushedPhotoId == currentPhotoId && promotedRoleOffset == 0
+            val metrics = nextLayerMetricsFor(activeFrontMotion, keepSettled)
+            val settleStart = if (controller.settlingReturnPhotoId == photo.id) controller.settlingReturnStart else null
+            if (bloom < 1f) {
+                val localP = ((bloom - 0.08f) / 0.92f).coerceIn(0f, 1f)
+                val eased = 1f - (1f - localP) * (1f - localP)
+                val waveScale = metrics.scale * (0.86f + 0.14f * eased)
+                scaleX = waveScale
+                scaleY = waveScale
+                translationY = with(density) { (metrics.offsetYDp * (0.45f + 0.55f * eased)).dp.toPx() }
+                alpha = (localP / 0.35f).coerceIn(0f, 1f)
+            } else if (settleStart != null) {
+                val t = controller.settlingReturnProgress.value.coerceIn(0f, 1f)
+                val targetY = with(density) { metrics.offsetYDp.dp.toPx() }
+                val blendedScale = settleStart.scale + (metrics.scale - settleStart.scale) * t
+                scaleX = blendedScale
+                scaleY = blendedScale
+                translationX = settleStart.x * (1f - t)
+                translationY = settleStart.y + (targetY - settleStart.y) * t
+                rotationZ = settleStart.rotation * (1f - t)
+                alpha = 1f
+            } else {
+                scaleX = metrics.scale
+                scaleY = metrics.scale
+                translationY = with(density) { metrics.offsetYDp.dp.toPx() }
+                alpha = 1f
+            }
+        }
+        visualSlot == 2 -> {
+            val p = if (controller.flushedPhotoId == currentPhotoId && promotedRoleOffset == 0) 1f else activeFrontMotion.depthProgress.value
+            val metrics = DeckDepthModel.interpolateThirdLayer(p)
+            if (bloom < 1f) {
+                val localP = ((bloom - 0.16f) / 0.84f).coerceIn(0f, 1f)
+                val eased = 1f - (1f - localP) * (1f - localP)
+                val waveScale = metrics.scale * (0.88f + 0.12f * eased)
+                scaleX = waveScale
+                scaleY = waveScale
+                translationY = with(density) { (metrics.offsetYDp * (0.45f + 0.55f * eased)).dp.toPx() }
+                alpha = (localP / 0.40f).coerceIn(0f, 1f)
+            } else {
+                scaleX = metrics.scale
+                scaleY = metrics.scale
+                translationY = with(density) { metrics.offsetYDp.dp.toPx() }
+                alpha = if (activeFrontMotion.returnStart != null) DeckReturnModel.thirdAlpha(activeFrontMotion.returnProgress.value) else 1f
+            }
+        }
+        else -> {
+            if (activeFrontMotion.returnStart != null || bloom < 0.99f || visualSlot > 3) {
+                alpha = 0f
+            } else {
+                val p = if (controller.flushedPhotoId == currentPhotoId && promotedRoleOffset == 0) 1f else activeFrontMotion.depthProgress.value
+                val metrics = DeckDepthModel.interpolateFourthLayer(p)
+                scaleX = metrics.scale
+                scaleY = metrics.scale
+                translationY = with(density) { metrics.offsetYDp.dp.toPx() }
+                alpha = metrics.alpha
+            }
+        }
+    }
+    compositingStrategy = if (flattenVortexCards && latestVortexActiveProvider() &&
+        visualSlot in 1..2 && bloom < 1f && alpha < 1f
+    ) {
+        CompositingStrategy.ModulateAlpha
+    } else {
+        CompositingStrategy.Auto
+    }
+}
+
+internal fun deckVisualFrontCardModifier(
+    isVisualFront: Boolean,
+    isFront: Boolean,
+    activeFrontMotion: DeckCardMotionState,
+    activeFrontHasPrev: Boolean,
+    horizontalThreshold: Float,
+    verticalThreshold: Float,
+    frontRestingBoundsRef: Array<Rect?>
+): Modifier {
+    if (!isVisualFront) return Modifier
+    return Modifier
+        .then(
+            if (isFront) {
+                Modifier.onGloballyPositioned { coords ->
+                    if (activeFrontMotion.returnStart == null &&
+                        activeFrontMotion.trashArcStart == null &&
+                        abs(activeFrontMotion.offsetX.value) < 0.5f &&
+                        abs(activeFrontMotion.offsetY.value) < 0.5f
+                    ) {
+                        frontRestingBoundsRef[0] = coords.boundsInRoot()
+                    }
+                }
+            } else Modifier
+        )
+        .graphicsLayer {
+            val rightScale = if (activeFrontHasPrev && activeFrontMotion.returnStart == null && activeFrontMotion.trashArcStart == null) {
+                DeckReturnModel.dragScale(activeFrontMotion.offsetX.value, activeFrontMotion.offsetY.value, horizontalThreshold)
+            } else 1f
+            val upScale = if (activeFrontMotion.returnStart == null && activeFrontMotion.trashArcStart == null) {
+                DeckTrashArcModel.dragScale(currentDragTrashPull(activeFrontMotion, verticalThreshold))
+            } else 1f
+            val combined = rightScale * upScale
+            scaleX = combined
+            scaleY = combined
+        }
+}
+
+internal fun computeDeckRoleTrashGlowAlpha(
+    isVisualFront: Boolean,
+    activeFrontMotion: DeckCardMotionState,
+    densityPx: Float,
+    verticalThreshold: Float
+): Float {
+    if (!isVisualFront) return 0f
+    val trashing = activeFrontMotion.trashArcStart
+    return if (trashing != null) {
+        DeckTrashArcModel.frameAt(activeFrontMotion.trashArcProgress.value, trashing, densityPx).glowAlpha
+    } else {
+        val pull = currentDragTrashPull(activeFrontMotion, verticalThreshold)
+        val reached = activeFrontMotion.offsetY.value < -verticalThreshold &&
+            abs(activeFrontMotion.offsetY.value) >= abs(activeFrontMotion.offsetX.value) * 0.65f
+        DeckTrashArcModel.dragGlowAlpha(pull, reached)
+    }
+}
+
+internal fun computeDeckRoleDepthBlurDp(
+    visualSlot: Int,
+    photoId: Long,
+    currentPhotoId: Long,
+    promotedRoleOffset: Int,
+    isVortexActive: Boolean,
+    activeFrontMotion: DeckCardMotionState,
+    controller: DeckStageMotionController,
+    vortexBloomProgress: () -> Float
+): Float {
+    val bloom = vortexBloomProgress().coerceIn(0f, 1f)
+    return when {
+        visualSlot >= 3 -> {
+            if (activeFrontMotion.returnStart != null || visualSlot > 3 || isVortexActive || bloom < 0.99f) 0f
+            else {
+                val p = if (controller.flushedPhotoId == currentPhotoId && promotedRoleOffset == 0) 1f else activeFrontMotion.depthProgress.value
+                if (p <= 0.08f) 0f else DeckDepthModel.interpolateThirdLayer(0f).blurDp
+            }
+        }
+        visualSlot == 2 -> {
+            // 漩涡吸入与旋出全程保持 16dp 模糊（bloom <= 0.16f 时外层 alpha=0 短路不绘，显形首帧即模糊，杜绝先清后糊）
+            DeckDepthModel.interpolateThirdLayer(0f).blurDp
+        }
+        visualSlot == 1 -> {
+            // 漩涡吸入与旋出全程保持景深模糊（bloom <= 0.08f 时外层 alpha=0 短路不绘，显形首帧即模糊，杜绝先清后糊）
+            val keepSettled = controller.flushedPhotoId == currentPhotoId && promotedRoleOffset == 0
+            val targetBlur = nextLayerMetricsFor(activeFrontMotion, keepSettled).blurDp
+            val settleStart = if (controller.settlingReturnPhotoId == photoId && bloom >= 1f) controller.settlingReturnStart else null
+            if (settleStart != null) {
+                val t = controller.settlingReturnProgress.value.coerceIn(0f, 1f)
+                settleStart.blurDp + (targetBlur - settleStart.blurDp) * t
+            } else {
+                targetBlur
+            }
+        }
+        visualSlot == 0 -> if (activeFrontMotion.returnStart == null) 0f else DeckReturnModel.blurDp(activeFrontMotion.returnProgress.value)
+        else -> 0f
+    }
+}
+
+internal fun computeDeckRoleDepthScrimAlpha(
+    visualSlot: Int,
+    photoId: Long,
+    currentPhotoId: Long,
+    promotedRoleOffset: Int,
+    activeFrontMotion: DeckCardMotionState,
+    controller: DeckStageMotionController
+): Float {
+    val p = if (controller.flushedPhotoId == currentPhotoId && promotedRoleOffset == 0) 1f else activeFrontMotion.depthProgress.value
+    return when {
+        visualSlot >= 3 -> if (visualSlot > 3) 0f else DeckDepthModel.interpolateFourthLayer(p).scrimAlpha
+        visualSlot == 2 -> DeckDepthModel.interpolateThirdLayer(p).scrimAlpha
+        visualSlot == 1 -> {
+            val keepSettled = controller.flushedPhotoId == currentPhotoId && promotedRoleOffset == 0
+            val targetScrim = nextLayerMetricsFor(activeFrontMotion, keepSettled).scrimAlpha
+            val settleStart = if (controller.settlingReturnPhotoId == photoId) controller.settlingReturnStart else null
+            if (settleStart != null) {
+                val t = controller.settlingReturnProgress.value.coerceIn(0f, 1f)
+                settleStart.scrimAlpha + (targetScrim - settleStart.scrimAlpha) * t
+            } else {
+                targetScrim
+            }
+        }
+        visualSlot == 0 -> if (activeFrontMotion.returnStart == null) 0f else DeckReturnModel.scrimAlpha(activeFrontMotion.returnProgress.value)
+        else -> 0f
+    }
+}
