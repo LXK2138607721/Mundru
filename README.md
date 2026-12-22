@@ -8,20 +8,20 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.1.0-7F52FF?style=flat-square&logo=kotlin&logoColor=white)](#)
 [![Jetpack Compose](https://img.shields.io/badge/Compose-BOM%202024.12.01-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white)](#)
 [![Privacy](https://img.shields.io/badge/Internet%20Permission-0%20(Pure%20Offline)-00C853?style=flat-square)](#)
-[![Package Size](https://img.shields.io/badge/APK%20Size-~3.4%20MB%20(R8%20Minified)-blue?style=flat-square)](#)
+[![Package Size](https://img.shields.io/badge/APK%20Size-~3.5%20MB%20(R8%20Minified)-blue?style=flat-square)](#)
 [![Developer](https://img.shields.io/badge/Developer-Muran-orange?style=flat-square)](#)
 
 </div>
 
 ---
 
-## ✦ 最新版本：v1.7.0
+## ✦ 最新版本：v1.8.0
 
-[下载安装包 Mundru.apk](https://github.com/LXK2138607721/Mundru/releases/download/v1.7.0/Mundru.apk) · [本次更新公告](RELEASE_NOTES_v1.7.0.md)
+[下载安装包 Mundru.apk](https://github.com/LXK2138607721/Mundru/releases/download/v1.8.0/Mundru.apk) · [本次更新公告](RELEASE_NOTES_v1.8.0.md)
 
-启动秒开与暗房显影过渡、修复外删残留导致冷启批次缩水；无白圈纯净漩涡刷新（连按与长静置后均丝滑跟手）、末卡顺滑景深衔接完成页；全界面与桌面小组件统一液态玻璃，极速连滑与连续右滑回看落指即跟手、看大图严格防误切、修复右滑返回闪烁，并收紧显存与内存占用、静止待机零帧唤醒。
+120Hz 连滑渲染链路全面升级（1:1 拖拽直驱、GPU 圆角轮廓、静态顶栏分层、触觉异步调度与 Baseline Profile 预编译），彻底修复冷启动首次点击漩涡刷新卡顿（显存峰值大幅下降、消除奇点重建与旋出逐帧重复上传，完整保留原有光学、景深与触觉），并修复浅色模式返回顶栏按钮跳变与补齐手势指南切换动效。
 
-**升级说明：** 沿用 1.5.0 正式签名，已安装 1.5.0–1.6.0（或早期 1.7.0）的用户可直接覆盖安装；仍在使用 1.0.0–1.4.0 的用户需先卸载旧版再安装（卸载仅清除应用内记录和设置，不会删除手机相册中的照片）。
+**升级说明：** 沿用 1.5.0 正式签名，已安装 1.5.0–1.7.0 的用户可直接覆盖安装；仍在使用 1.0.0–1.4.0 的用户需先卸载旧版再安装（卸载仅清除应用内记录和设置，不会删除手机相册中的照片）。
 
 ---
 
@@ -132,7 +132,7 @@ app/src/main/java/com/lumina/cleaner/
 | **系统兼容** | minSdk 28 (Android 9.0 ~ Android 16+） | compileSdk 35，覆盖绝大多数主流机型与前沿系统 |
 | **本地数据库** | Room SQLite 2.6.1 (WAL 模式) | 毫秒级全库索引与状态管理 |
 | **图片加载与动图** | Coil 2.7.0 + ImageDecoderDecoder | 原生硬件位图渲染与 GIF 动图原生支持 |
-| **代码混淆与优化** | R8 Full Mode (Shrink Resources + Minify) | 编译输出体积仅约 3.3 MB |
+| **代码混淆与优化** | R8 Full Mode (Shrink Resources + Minify) | 编译输出体积仅约 3.5 MB |
 | **权限清单** | 0 个 `INTERNET` 权限 | 仅声明系统必要相册读取与振动硬件权限 |
 
 ---
