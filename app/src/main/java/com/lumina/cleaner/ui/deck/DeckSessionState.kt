@@ -16,7 +16,8 @@ data class DeckSessionState(
     val currentIndex: Int = 0,
     val initialBatchCount: Int = 0,
     val trashedInBatchCount: Int = 0,
-    val trashedBytesInBatch: Long = 0L
+    val trashedBytesInBatch: Long = 0L,
+    val batchGeneration: Int = 0
 ) {
     val currentPhoto: PhotoItem?
         get() = visibleDeck.getOrNull(currentIndex)
@@ -112,12 +113,13 @@ data class DeckSessionState(
     }
 
     companion object {
-        fun startBatch(batch: List<PhotoItem>): DeckSessionState = DeckSessionState(
+        fun startBatch(batch: List<PhotoItem>, batchGeneration: Int = 0): DeckSessionState = DeckSessionState(
             visibleDeck = batch,
             currentIndex = 0,
             initialBatchCount = batch.size,
             trashedInBatchCount = 0,
-            trashedBytesInBatch = 0L
+            trashedBytesInBatch = 0L,
+            batchGeneration = batchGeneration
         )
     }
 }

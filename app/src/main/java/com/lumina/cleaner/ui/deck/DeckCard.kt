@@ -247,6 +247,7 @@ fun DeckCard(
     smoothOutline: Boolean = false,
     cacheMovingCard: Boolean = false,
     cacheFixedBlur: Boolean = false,
+    cacheVortexBlur: Boolean = false,
     depthLayer: Modifier? = null,
     deferImage: Boolean = false,
     showFileSize: Boolean = false,
@@ -427,7 +428,7 @@ fun DeckCard(
         // opacity, rounded clip and elevation outside the retained pixels.
         val depth = depthLayer ?: Modifier
             .then(
-                if (cacheFixedBlur && blurCache != null) {
+                if ((cacheFixedBlur || cacheVortexBlur) && blurCache != null) {
                     Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                 } else Modifier
             )

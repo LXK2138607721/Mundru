@@ -25,10 +25,12 @@ import com.lumina.cleaner.ui.deck.buildDeckCardImageRequest
 import com.lumina.cleaner.ui.deck.deckCardMemoryCacheKey
 import com.lumina.cleaner.ui.deck.hasFastThumbOnDisk
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -281,43 +283,17 @@ internal class LibrarySyncRepository(
                 coil.memory.MemoryCache.Key(deckCardMemoryCacheKey(it, deckImageWidthPx))
             }
             val secondAlreadyCached = secondKey != null && imageLoader.memoryCache?.get(secondKey) != null
-            val secondTimeoutMs = if (second != null && !secondAlreadyCached) {
-                val hasFastThumb = withContext(Dispatchers.IO) {
-                    hasFastThumbOnDisk(context, second, deckImageWidthPx)
-                }
-                DeckIdleWorkPolicy.secondCardPrewarmTimeoutMs(
-                    mode = mode,
-                    sizeBytes = second.size,
-                    displayName = second.displayName,
-                    hasFastThumbOnDisk = hasFastThumb,
-                    isVortexTransition = isVortexTransition
-                )
-                    .let { if (isVortexTransition) it else it.coerceAtMost(380L) }
-            } else 0L
 
             val thirdKey = third?.let {
                 coil.memory.MemoryCache.Key(deckCardMemoryCacheKey(it, deckImageWidthPx))
             }
             val thirdAlreadyCached = thirdKey != null && imageLoader.memoryCache?.get(thirdKey) != null
-            val thirdTimeoutMs = if (third != null && !thirdAlreadyCached) {
-                val hasFastThumb = withContext(Dispatchers.IO) {
-                    hasFastThumbOnDisk(context, third, deckImageWidthPx)
-                }
-                DeckIdleWorkPolicy.thirdCardPrewarmTimeoutMs(
-                    mode = mode,
-                    sizeBytes = third.size,
-                    displayName = third.displayName,
-                    hasFastThumbOnDisk = hasFastThumb,
-                    isVortexTransition = isVortexTransition
-                )
-                    .let { if (isVortexTransition) it else it.coerceAtMost(300L) }
-            } else 0L
 
             val frontTimeoutMs = if (isVortexTransition) {
                 DeckIdleWorkPolicy.FRONT_PREWARM_TIMEOUT_MS
             } else 520L
 
-            // 绑定至当前批次专属的可取消 Job：本批超时放行后允许后排卡继续解完，但一旦用户连按刷新立即取消腾空 2 路解码池
+            // 绑定至当前批次专属的可取消 Job：先立即启动首卡解码（不被 2/3 号卡磁盘探测阻塞），再并行探测后两卡并启动解码
             batchPrewarmJob?.cancel()
             val batchJob = SupervisorJob(callerScope.coroutineContext[Job])
             batchPrewarmJob = batchJob
@@ -328,6 +304,35 @@ internal class LibrarySyncRepository(
                     imageLoader.execute(buildDeckCardImageRequest(context, front, deckImageWidthPx, "batch-prewarm"))
                 }
             } else null
+
+            val (secondTimeoutMs, thirdTimeoutMs) = coroutineScope {
+                val secondProbe = if (second != null && !secondAlreadyCached) {
+                    async(Dispatchers.IO) {
+                        val hasFastThumb = hasFastThumbOnDisk(context, second, deckImageWidthPx)
+                        DeckIdleWorkPolicy.secondCardPrewarmTimeoutMs(
+                            mode = mode,
+                            sizeBytes = second.size,
+                            displayName = second.displayName,
+                            hasFastThumbOnDisk = hasFastThumb,
+                            isVortexTransition = isVortexTransition
+                        ).let { if (isVortexTransition) it else it.coerceAtMost(380L) }
+                    }
+                } else null
+                val thirdProbe = if (third != null && !thirdAlreadyCached) {
+                    async(Dispatchers.IO) {
+                        val hasFastThumb = hasFastThumbOnDisk(context, third, deckImageWidthPx)
+                        DeckIdleWorkPolicy.thirdCardPrewarmTimeoutMs(
+                            mode = mode,
+                            sizeBytes = third.size,
+                            displayName = third.displayName,
+                            hasFastThumbOnDisk = hasFastThumb,
+                            isVortexTransition = isVortexTransition
+                        ).let { if (isVortexTransition) it else it.coerceAtMost(300L) }
+                    }
+                } else null
+                (secondProbe?.await() ?: 0L) to (thirdProbe?.await() ?: 0L)
+            }
+
             val secondTask = if (second != null && secondTimeoutMs > 0L) {
                 prewarmScope.launch {
                     imageLoader.execute(buildDeckCardImageRequest(context, second, deckImageWidthPx, "batch-prewarm"))
@@ -497,7 +502,8 @@ internal class LibrarySyncRepository(
             cacheSlot: Array<Triple<Int, Set<Long>, Map<Long, ActivePhotoState>>?>,
             photoMutationEpoch: AtomicInteger,
             flushAndAwait: suspend () -> Unit,
-            fetchActiveStates: suspend () -> List<ActivePhotoState>
+            fetchActiveStates: suspend () -> List<ActivePhotoState>,
+            buildContext: CoroutineDispatcher = Dispatchers.Default
         ): Map<Long, ActivePhotoState> {
             val epochBefore = photoMutationEpoch.get()
             val cachedStates = cacheSlot[0]
@@ -506,9 +512,12 @@ internal class LibrarySyncRepository(
             }
             flushAndAwait()
             val epochAfterAwait = photoMutationEpoch.get()
-            val loaded = buildMap(visibleIds.size) {
-                for (state in fetchActiveStates()) {
-                    if (state.id in visibleIds) put(state.id, state)
+            val rawStates = fetchActiveStates()
+            val loaded = withContext(buildContext) {
+                buildMap(visibleIds.size) {
+                    for (state in rawStates) {
+                        if (state.id in visibleIds) put(state.id, state)
+                    }
                 }
             }
             if (photoMutationEpoch.get() == epochAfterAwait) {

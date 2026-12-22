@@ -89,7 +89,8 @@ fun CardStack(
     gesturesEnabled: Boolean = true,
     startupPlaceholderIds: Set<Long> = emptySet(),
     onPhotoLoad: ((photoId: Long, succeeded: Boolean) -> Unit)? = null,
-    onInteractiveDraw: ((photoId: Long) -> Unit)? = null
+    onInteractiveDraw: ((photoId: Long) -> Unit)? = null,
+    batchGeneration: Int = 0
 ) {
     if (photos.isEmpty() || currentIndex >= photos.size) {
         return
@@ -166,7 +167,8 @@ fun CardStack(
         motion = motion,
         isVortexActive = isVortexActive,
         trashPullState = trashPullState,
-        trashThresholdState = trashThresholdState
+        trashThresholdState = trashThresholdState,
+        batchGeneration = batchGeneration
     )
 
     DisposableEffect(backdropState, motion, ambientMotionSignal) {
@@ -896,10 +898,11 @@ fun CardStack(
                     isLivePressingExternal = motionController.livePressingPhotoId == photo.id,
                     isVortexActive = isFront && isVortexActive,
                     hideRimStroke = hideVortexRims,
-                    smoothOutline = (isFront || isExitingLeft || isSettlingReturn) && !isVortexActive,
-                    cacheFixedBlur = visualSlot in 2..3 && !isVortexActive && photo.canReuseDeckBitmap(),
+                    smoothOutline = isFront || isExitingLeft || isSettlingReturn,
+                    cacheFixedBlur = (visualSlot == 2 || (visualSlot == 3 && !isVortexActive)) && photo.canReuseDeckBitmap(),
+                    cacheVortexBlur = visualSlot == 1 && isVortexActive && photo.canReuseDeckBitmap(),
                     depthLayer = if (Build.VERSION.SDK_INT >= 31) groupedCard?.depth(visualSlot >= 2) else null,
-                    cacheMovingCard = !isVortexActive && ((isFront && motion.returnStart == null && motion.trashArcStart == null) || isExitingLeft),
+                    cacheMovingCard = (isFront && motion.returnStart == null && motion.trashArcStart == null) || isExitingLeft,
                     deferImage = role == DeckRole.FOURTH && promotedRoleOffset == 0 && (isVortexActive || !gesturesEnabled),
                     showLoadingSurface = photo.id in startupPlaceholderIds,
                     onImageLoaded = onPhotoLoadedCallback,

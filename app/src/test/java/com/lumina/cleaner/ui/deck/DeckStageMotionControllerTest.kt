@@ -195,4 +195,48 @@ class DeckStageMotionControllerTest {
         )
         controller.dispose()
     }
+
+    @Test
+    fun `onBatchChanged resets promotion flush animations and pool even when head photo id matches`() = runBlocking(TestFrameClock()) {
+        val controller = DeckStageMotionController(this, null)
+        val coordinator = DeckGestureCoordinator(this)
+        val sameHeadId = 10L
+        coordinator.bindPhoto(sameHeadId)
+
+        controller.motionFor(sameHeadId)
+        controller.motionFor(20L)
+        controller.motionFor(30L)
+        controller.promotedPhotoId = 20L
+        controller.flushedPhotoId = sameHeadId
+        controller.startExitingLeftGlide(sameHeadId, fromOffsetX = -150f, hiddenBaseOffset = -900f)
+        controller.startSettlingReturn(
+            20L,
+            DeckReturnCardMetrics(x = 80f, y = 10f, scale = 0.96f, rotation = 3f, blurDp = 4f, scrimAlpha = 0.1f),
+            returnProgress = 0.5f
+        )
+        controller.startIncomingReturnSettle(sameHeadId, fromOffsetX = 120f, returnProgress = 0.5f)
+        coordinator.commitSwipe(
+            commitSpring = tween(durationMillis = 16, easing = LinearEasing),
+            animDepthProgress = controller.motionFor(sameHeadId).depthProgress,
+            animOffset = controller.motionFor(sameHeadId).offsetX,
+            targetOffset = -900f,
+            targetDepthP = 1f,
+            direction = ReleaseAction.COMMIT_LEFT,
+            targetPhotoId = 20L,
+            targetHasPrev = true,
+            onCommitSuccess = {}
+        )
+        coordinator.activeSwipeJob?.join()
+
+        controller.onBatchChanged(coordinator, currentPhotoId = sameHeadId)
+
+        assertNull(controller.promotedPhotoId)
+        assertNull(controller.flushedPhotoId)
+        assertNull(controller.exitingLeftPhotoId)
+        assertNull(controller.settlingReturnPhotoId)
+        assertNull(controller.incomingReturnPhotoId)
+        assertNull(coordinator.pendingHandoffPhotoId)
+        assertEquals(setOf(sameHeadId), controller.motionPool.keys)
+        controller.dispose()
+    }
 }

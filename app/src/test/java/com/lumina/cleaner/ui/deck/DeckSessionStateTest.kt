@@ -165,4 +165,27 @@ class DeckSessionStateTest {
         state = state.returnToPreviousFrom(c.id)
         assertEquals(b, state.currentPhoto)
     }
+
+    @Test
+    fun `batchGeneration increments on startBatch and stays stable across swipe actions`() {
+        val a = photo(1)
+        val b = photo(2)
+        val c = photo(3)
+
+        val gen0 = DeckSessionState.startBatch(listOf(a, b, c))
+        assertEquals(0, gen0.batchGeneration)
+
+        var gen1 = DeckSessionState.startBatch(listOf(a, b, c), batchGeneration = gen0.batchGeneration + 1)
+        assertEquals(1, gen1.batchGeneration)
+
+        gen1 = gen1.keepPhoto(a.id)
+        assertEquals(1, gen1.batchGeneration)
+        gen1 = gen1.trashPhoto(b)
+        assertEquals(1, gen1.batchGeneration)
+        gen1 = gen1.returnToPrevious()
+        assertEquals(1, gen1.batchGeneration)
+
+        val gen2 = DeckSessionState.startBatch(listOf(a), batchGeneration = gen1.batchGeneration + 1)
+        assertEquals(2, gen2.batchGeneration)
+    }
 }

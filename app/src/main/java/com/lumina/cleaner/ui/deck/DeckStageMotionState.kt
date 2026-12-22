@@ -219,6 +219,16 @@ internal class DeckStageMotionController(
         cancelIncomingReturnSettle()
     }
 
+    fun onBatchChanged(coordinator: DeckGestureCoordinator, currentPhotoId: Long) {
+        promotedPhotoId = null
+        flushedPhotoId = null
+        cancelExitingLeftGlide()
+        cancelSettlingReturn()
+        cancelIncomingReturnSettle()
+        coordinator.clearPendingHandoff()
+        motionPool.keys.retainAll { id -> id == currentPhotoId }
+    }
+
     fun syncWithDeck(
         currentPhotoId: Long,
         photos: List<PhotoItem>,
@@ -298,7 +308,8 @@ internal fun DeckStageLifecycleEffects(
     motion: DeckCardMotionState,
     isVortexActive: Boolean,
     trashPullState: MutableFloatState?,
-    trashThresholdState: MutableState<Boolean>?
+    trashThresholdState: MutableState<Boolean>?,
+    batchGeneration: Int = 0
 ) {
     LaunchedEffect(isVortexActive) {
         if (isVortexActive) {
@@ -306,8 +317,12 @@ internal fun DeckStageLifecycleEffects(
         }
     }
     val batchHeadId = photos.firstOrNull()?.id
-    LaunchedEffect(batchHeadId) {
-        controller.onBatchHeadChanged()
+    LaunchedEffect(batchGeneration, batchHeadId) {
+        if (batchGeneration > 0) {
+            controller.onBatchChanged(coordinator, currentPhotoId)
+        } else {
+            controller.onBatchHeadChanged()
+        }
     }
     // 照片身份与跨帧抢滑同步守卫：仅当协调器交接已追平且无进行中抢滑时绑定新顶卡，绝不打断已抢先启动的新手势
     LaunchedEffect(currentPhotoId, photos) {

@@ -100,6 +100,7 @@ internal fun MainDeckStage(
     currentMode: SamplingMode,
     sessionState: DeckSessionState,
     startupLoad: ColdStartDeckLoad?,
+    coldStartRecoveryEpoch: Int = 0,
     isBatchInCooldown: Boolean,
     deckImageWidthPx: Int,
     selectedAlbumBucket: String?,
@@ -408,7 +409,7 @@ internal fun MainDeckStage(
                                         onReloadBatch(currentMode, true, true)
                                     }
                                 )
-                            } else key(startupLoad) {
+                            } else key(coldStartRecoveryEpoch) {
                                 CardStack(
                                     photos = sessionState.visibleDeck,
                                     currentIndex = sessionState.currentIndex,
@@ -422,6 +423,7 @@ internal fun MainDeckStage(
                                     onInteractiveDraw = if (BuildConfig.PERFORMANCE_PROFILE) {
                                         remember(vortexState) { vortexState::measureInteractiveFrame }
                                     } else null,
+                                    batchGeneration = sessionState.batchGeneration,
                                     showFileSize = currentMode == SamplingMode.LARGE_PHOTO_CLEANUP,
                                     trashTargetInRootProvider = { trashTargetRef[0] },
                                     trashPullState = trashPullState,

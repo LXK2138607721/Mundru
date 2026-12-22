@@ -150,6 +150,7 @@ internal fun MainScreenHost(
     val allLibraryPhotos = currentLibrarySnapshot?.photos.orEmpty()
     var isLoading by remember { mutableStateOf(sessionState.initialBatchCount == 0) }
     var coldStartDeckLoad by remember { mutableStateOf<ColdStartDeckLoad?>(null) }
+    var coldStartRecoveryEpoch by remember { mutableIntStateOf(0) }
 
     // 专清模式目标
     var selectedAlbumBucket by deckSession::album
@@ -353,7 +354,7 @@ internal fun MainScreenHost(
                         return@runTransition {
                             coldStartDeckLoad = null
                             isBatchInCooldown = result.inCooldown
-                            sessionState = DeckSessionState.startBatch(result.batch)
+                            sessionState = DeckSessionState.startBatch(result.batch, sessionState.batchGeneration + 1)
                             if (BuildConfig.PERFORMANCE_PROFILE) {
                                 vortexState.measureBatch(result.batch.firstOrNull()?.id)
                             }
@@ -428,7 +429,7 @@ internal fun MainScreenHost(
                 } else null
                 coldStartDeckLoad = deckLoad
                 isBatchInCooldown = result.inCooldown
-                sessionState = DeckSessionState.startBatch(result.batch)
+                sessionState = DeckSessionState.startBatch(result.batch, sessionState.batchGeneration + 1)
                 if (deckLoad != null) {
                     stableAmbientPhotoState.value = null
                     val frontState = ColdStartLoadPolicy.awaitFrontDecode(snapshotFlow { deckLoad.frontState })
@@ -456,6 +457,7 @@ internal fun MainScreenHost(
             return@LaunchedEffect
         }
         if (showingStartupFront && startupLoad.frontState == DecodeState.FAILED) {
+            coldStartRecoveryEpoch++
             reloadBatch(
                 currentMode, refreshLibrary = true, useVortex = false,
                 excludedColdStartPhotoId = startupLoad.frontId
@@ -555,6 +557,7 @@ internal fun MainScreenHost(
                 currentMode = currentMode,
                 sessionState = sessionState,
                 startupLoad = startupLoad,
+                coldStartRecoveryEpoch = coldStartRecoveryEpoch,
                 isBatchInCooldown = isBatchInCooldown,
                 deckImageWidthPx = deckImageWidthPx,
                 selectedAlbumBucket = selectedAlbumBucket,

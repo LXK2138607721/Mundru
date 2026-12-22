@@ -56,10 +56,20 @@ internal const val LIQUID_VORTEX_AGSL = """
         }
 
         float2 center = resolution * 0.5;
-        float minDim = max(min(resolution.x, resolution.y), 1.0);
-        float2 p = (fragCoord - center) / minDim;
-
         float pCurve = progress * progress;
+        float layerScale = clamp(1.0 - 0.48 * pCurve, 0.50, 1.0);
+        float layerAngle = -direction * pCurve * 0.2443461;
+        float ls = sin(layerAngle);
+        float lc = cos(layerAngle);
+        float2 rel = (fragCoord - center) / layerScale;
+        float2 localOffset = float2(rel.x * lc - rel.y * ls, rel.x * ls + rel.y * lc);
+        float2 localCoord = center + localOffset;
+        if (localCoord.x < 0.0 || localCoord.y < 0.0 || localCoord.x > resolution.x || localCoord.y > resolution.y) {
+            return half4(0.0);
+        }
+        float minDim = max(min(resolution.x, resolution.y), 1.0);
+        float2 p = localOffset / minDim;
+
         float baseAngle = direction * pCurve * 2.45;
         float basePull = progress * 0.44;
 
@@ -278,20 +288,28 @@ fun Modifier.liquidVortexEffect(
             // 严格单调的空间汇聚与展开（始终 <= 1.0f，绝不过冲回缩）
             val p2 = p * p
             val s = (1f - 0.48f * p2).coerceIn(0.50f, 1f)
-            scaleX = s
-            scaleY = s
             val fade = (1f - ((p - 0.68f) / 0.32f).coerceIn(0f, 1f)).coerceIn(0f, 1f)
             if (inlineFade && fade <= 0.004f) {
+                scaleX = 1f
+                scaleY = 1f
+                rotationZ = 0f
                 alpha = 0f
                 renderEffect = null
-                rotationZ = 0f
                 return@section
             }
 
             val applyShader = shader != null && !MundruPerfTrace.skipVortexEffect &&
                 p > 0.008f && fade > 0.004f && size.width > 4f && size.height > 4f
+            if (applyShader) {
+                scaleX = 1f
+                scaleY = 1f
+                rotationZ = 0f
+            } else {
+                scaleX = s
+                scaleY = s
+                rotationZ = if (alignCards && !applyShader) 0f else state.direction * p2 * 14f
+            }
             alpha = if (inlineFade && applyShader) 1f else fade
-            rotationZ = if (alignCards && !applyShader) 0f else state.direction * p2 * 14f
             renderEffect = if (applyShader) {
                 MundruPerfTrace.section("Mundru:vortex-render-effect") {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
