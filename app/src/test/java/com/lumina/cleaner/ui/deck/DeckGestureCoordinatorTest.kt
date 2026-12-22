@@ -258,4 +258,105 @@ class DeckGestureCoordinatorTest {
         assertNull(coordinator.flushCommitWithTarget())
         assertEquals(1, committed)
     }
+
+    @Test
+    fun `direct drag writes synchronously without launching drag coroutines`() = runBlocking(TestFrameClock()) {
+        val coordinator = DeckGestureCoordinator(this)
+        val motion = DeckCardMotionState(42L)
+        coordinator.bindPhoto(42L)
+        coordinator.onDragStart(initialX = 0f, initialY = 0f, hThreshold = 150f, vThreshold = 120f, initialDepth = 0f)
+
+        coordinator.onDragUpdate(
+            newX = -75f,
+            newY = 12f,
+            hThreshold = 150f,
+            vThreshold = 120f,
+            animDepthProgress = motion.depthProgress,
+            updateJobScope = this,
+            directMotion = motion
+        )
+        coordinator.updateVisualOffset(
+            targetX = -75f,
+            targetY = 12f,
+            animOffsetX = motion.offsetX,
+            animOffsetY = motion.offsetY,
+            updateJobScope = this,
+            directMotion = motion
+        )
+
+        assertNull(coordinator.dragVisualJob)
+        assertTrue(motion.useDirectOffset)
+        assertTrue(motion.useDirectDepth)
+        assertEquals(-75f, motion.currentOffsetX, 0.0001f)
+        assertEquals(12f, motion.currentOffsetY, 0.0001f)
+        assertEquals(0.5f, motion.currentDepthProgress, 0.0001f)
+        // Animatable backing fields remain untouched during direct 1:1 drag.
+        assertEquals(0f, motion.offsetX.value, 0.0001f)
+        assertEquals(0f, motion.depthProgress.value, 0.0001f)
+    }
+
+    @Test
+    fun `direct drag hands off seamlessly into commitSwipe and bounceBack`() = runBlocking(TestFrameClock()) {
+        val coordinator = DeckGestureCoordinator(this)
+        val motion1 = DeckCardMotionState(1L)
+        coordinator.bindPhoto(1L)
+        coordinator.onDragStart(0f, 0f, 150f, 120f, 0f)
+        coordinator.onDragUpdate(-90f, -8f, 150f, 120f, motion1.depthProgress, this, directMotion = motion1)
+        coordinator.updateVisualOffset(-90f, -8f, motion1.offsetX, motion1.offsetY, this, directMotion = motion1)
+        coordinator.onDragEnd()
+
+        var committed = 0
+        coordinator.commitSwipe(
+            commitSpring = tween(durationMillis = 32, easing = LinearEasing),
+            animDepthProgress = motion1.depthProgress,
+            animOffset = motion1.offsetX,
+            targetOffset = -1000f,
+            targetDepthP = 1f,
+            startOffset = -90f,
+            direction = ReleaseAction.COMMIT_LEFT,
+            targetPhotoId = 2L,
+            targetHasPrev = true,
+            directMotion = motion1,
+            onCommitSuccess = { committed++ }
+        )
+        // Before the commit coroutine runs, direct values remain visible so there is zero jump to 0f.
+        assertEquals(-90f, motion1.currentOffsetX, 0.0001f)
+        assertEquals(0.6f, motion1.currentDepthProgress, 0.0001f)
+
+        coordinator.activeSwipeJob?.join()
+        assertEquals(1, committed)
+        assertFalse(motion1.useDirectOffset)
+        assertFalse(motion1.useDirectDepth)
+        assertEquals(-1000f, motion1.currentOffsetX, 0.001f)
+        assertEquals(1f, motion1.currentDepthProgress, 0.001f)
+
+        val motion2 = DeckCardMotionState(2L)
+        coordinator.bindPhoto(2L)
+        coordinator.onDragStart(0f, 0f, 150f, 120f, 0f)
+        coordinator.onDragUpdate(-60f, 10f, 150f, 120f, motion2.depthProgress, this, directMotion = motion2)
+        coordinator.updateVisualOffset(-60f, 10f, motion2.offsetX, motion2.offsetY, this, directMotion = motion2)
+        coordinator.onDragEnd()
+
+        var bounced = 0
+        coordinator.bounceBack(
+            softSpring = tween(durationMillis = 32, easing = LinearEasing),
+            animDepthProgress = motion2.depthProgress,
+            animOffsetX = motion2.offsetX,
+            animOffsetY = motion2.offsetY,
+            startOffsetX = -60f,
+            startOffsetY = 10f,
+            directMotion = motion2,
+            onBounceComplete = { bounced++ }
+        )
+        assertEquals(-60f, motion2.currentOffsetX, 0.0001f)
+        assertEquals(0.4f, motion2.currentDepthProgress, 0.0001f)
+
+        coordinator.activeSwipeJob?.join()
+        assertEquals(1, bounced)
+        assertFalse(motion2.useDirectOffset)
+        assertFalse(motion2.useDirectDepth)
+        assertEquals(0f, motion2.currentOffsetX, 0.001f)
+        assertEquals(0f, motion2.currentOffsetY, 0.001f)
+        assertEquals(0f, motion2.currentDepthProgress, 0.001f)
+    }
 }

@@ -2,6 +2,9 @@ package com.lumina.cleaner.core.util
 
 import android.content.Context
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
 import android.os.SystemClock
 import android.os.VibrationAttributes
 import android.os.VibrationEffect
@@ -42,11 +45,26 @@ object HapticFeedback {
     private val supportedEffects = HashMap<Int, Boolean>()
     private val throttle = HapticThrottle()
 
+    private val hapticHandler: Handler by lazy {
+        val thread = HandlerThread(
+            "mundru-haptic",
+            Process.THREAD_PRIORITY_URGENT_DISPLAY
+        ).apply { start() }
+        Handler(thread.looper)
+    }
+
+    private inline fun dispatchHaptic(crossinline block: () -> Unit) {
+        hapticHandler.post { block() }
+    }
+
     // 全局设置状态
+    @Volatile
     var isEnabled: Boolean = true
         private set
+    @Volatile
     var intensity: HapticIntensity = HapticIntensity.MEDIUM
         private set
+    @Volatile
     var isSwipeHapticsEnabled: Boolean = true
         private set
 
@@ -60,6 +78,7 @@ object HapticFeedback {
         this.isSwipeHapticsEnabled = swipeEnabled
     }
 
+    @Synchronized
     private fun getVibrator(context: Context): Vibrator? {
         if (vibrator == null) {
             val appContext = context.applicationContext ?: context
@@ -80,13 +99,13 @@ object HapticFeedback {
         return isEnabled && intensity != HapticIntensity.OFF
     }
 
-    private fun resolveAmplitude(baseAmplitude: Int, customScale: Float? = null): Int {
-        val s = customScale ?: intensity.scale
+    private fun resolveAmplitude(baseAmplitude: Int, activeIntensity: HapticIntensity = intensity, customScale: Float? = null): Int {
+        val s = customScale ?: activeIntensity.scale
         return (baseAmplitude * s).toInt().coerceIn(1, 255)
     }
 
-    private fun resolveDuration(baseDurationMs: Long, customScale: Float? = null): Long {
-        val s = customScale ?: intensity.scale
+    private fun resolveDuration(baseDurationMs: Long, activeIntensity: HapticIntensity = intensity, customScale: Float? = null): Long {
+        val s = customScale ?: activeIntensity.scale
         return (baseDurationMs * (0.8f + s * 0.2f)).toLong().coerceAtLeast(1L)
     }
 
@@ -95,13 +114,18 @@ object HapticFeedback {
      */
     fun tick(context: Context, force: Boolean = false) {
         if (!throttle.allowTick(SystemClock.elapsedRealtime(), canVibrate(), isSwipeHapticsEnabled, force)) return
-
-        executeHaptic(
-            context = context,
-            predefinedEffect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) VibrationEffect.EFFECT_TICK else null,
-            fallbackDurationMs = 12L,
-            fallbackAmplitude = 65
-        )
+        val appContext = context.applicationContext ?: context
+        val activeIntensity = intensity
+        val predefined = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) VibrationEffect.EFFECT_TICK else null
+        dispatchHaptic {
+            executeHaptic(
+                context = appContext,
+                activeIntensity = activeIntensity,
+                predefinedEffect = predefined,
+                fallbackDurationMs = 12L,
+                fallbackAmplitude = 65
+            )
+        }
     }
 
     /**
@@ -111,13 +135,18 @@ object HapticFeedback {
         if (!canVibrate()) return
 
         if (!throttle.allowTap(SystemClock.elapsedRealtime())) return
-
-        executeHaptic(
-            context = context,
-            predefinedEffect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) VibrationEffect.EFFECT_CLICK else null,
-            fallbackDurationMs = 20L,
-            fallbackAmplitude = 125
-        )
+        val appContext = context.applicationContext ?: context
+        val activeIntensity = intensity
+        val predefined = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) VibrationEffect.EFFECT_CLICK else null
+        dispatchHaptic {
+            executeHaptic(
+                context = appContext,
+                activeIntensity = activeIntensity,
+                predefinedEffect = predefined,
+                fallbackDurationMs = 20L,
+                fallbackAmplitude = 125
+            )
+        }
     }
 
     /**
@@ -127,13 +156,18 @@ object HapticFeedback {
         if (!canVibrate()) return
 
         if (!throttle.allowCommit(SystemClock.elapsedRealtime())) return
-
-        executeHaptic(
-            context = context,
-            predefinedEffect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) VibrationEffect.EFFECT_HEAVY_CLICK else null,
-            fallbackDurationMs = 38L,
-            fallbackAmplitude = 230
-        )
+        val appContext = context.applicationContext ?: context
+        val activeIntensity = intensity
+        val predefined = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) VibrationEffect.EFFECT_HEAVY_CLICK else null
+        dispatchHaptic {
+            executeHaptic(
+                context = appContext,
+                activeIntensity = activeIntensity,
+                predefinedEffect = predefined,
+                fallbackDurationMs = 38L,
+                fallbackAmplitude = 230
+            )
+        }
     }
 
     /**
@@ -143,27 +177,30 @@ object HapticFeedback {
         if (!canVibrate()) return
 
         if (!throttle.allowCommit(SystemClock.elapsedRealtime(), intervalMs = 80L)) return
+        val appContext = context.applicationContext ?: context
+        val activeIntensity = intensity
+        dispatchHaptic {
+            try {
+                val v = getVibrator(appContext) ?: return@dispatchHaptic
 
-        try {
-            val v = getVibrator(context) ?: return
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && activeIntensity == HapticIntensity.MEDIUM &&
+                    supportsEffect(v, VibrationEffect.EFFECT_DOUBLE_CLICK)) {
+                    performVibrate(v, VibrationEffect.createPredefined(VibrationEffect.EFFECT_DOUBLE_CLICK))
+                    return@dispatchHaptic
+                }
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && intensity == HapticIntensity.MEDIUM &&
-                supportsEffect(v, VibrationEffect.EFFECT_DOUBLE_CLICK)) {
-                performVibrate(v, VibrationEffect.createPredefined(VibrationEffect.EFFECT_DOUBLE_CLICK))
-                return
-            }
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val amp1 = resolveAmplitude(110)
-                val amp2 = resolveAmplitude(170)
-                val timings = longArrayOf(0, 16, 50, 20)
-                val amplitudes = intArrayOf(0, amp1, 0, amp2)
-                performVibrate(v, VibrationEffect.createWaveform(timings, amplitudes, -1))
-            } else {
-                @Suppress("DEPRECATION")
-                v.vibrate(longArrayOf(0, 16, 50, 20), -1)
-            }
-        } catch (_: Exception) { }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val amp1 = resolveAmplitude(110, activeIntensity)
+                    val amp2 = resolveAmplitude(170, activeIntensity)
+                    val timings = longArrayOf(0, 16, 50, 20)
+                    val amplitudes = intArrayOf(0, amp1, 0, amp2)
+                    performVibrate(v, VibrationEffect.createWaveform(timings, amplitudes, -1))
+                } else {
+                    @Suppress("DEPRECATION")
+                    v.vibrate(longArrayOf(0, 16, 50, 20), -1)
+                }
+            } catch (_: Exception) { }
+        }
     }
 
     /**
@@ -171,20 +208,23 @@ object HapticFeedback {
      */
     fun error(context: Context) {
         if (!canVibrate()) return
+        val appContext = context.applicationContext ?: context
+        val activeIntensity = intensity
+        dispatchHaptic {
+            try {
+                val v = getVibrator(appContext) ?: return@dispatchHaptic
 
-        try {
-            val v = getVibrator(context) ?: return
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val amp = resolveAmplitude(140)
-                val timings = longArrayOf(0, 25, 40, 25)
-                val amplitudes = intArrayOf(0, amp, 0, amp)
-                performVibrate(v, VibrationEffect.createWaveform(timings, amplitudes, -1))
-            } else {
-                @Suppress("DEPRECATION")
-                v.vibrate(longArrayOf(0, 25, 40, 25), -1)
-            }
-        } catch (_: Exception) { }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val amp = resolveAmplitude(140, activeIntensity)
+                    val timings = longArrayOf(0, 25, 40, 25)
+                    val amplitudes = intArrayOf(0, amp, 0, amp)
+                    performVibrate(v, VibrationEffect.createWaveform(timings, amplitudes, -1))
+                } else {
+                    @Suppress("DEPRECATION")
+                    v.vibrate(longArrayOf(0, 25, 40, 25), -1)
+                }
+            } catch (_: Exception) { }
+        }
     }
 
     /**
@@ -192,24 +232,27 @@ object HapticFeedback {
      */
     fun preview(context: Context, previewIntensity: HapticIntensity) {
         if (previewIntensity == HapticIntensity.OFF) return
+        val appContext = context.applicationContext ?: context
+        dispatchHaptic {
+            try {
+                val v = getVibrator(appContext) ?: return@dispatchHaptic
 
-        try {
-            val v = getVibrator(context) ?: return
+                val duration = resolveDuration(24L, previewIntensity, previewIntensity.scale)
+                val amplitude = resolveAmplitude(130, previewIntensity, previewIntensity.scale)
 
-            val duration = resolveDuration(24L, previewIntensity.scale)
-            val amplitude = resolveAmplitude(130, previewIntensity.scale)
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                performVibrate(v, VibrationEffect.createOneShot(duration, amplitude))
-            } else {
-                @Suppress("DEPRECATION")
-                v.vibrate(duration)
-            }
-        } catch (_: Exception) { }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    performVibrate(v, VibrationEffect.createOneShot(duration, amplitude))
+                } else {
+                    @Suppress("DEPRECATION")
+                    v.vibrate(duration)
+                }
+            } catch (_: Exception) { }
+        }
     }
 
     private fun executeHaptic(
         context: Context,
+        activeIntensity: HapticIntensity,
         predefinedEffect: Int?,
         fallbackDurationMs: Long,
         fallbackAmplitude: Int
@@ -218,7 +261,7 @@ object HapticFeedback {
             val v = getVibrator(context) ?: return
 
             // 优先检查硬件是否原生支持该预设效果（仅在强度为适中标准时优先走系统原味预设）
-            if (predefinedEffect != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && intensity == HapticIntensity.MEDIUM) {
+            if (predefinedEffect != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && activeIntensity == HapticIntensity.MEDIUM) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     if (supportsEffect(v, predefinedEffect)) {
                         performVibrate(v, VibrationEffect.createPredefined(predefinedEffect))
@@ -233,8 +276,8 @@ object HapticFeedback {
             }
 
             // 走经强度自适应校准的 OneShot 波形
-            val duration = resolveDuration(fallbackDurationMs)
-            val amplitude = resolveAmplitude(fallbackAmplitude)
+            val duration = resolveDuration(fallbackDurationMs, activeIntensity)
+            val amplitude = resolveAmplitude(fallbackAmplitude, activeIntensity)
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 performVibrate(v, VibrationEffect.createOneShot(duration, amplitude))
@@ -245,6 +288,7 @@ object HapticFeedback {
         } catch (_: Exception) { }
     }
 
+    @Synchronized
     @androidx.annotation.RequiresApi(Build.VERSION_CODES.R)
     private fun supportsEffect(vibrator: Vibrator, effect: Int): Boolean =
         supportedEffects.getOrPut(effect) {

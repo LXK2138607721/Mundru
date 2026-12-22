@@ -1,5 +1,6 @@
 package com.lumina.cleaner.ui.glass
 
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.activity.compose.BackHandler
 import kotlinx.coroutines.Job
 import androidx.compose.animation.core.Animatable
@@ -64,6 +65,8 @@ fun MundruBottomSheet(
 ) {
     val density = LocalDensity.current
     val coroutineScope = rememberCoroutineScope()
+    val frameRate = LocalDeckFrameRateController.current
+    val latestFrameRate by rememberUpdatedState(frameRate)
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
 
     val resolvedContainerColor = containerColor
@@ -81,10 +84,12 @@ fun MundruBottomSheet(
         isClosing = true
         reboundJob?.cancel()
         coroutineScope.launch {
-            progress.animateTo(
-                targetValue = 0f,
-                animationSpec = tween(durationMillis = 195, easing = FastOutSlowInEasing)
-            )
+            frameRate.withHighRefreshRate {
+                progress.animateTo(
+                    targetValue = 0f,
+                    animationSpec = tween(durationMillis = 195, easing = FastOutSlowInEasing)
+                )
+            }
             if (afterHide != null) {
                 afterHide()
             } else {
@@ -94,14 +99,16 @@ fun MundruBottomSheet(
     }
 
     LaunchedEffect(Unit) {
-        progress.animateTo(
-            targetValue = 1f,
-            animationSpec = spring(
-                dampingRatio = 0.88f,
-                stiffness = 460f,
-                visibilityThreshold = 0.002f
+        frameRate.withHighRefreshRate {
+            progress.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = 0.88f,
+                    stiffness = 460f,
+                    visibilityThreshold = 0.002f
+                )
             )
-        )
+        }
     }
 
     BackHandler {
@@ -163,33 +170,44 @@ fun MundruBottomSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .pointerInput(Unit) {
-                            detectVerticalDragGestures(
-                                onDragStart = { reboundJob?.cancel() },
-                                onDragEnd = {
-                                    if (dragOffsetPx > dismissThresholdPx) {
-                                        triggerDismiss(null)
-                                    } else {
-                                        reboundJob = coroutineScope.launch {
-                                            Animatable(dragOffsetPx).animateTo(
-                                                targetValue = 0f,
-                                                animationSpec = spring(dampingRatio = 0.82f, stiffness = 520f)
-                                            ) {
-                                                dragOffsetPx = value
+                            val refreshRate = latestFrameRate
+                            val token = Any()
+                            try {
+                                detectVerticalDragGestures(
+                                    onDragStart = {
+                                        refreshRate?.acquireHighRefreshRate(token)
+                                        reboundJob?.cancel()
+                                    },
+                                    onDragEnd = {
+                                        refreshRate?.releaseHighRefreshRate(token)
+                                        if (dragOffsetPx > dismissThresholdPx) {
+                                            triggerDismiss(null)
+                                        } else {
+                                            reboundJob = coroutineScope.launch {
+                                                Animatable(dragOffsetPx).animateTo(
+                                                    targetValue = 0f,
+                                                    animationSpec = spring(dampingRatio = 0.82f, stiffness = 520f)
+                                                ) {
+                                                    dragOffsetPx = value
+                                                }
                                             }
                                         }
+                                    },
+                                    onDragCancel = {
+                                        refreshRate?.releaseHighRefreshRate(token)
+                                        reboundJob?.cancel()
+                                        dragOffsetPx = 0f
+                                    },
+                                    onVerticalDrag = { change, dragAmount ->
+                                        if (!isClosing) {
+                                            change.consume()
+                                            dragOffsetPx = (dragOffsetPx + dragAmount).coerceAtLeast(0f)
+                                        }
                                     }
-                                },
-                                onDragCancel = {
-                                    reboundJob?.cancel()
-                                    dragOffsetPx = 0f
-                                },
-                                onVerticalDrag = { change, dragAmount ->
-                                    if (!isClosing) {
-                                        change.consume()
-                                        dragOffsetPx = (dragOffsetPx + dragAmount).coerceAtLeast(0f)
-                                    }
-                                }
-                            )
+                                )
+                            } finally {
+                                refreshRate?.releaseHighRefreshRate(token)
+                            }
                         }
                         .padding(top = 12.dp, bottom = 10.dp),
                     contentAlignment = Alignment.Center

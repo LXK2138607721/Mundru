@@ -79,6 +79,7 @@ internal fun DeckProgressAndFilterPills(
                     staticBackdropCache = true,
                     backdropCacheKey = mainGlassCacheKey,
                     liveBackdropUpdates = mainLiveBackdropUpdates,
+                    useSharedBlurredStrip = true,
                     pressBounce = false
                 ) {
                     Text(
@@ -106,6 +107,7 @@ internal fun DeckProgressAndFilterPills(
                     staticBackdropCache = true,
                     backdropCacheKey = mainGlassCacheKey,
                     liveBackdropUpdates = mainLiveBackdropUpdates,
+                    useSharedBlurredStrip = true,
                     pressBounce = false
                 ) {
                     Text(
@@ -166,6 +168,7 @@ internal fun DeckTopActionRow(
             staticBackdropCache = true,
             backdropCacheKey = mainGlassCacheKey,
             liveBackdropUpdates = mainLiveBackdropUpdates,
+            useSharedBlurredStrip = true,
             onClick = {
                 HapticFeedback.click(context)
                 onOpenSettings()
@@ -192,7 +195,8 @@ internal fun DeckTopActionRow(
             isExpanded = showModeSelector,
             staticBackdropCache = true,
             backdropCacheKey = mainGlassCacheKey,
-            liveBackdropUpdates = mainLiveBackdropUpdates
+            liveBackdropUpdates = mainLiveBackdropUpdates,
+            useSharedBlurredStrip = true
         )
 
         // 右侧刷新圆钮 + 三段式物理联动液态玻璃回收站胶囊
@@ -209,6 +213,7 @@ internal fun DeckTopActionRow(
                 staticBackdropCache = true,
                 backdropCacheKey = mainGlassCacheKey,
                 liveBackdropUpdates = mainLiveBackdropUpdates,
+                useSharedBlurredStrip = true,
                 onClick = {
                     coroutineScope.launch {
                         refreshIconRotation.animateTo(
@@ -244,6 +249,7 @@ internal fun DeckTopActionRow(
                 staticBackdropCache = true,
                 backdropCacheKey = mainGlassCacheKey,
                 liveBackdropUpdates = mainLiveBackdropUpdates,
+                useSharedBlurredStrip = true,
                 onClick = {
                     HapticFeedback.click(context)
                     onOpenRecycleBin()

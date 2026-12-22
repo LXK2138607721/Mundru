@@ -14,8 +14,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import com.lumina.cleaner.BuildConfig
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -32,6 +35,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RenderEffect as ComposeRenderEffect
 import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
@@ -45,9 +49,11 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import com.lumina.cleaner.core.util.MundruPerfTrace
 import kotlin.math.roundToInt
 
 /**
@@ -58,8 +64,17 @@ import kotlin.math.roundToInt
  */
 @Stable
 class LiquidBackdropState internal constructor(
-    internal val layer: GraphicsLayer
+    internal val layer: GraphicsLayer,
+    internal val blurredTopStripLayer: GraphicsLayer?,
+    internal val blurredProgressStripLayer: GraphicsLayer?,
+    internal val staticTopLayer: GraphicsLayer? = null,
+    internal val staticTopBlurLayer: GraphicsLayer? = null,
+    internal val staticProgressBlurLayer: GraphicsLayer? = null
 ) {
+    internal val glassGraph = if (Build.VERSION.SDK_INT >= 33 && blurredTopStripLayer != null &&
+        (BuildConfig.DECK_GLASS_GRAPH || BuildConfig.DECK_GLASS_COMPARE)
+    ) DeckGlassGraph() else null
+
     internal var originInRoot: Offset = Offset.Zero
     internal var sizePx: Size = Size.Zero
     internal var layoutCoords: LayoutCoordinates? = null
@@ -69,6 +84,25 @@ class LiquidBackdropState internal constructor(
     // Static consumers must also change their backdropCacheKey when a source-only change
     // should wake them. Observing every source recording would keep cached surfaces redrawing.
     internal var recordGeneration: Int = 0
+    internal var hasRecordedStaticTop: Boolean = false
+    internal var resumeRefreshPending: Boolean = false
+    internal var resumeEpoch: Int by mutableIntStateOf(0)
+        private set
+    private var lastPublishedStaticStrips: Boolean = false
+    internal var useStaticBakedStrips: Boolean by mutableStateOf(false)
+        private set
+
+    internal fun markNeedsResumeRefresh() {
+        resumeRefreshPending = true
+        resumeEpoch += 1
+    }
+
+    internal fun setUseStaticBakedStrips(value: Boolean) {
+        if (lastPublishedStaticStrips != value) {
+            lastPublishedStaticStrips = value
+            useStaticBakedStrips = value
+        }
+    }
 
     /**
      * 轻量级活跃动态信号（由主舞台注入当前动画进度之和）。
@@ -85,22 +119,119 @@ class LiquidBackdropState internal constructor(
      * 下次重新进入可见态首帧自动无感重录，保证零发暗与零跳色。
      */
     fun releaseOffscreenCache() {
-        if (hasRecorded) {
+        if (hasRecorded || hasRecordedStaticTop) {
             hasRecorded = false
+            hasRecordedStaticTop = false
+            resumeRefreshPending = false
             invalidationToken = null
-            layer.record(
-                density = Density(1f),
-                layoutDirection = LayoutDirection.Ltr,
-                size = IntSize(1, 1)
-            ) {}
+            setUseStaticBakedStrips(false)
+            for (cachedLayer in listOfNotNull(
+                layer,
+                blurredTopStripLayer,
+                blurredProgressStripLayer,
+                staticTopLayer,
+                staticTopBlurLayer,
+                staticProgressBlurLayer
+            )) {
+                cachedLayer.record(
+                    density = Density(1f),
+                    layoutDirection = LayoutDirection.Ltr,
+                    size = IntSize(1, 1)
+                ) {}
+            }
         }
     }
 }
 
 @Composable
-fun rememberLiquidBackdropState(): LiquidBackdropState {
+fun rememberLiquidBackdropState(shareTopBlur: Boolean = false): LiquidBackdropState {
     val graphicsLayer = rememberGraphicsLayer()
-    return remember(graphicsLayer) { LiquidBackdropState(graphicsLayer) }
+    val useStrips = shareTopBlur && Build.VERSION.SDK_INT >= 33 &&
+        rememberDevicePerformanceTier() != DevicePerformanceTier.LOW
+    val topStrip = if (useStrips) rememberGraphicsLayer() else null
+    val progressStrip = if (useStrips) rememberGraphicsLayer() else null
+    val staticTop = if (useStrips) rememberGraphicsLayer() else null
+    val staticTopBlur = if (useStrips) rememberGraphicsLayer() else null
+    val staticProgressBlur = if (useStrips) rememberGraphicsLayer() else null
+    return remember(
+        graphicsLayer, topStrip, progressStrip,
+        staticTop, staticTopBlur, staticProgressBlur
+    ) {
+        LiquidBackdropState(
+            graphicsLayer, topStrip, progressStrip,
+            staticTop, staticTopBlur, staticProgressBlur
+        )
+    }
+}
+
+// Keep 84dp for the pill plus four blur radii of real backdrop on either side.
+// Round the inset down to whole 16px blocks to keep the blur sampling grid aligned.
+internal fun progressStripInset(sourceWidth: Int, density: Density): Int = with(density) {
+    val retained = (84.dp + 14.dp * 8).roundToPx()
+    ((sourceWidth - retained) / 32).coerceAtLeast(0) * 16
+}
+
+internal fun stripContainsPill(inset: Int, width: Int, left: Float, pillWidth: Float, radius: Float): Boolean =
+    inset == 0 || (left >= inset + 4 * radius && left + pillWidth <= inset + width - 4 * radius)
+
+private fun DrawScope.recordBlurredTopStrip(
+    strip: GraphicsLayer,
+    source: GraphicsLayer,
+    radius: Dp,
+    start: Dp,
+    end: Dp,
+    centered: Boolean = false,
+    forceRecord: Boolean = false
+) {
+    val blurPx = radius.toPx()
+    // CLAMP extends the screen edges. Interior edges keep two radii of real backdrop.
+    val padding = radius * 2
+    val top = (start - padding).roundToPx().coerceAtLeast(0)
+    val bottom = (end + padding).roundToPx().coerceAtMost(source.size.height)
+    val margin = if (centered) progressStripInset(source.size.width, this) else 0
+    val layerSize = IntSize(source.size.width - margin * 2, bottom - top)
+    if (layerSize.width <= 0 || layerSize.height <= 0) return
+    val position = IntOffset(margin, top)
+    // The recorded RenderNode reference follows the source's display list updates.
+    if (!forceRecord && strip.size == layerSize && strip.topLeft == position && strip.renderEffect != null) return
+    if (strip.size != layerSize || strip.renderEffect == null) {
+        strip.renderEffect = RenderEffect.createBlurEffect(blurPx, blurPx, Shader.TileMode.CLAMP)
+            .asComposeRenderEffect()
+        strip.clip = true
+    }
+    strip.topLeft = position
+    MundruPerfTrace.deckRenderSection("top-strip-record", layerSize.width.toFloat(), layerSize.height.toFloat()) {
+        strip.record(size = layerSize) {
+            translate(left = -margin.toFloat(), top = -top.toFloat()) { drawLayer(source) }
+        }
+    }
+}
+
+internal fun Modifier.liquidStaticTopBackdropSource(
+    state: LiquidBackdropState,
+    backgroundColor: Color,
+    enabled: Boolean = true,
+    shouldRecord: () -> Boolean = { true },
+    invalidationKey: Any? = null
+): Modifier = this.drawWithContent {
+    @Suppress("UNUSED_VARIABLE")
+    val keyRead = invalidationKey
+    val active = enabled && state.staticTopLayer != null && shouldRecord()
+    if (active) {
+        val targetSize = IntSize(
+            size.width.roundToInt().coerceAtLeast(1),
+            size.height.roundToInt().coerceAtLeast(1)
+        )
+        state.staticTopLayer!!.record(size = targetSize) {
+            drawRect(backgroundColor)
+            this@drawWithContent.drawContent()
+        }
+        state.hasRecordedStaticTop = true
+        drawLayer(state.staticTopLayer)
+    } else {
+        state.hasRecordedStaticTop = false
+        drawContent()
+    }
 }
 
 /**
@@ -112,7 +243,10 @@ fun Modifier.liquidBackdropSource(
     state: LiquidBackdropState,
     enabled: Boolean = true,
     pauseRecording: (() -> Boolean)? = null,
-    invalidationKey: Any? = null
+    invalidationKey: Any? = null,
+    topStripStatusBarHeight: Dp = 0.dp,
+    centeredProgress: Boolean = false,
+    preferStaticBlurStrips: (() -> Boolean)? = null
 ): Modifier = this
     .onGloballyPositioned { coords ->
         state.layoutCoords = coords
@@ -129,18 +263,90 @@ fun Modifier.liquidBackdropSource(
     }
     .drawWithContent {
         if (enabled) {
-            val invalidated = invalidationKey != null && state.invalidationToken != invalidationKey
-            val shouldPause = pauseRecording?.invoke() == true
-            if (!shouldPause || !state.hasRecorded || invalidated) {
-                state.layer.record {
-                    this@drawWithContent.drawContent()
+            val resumeRefresh = state.resumeRefreshPending
+            val wantStatic = preferStaticBlurStrips?.invoke() == true &&
+                state.staticTopLayer != null &&
+                state.staticTopBlurLayer != null &&
+                state.staticProgressBlurLayer != null
+            if (wantStatic) {
+                // Draw children first so AmbientAuraLayer records the current staticTopLayer before blur strips capture it.
+                drawContent()
+                if (state.hasRecordedStaticTop) {
+                    val progressRowTop = topStripStatusBarHeight + 60.dp
+                    recordBlurredTopStrip(
+                        state.staticTopBlurLayer!!, state.staticTopLayer!!, 16.dp, 0.dp, progressRowTop,
+                        forceRecord = resumeRefresh
+                    )
+                    recordBlurredTopStrip(
+                        state.staticProgressBlurLayer!!, state.staticTopLayer, 14.dp,
+                        progressRowTop, topStripStatusBarHeight + 136.dp,
+                        centered = centeredProgress,
+                        forceRecord = resumeRefresh
+                    )
+                    state.setUseStaticBakedStrips(true)
+                    state.hasRecorded = true
+                    if (resumeRefresh) {
+                        state.resumeRefreshPending = false
+                    }
+                    return@drawWithContent
+                }
+                state.setUseStaticBakedStrips(false)
+                if (state.blurredTopStripLayer != null) {
+                    MundruPerfTrace.deckRenderSection("top-glass-backdrop-record", size.width, size.height) {
+                        state.layer.record { this@drawWithContent.drawContent() }
+                    }
+                } else {
+                    state.layer.record { this@drawWithContent.drawContent() }
                 }
                 state.hasRecorded = true
                 state.invalidationToken = invalidationKey
                 state.recordGeneration += 1
+                val progressRowTop = topStripStatusBarHeight + 60.dp
+                state.blurredTopStripLayer?.let {
+                    recordBlurredTopStrip(it, state.layer, 16.dp, 0.dp, progressRowTop, forceRecord = resumeRefresh)
+                }
+                state.blurredProgressStripLayer?.let {
+                    recordBlurredTopStrip(
+                        it, state.layer, 14.dp, progressRowTop, topStripStatusBarHeight + 136.dp,
+                        centered = centeredProgress,
+                        forceRecord = resumeRefresh
+                    )
+                }
+                if (resumeRefresh) {
+                    state.resumeRefreshPending = false
+                }
+                return@drawWithContent
+            }
+            state.setUseStaticBakedStrips(false)
+            val invalidated = invalidationKey != null && state.invalidationToken != invalidationKey
+            val shouldPause = pauseRecording?.invoke() == true
+            if (!shouldPause || !state.hasRecorded || invalidated || resumeRefresh) {
+                if (state.blurredTopStripLayer != null) {
+                    MundruPerfTrace.deckRenderSection("top-glass-backdrop-record", size.width, size.height) {
+                        state.layer.record { this@drawWithContent.drawContent() }
+                    }
+                } else {
+                    state.layer.record { this@drawWithContent.drawContent() }
+                }
+                state.hasRecorded = true
+                state.invalidationToken = invalidationKey
+                state.recordGeneration += 1
+                val progressRowTop = topStripStatusBarHeight + 60.dp
+                state.blurredTopStripLayer?.let {
+                    recordBlurredTopStrip(it, state.layer, 16.dp, 0.dp, progressRowTop, forceRecord = resumeRefresh)
+                }
+                state.blurredProgressStripLayer?.let {
+                    recordBlurredTopStrip(
+                        it, state.layer, 14.dp, progressRowTop, topStripStatusBarHeight + 136.dp,
+                        centered = centeredProgress,
+                        forceRecord = resumeRefresh
+                    )
+                }
+                if (resumeRefresh) {
+                    state.resumeRefreshPending = false
+                }
                 drawLayer(state.layer)
             } else {
-                // 顶栏像素静止期 / 转场推拉期 / 补位回流期：直通绘制底层内容，保留已录制真实背景供玻璃零重录采样
                 drawContent()
             }
         } else {
@@ -157,21 +363,14 @@ fun Modifier.liquidBackdropSource(
  * 3. 在高曲率边缘施加克制而晶莹的 R/G/B 棱镜微色散 (Chromatic Dispersion)；
  * 4. 叠加左上主光源高光、右下环境反光与边缘深度微阴影，呈现立体通透的液态水晶质感。
  */
-@RequiresApi(Build.VERSION_CODES.TIRAMISU)
-private const val LIQUID_GLASS_AGSL = """
-    uniform shader content;
-    uniform float2 resolution;
-    uniform float cornerRadius;
-    uniform float refractionStrength;
-    uniform float dispersion;
-    uniform float isDark;
-
+internal const val GLASS_OPTICS = """
     float sdRoundRect(float2 p, float2 b, float r) {
         float2 q = abs(p) - b + float2(r);
         return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
     }
 
-    half4 main(float2 fragCoord) {
+    half4 renderGlass(float2 fragCoord, float2 origin, float2 resolution,
+                      float cornerRadius, float refractionStrength, float dispersion, float isDark) {
         float2 halfSize = resolution * 0.5;
         float r = min(cornerRadius, min(halfSize.x, halfSize.y));
         float2 p = fragCoord - halfSize;
@@ -194,9 +393,9 @@ private const val LIQUID_GLASS_AGSL = """
         float2 uvG = clamp(fragCoord + shift, float2(0.5), resolution - float2(0.5));
         float2 uvB = clamp(fragCoord + shift * (1.0 - dispersion), float2(0.5), resolution - float2(0.5));
 
-        half rCh = content.eval(uvR).r;
-        half gCh = content.eval(uvG).g;
-        half bCh = content.eval(uvB).b;
+        half rCh = content.eval(origin + uvR).r;
+        half gCh = content.eval(origin + uvG).g;
+        half bCh = content.eval(origin + uvB).b;
         half3 glassRgb = half3(rCh, gCh, bCh);
 
         // 玻璃折射率导致的极轻饱和度增强，使透出的照片色彩如水晶般润泽
@@ -225,7 +424,23 @@ private const val LIQUID_GLASS_AGSL = """
     }
 """
 
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private const val LIQUID_GLASS_AGSL = """
+    uniform shader content;
+    uniform float2 resolution;
+    uniform float cornerRadius;
+    uniform float refractionStrength;
+    uniform float dispersion;
+    uniform float isDark;
+
+    $GLASS_OPTICS
+    half4 main(float2 fragCoord) {
+        return renderGlass(fragCoord, float2(0.0), resolution, cornerRadius, refractionStrength, dispersion, isDark);
+    }
+"""
+
 private class CachedGlassEffect {
+    var usesSharedBlur = false
     var keyW: Int = -1
     var keyH: Int = -1
     var keyBlur: Int = -1
@@ -243,6 +458,10 @@ private class BakedGlassCacheState {
     var keyOriginY: Int = Int.MIN_VALUE
     var keyToken: Any? = null
     var keyRecordGen: Int = -1
+    var keyResumeEpoch: Int = -1
+    var sharedStrip: GraphicsLayer? = null
+    var sharedOffset: Offset = Offset.Unspecified
+    var sharedSize: Size = Size.Unspecified
 }
 
 /**
@@ -270,6 +489,7 @@ fun LiquidGlassSurface(
     backdropCacheKey: Any? = null,
     liveBackdropUpdates: (() -> Boolean)? = null,
     contentAlignment: Alignment = Alignment.Center,
+    useSharedBlurredStrip: Boolean = false,
     content: @Composable BoxScope.() -> Unit
 ) {
     val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
@@ -295,6 +515,15 @@ fun LiquidGlassSurface(
     val selfCoordsRef = remember { arrayOfNulls<LayoutCoordinates>(1) }
     val agslShader = if (backdrop != null && useAgslShader) {
         remember { RuntimeShader(LIQUID_GLASS_AGSL) }
+    } else null
+    val lens = if (Build.VERSION.SDK_INT >= 33 && useSharedBlurredStrip && staticBackdropCache &&
+        perfTier == DevicePerformanceTier.HIGH && backdrop?.glassGraph != null &&
+        (BuildConfig.DECK_GLASS_GRAPH || BuildConfig.DECK_GLASS_COMPARE && DeckGlassTrial.enabled.value)
+    ) {
+        val graph = backdrop.glassGraph
+        val handle = remember(graph) { graph.Lens() }
+        DisposableEffect(handle) { onDispose { handle.detach() } }
+        handle
     } else null
     val effectCache = remember { CachedGlassEffect() }
     val sourceGlassLayer = if (staticBackdropCache && backdrop != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -444,7 +673,30 @@ fun LiquidGlassSurface(
                                     backdrop.motionSignal?.invoke()
                                 }
 
+                                val useStaticStrips = backdrop.useStaticBakedStrips
+                                val strip = if (useSharedBlurredStrip && backdrop.hasRecorded) {
+                                    when (blurRadius) {
+                                        16.dp -> if (useStaticStrips) backdrop.staticTopBlurLayer else backdrop.blurredTopStripLayer
+                                        14.dp -> if (useStaticStrips) backdrop.staticProgressBlurLayer else backdrop.blurredProgressStripLayer
+                                        else -> null
+                                    }?.takeIf {
+                                        val pad = blurRadius.toPx()
+                                        val top = it.topLeft.y
+                                        stripContainsPill(it.topLeft.x, it.size.width, -dx, w, pad) &&
+                                            (top == 0 || -dy - pad >= top) &&
+                                            -dy + h + pad <= top + it.size.height
+                                    }
+                                } else null
+                                if (Build.VERSION.SDK_INT >= 33 && lens != null) {
+                                    if (strip != null && downscale == 1f && lens.draw(
+                                            this, strip, GlassRegion(iw, ih, dx, dy, cornerPx, refractPx, isDark)
+                                        )
+                                    ) return@drawWithContent
+                                    lens.detach()
+                                }
+                                val shared = strip != null
                                 val effectChanged = effectCache.effect == null ||
+                                    effectCache.usesSharedBlur != shared ||
                                     effectCache.keyW != iw ||
                                     effectCache.keyH != ih ||
                                     effectCache.keyBlur != ib ||
@@ -453,7 +705,7 @@ fun LiquidGlassSurface(
                                     effectCache.keyDark != isDark
 
                                 if (effectChanged) {
-                                    val blurEffect = RenderEffect.createBlurEffect(
+                                    val blurEffect = if (shared) null else RenderEffect.createBlurEffect(
                                         blurPx, blurPx, Shader.TileMode.CLAMP
                                     )
                                     effectCache.effect = if (useAgslShader && agslShader != null) {
@@ -463,10 +715,12 @@ fun LiquidGlassSurface(
                                         agslShader.setFloatUniform("dispersion", if (isDark) 0.18f else 0.14f)
                                         agslShader.setFloatUniform("isDark", if (isDark) 1f else 0f)
                                         val refractEffect = RenderEffect.createRuntimeShaderEffect(agslShader, "content")
-                                        RenderEffect.createChainEffect(refractEffect, blurEffect).asComposeRenderEffect()
+                                        (if (blurEffect == null) refractEffect
+                                        else RenderEffect.createChainEffect(refractEffect, blurEffect)).asComposeRenderEffect()
                                     } else {
-                                        blurEffect.asComposeRenderEffect()
+                                        blurEffect?.asComposeRenderEffect()
                                     }
+                                    effectCache.usesSharedBlur = shared
                                     effectCache.keyW = iw
                                     effectCache.keyH = ih
                                     effectCache.keyBlur = ib
@@ -475,15 +729,29 @@ fun LiquidGlassSurface(
                                     effectCache.keyDark = isDark
                                 }
 
-                                val needsBake = !bakedCacheState.baked ||
+                                val resumeEpoch = backdrop.resumeEpoch
+                                val sharedOffset = Offset(dx, dy)
+                                val sharedSize = Size(w, h)
+                                val sourceChanged = if (shared) {
+                                    // The pill records a live reference to the blurred band. Its
+                                    // position and sampling effect are the only local dependencies.
+                                    bakedCacheState.sharedStrip !== strip ||
+                                        bakedCacheState.sharedOffset != sharedOffset ||
+                                        bakedCacheState.sharedSize != sharedSize ||
+                                        bakedCacheState.keyResumeEpoch != resumeEpoch
+                                } else {
                                     liveUpdate ||
+                                        bakedCacheState.keyOriginX != ox ||
+                                        bakedCacheState.keyOriginY != oy ||
+                                        bakedCacheState.keyToken != backdropCacheKey ||
+                                        bakedCacheState.keyRecordGen != backdrop.recordGeneration ||
+                                        bakedCacheState.keyResumeEpoch != resumeEpoch
+                                }
+                                val needsBake = !bakedCacheState.baked ||
                                     effectChanged ||
                                     bakedCacheState.keyW != iw ||
                                     bakedCacheState.keyH != ih ||
-                                    bakedCacheState.keyOriginX != ox ||
-                                    bakedCacheState.keyOriginY != oy ||
-                                    bakedCacheState.keyToken != backdropCacheKey ||
-                                    bakedCacheState.keyRecordGen != backdrop.recordGeneration
+                                    sourceChanged
 
                                 if (needsBake) {
                                     val intSize = IntSize(iw, ih)
@@ -491,23 +759,28 @@ fun LiquidGlassSurface(
                                     val sy = ih.toFloat() / h
                                     sourceGlassLayer.renderEffect = effectCache.effect
                                     sourceGlassLayer.clip = true
-                                    sourceGlassLayer.record(size = intSize) {
-                                        if (downscale < 0.99f) {
-                                            scale(scaleX = sx, scaleY = sy, pivot = Offset.Zero) {
-                                                translate(left = dx, top = dy) {
-                                                    drawLayer(backdrop.layer)
+                                    MundruPerfTrace.deckRenderSection(
+                                        if (shared) "top-glass-refraction-record" else "glass-local-record", sw, sh
+                                    ) {
+                                        sourceGlassLayer.record(size = intSize) {
+                                            if (downscale < 0.99f) {
+                                                scale(scaleX = sx, scaleY = sy, pivot = Offset.Zero) {
+                                                    translate(left = dx, top = dy) {
+                                                        drawLayer(strip ?: backdrop.layer)
+                                                    }
                                                 }
-                                            }
-                                        } else {
-                                            translate(left = dx, top = dy) {
-                                                drawLayer(backdrop.layer)
+                                            } else {
+                                                translate(left = dx, top = dy) {
+                                                    drawLayer(strip ?: backdrop.layer)
+                                                }
                                             }
                                         }
                                     }
-                                    bakedGlassLayer.compositingStrategy = LayerCompositingStrategy.Offscreen
-                                    bakedGlassLayer.renderEffect = null
-                                    bakedGlassLayer.record(size = intSize) {
-                                        drawLayer(sourceGlassLayer)
+                                    if (!shared) {
+                                        bakedGlassLayer.compositingStrategy = LayerCompositingStrategy.Offscreen
+                                        bakedGlassLayer.record(size = intSize) {
+                                            drawLayer(sourceGlassLayer)
+                                        }
                                     }
                                     bakedCacheState.baked = true
                                     bakedCacheState.keyW = iw
@@ -516,18 +789,23 @@ fun LiquidGlassSurface(
                                     bakedCacheState.keyOriginY = oy
                                     bakedCacheState.keyToken = backdropCacheKey
                                     bakedCacheState.keyRecordGen = backdrop.recordGeneration
+                                    bakedCacheState.keyResumeEpoch = resumeEpoch
+                                    bakedCacheState.sharedStrip = strip
+                                    bakedCacheState.sharedOffset = sharedOffset
+                                    bakedCacheState.sharedSize = sharedSize
                                 }
 
+                                val renderedLayer = if (shared) sourceGlassLayer else bakedGlassLayer
                                 if (downscale < 0.99f) {
                                     scale(
                                         scaleX = w / iw.toFloat(),
                                         scaleY = h / ih.toFloat(),
                                         pivot = Offset.Zero
                                     ) {
-                                        drawLayer(bakedGlassLayer)
+                                        drawLayer(renderedLayer)
                                     }
                                 } else {
-                                    drawLayer(bakedGlassLayer)
+                                    drawLayer(renderedLayer)
                                 }
                             }
                         }

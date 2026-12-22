@@ -111,6 +111,7 @@ private val VortexEmergeEasing = CubicBezierEasing(0.16f, 1.0f, 0.30f, 1.0f)
  */
 @Stable
 class LiquidVortexState {
+    internal var frameRate: DeckFrameRateController? = null
     val vortexProgress = Animatable(0f)
     val bloomProgress = Animatable(1f)
     var direction by mutableFloatStateOf(1f)
@@ -165,6 +166,9 @@ class LiquidVortexState {
         val inhaleMillis = if (compactProfileTiming) 150 else 195
         val emergeMillis = if (compactProfileTiming) 220 else 285
         if (!isActive) activeTrace = MundruPerfTrace.beginAsync("Mundru:vortex-active")
+        val refreshRate = frameRate
+        val refreshToken = Any()
+        refreshRate?.acquireHighRefreshRate(refreshToken)
         isActive = true
         direction = 1f
         try {
@@ -218,6 +222,7 @@ class LiquidVortexState {
                 }
             }
         } finally {
+            refreshRate?.releaseHighRefreshRate(refreshToken)
             // 仅当未被更新一轮的漩涡接管时才复位，彻底杜绝连按取消瞬间的画面跳回与离屏重录抖动
             if (activeToken == myToken) {
                 isActive = false
@@ -235,7 +240,10 @@ class LiquidVortexState {
 }
 
 @Composable
-fun rememberLiquidVortexState(): LiquidVortexState = remember { LiquidVortexState() }
+fun rememberLiquidVortexState(): LiquidVortexState {
+    val frameRate = LocalDeckFrameRateController.current
+    return remember(frameRate) { LiquidVortexState().apply { this.frameRate = frameRate } }
+}
 
 /**
  * 挂载于卡片主舞台容器上的单通道 120fps AGSL 液态漩涡硬件滤镜修饰符：

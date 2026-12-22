@@ -1,5 +1,7 @@
 package com.lumina.cleaner.ui.deck
 
+import com.lumina.cleaner.ui.glass.withHighRefreshRate
+import com.lumina.cleaner.ui.glass.LocalDeckFrameRateController
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -73,6 +75,7 @@ fun ModePill(
     isExpanded: Boolean = false,
     staticBackdropCache: Boolean = false,
     backdropCacheKey: Any? = null,
+    useSharedBlurredStrip: Boolean = false,
     liveBackdropUpdates: (() -> Boolean)? = null
 ) {
     val arrowRotation by animateFloatAsState(
@@ -91,6 +94,7 @@ fun ModePill(
         staticBackdropCache = staticBackdropCache,
         backdropCacheKey = backdropCacheKey,
         liveBackdropUpdates = liveBackdropUpdates,
+            useSharedBlurredStrip = useSharedBlurredStrip,
         onClick = onClick,
         modifier = modifier
     ) {
@@ -147,28 +151,32 @@ fun ModeSelectionOverlay(
     backdropCacheKey: Any? = null
 ) {
     val context = LocalContext.current
+    val frameRate = LocalDeckFrameRateController.current
     val animProgress = remember { Animatable(0f) }
     var keepMounted by remember { mutableStateOf(visible) }
 
     LaunchedEffect(visible) {
-        if (visible) {
-            keepMounted = true
-            animProgress.animateTo(
-                targetValue = 1f,
-                animationSpec = spring(
-                    dampingRatio = 0.68f,
-                    stiffness = 410f
+        if (!visible && !keepMounted) return@LaunchedEffect
+        frameRate.withHighRefreshRate {
+            if (visible) {
+                keepMounted = true
+                animProgress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = spring(
+                        dampingRatio = 0.68f,
+                        stiffness = 410f
+                    )
                 )
-            )
-        } else if (keepMounted) {
-            animProgress.animateTo(
-                targetValue = 0f,
-                animationSpec = tween(
-                    durationMillis = 125,
-                    easing = FastOutSlowInEasing
+            } else if (keepMounted) {
+                animProgress.animateTo(
+                    targetValue = 0f,
+                    animationSpec = tween(
+                        durationMillis = 125,
+                        easing = FastOutSlowInEasing
+                    )
                 )
-            )
-            keepMounted = false
+                keepMounted = false
+            }
         }
     }
 

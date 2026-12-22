@@ -18,6 +18,16 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("boolean", "PERFORMANCE_PROFILE", "false")
+        val cardMode = providers.gradleProperty("deckCardGraph").orNull
+        buildConfigField("boolean", "DECK_CARD_COMPARE", (cardMode == "compare").toString())
+        buildConfigField("boolean", "DECK_CARD_GRAPH", (cardMode == "on").toString())
+        val graphMode = providers.gradleProperty("deckGlassGraph").orNull
+        require(cardMode !in listOf("compare", "on") || graphMode !in listOf("compare", "on")) {
+            "Run the deck and glass experiments separately."
+        }
+        buildConfigField("boolean", "DECK_GLASS_COMPARE", (graphMode == "compare").toString())
+        buildConfigField("boolean", "DECK_GLASS_GRAPH", (graphMode == "on").toString())
+        buildConfigField("boolean", "TRACE_DECK_RENDERING", "false")
     }
 
     buildTypes {
@@ -37,6 +47,16 @@ android {
             initWith(getByName("release"))
             matchingFallbacks += "release"
             buildConfigField("boolean", "PERFORMANCE_PROFILE", "true")
+            if (providers.gradleProperty("traceDeckRendering").isPresent) {
+                // Keep the release renderer, disabling the existing performance mode switches.
+                buildConfigField("boolean", "PERFORMANCE_PROFILE", "false")
+                buildConfigField("boolean", "TRACE_DECK_RENDERING", "true")
+            }
+            if (providers.gradleProperty("captureArtProfile").isPresent) {
+                isMinifyEnabled = false
+                isShrinkResources = false
+                buildConfigField("boolean", "PERFORMANCE_PROFILE", "false")
+            }
         }
     }
 
@@ -57,6 +77,23 @@ android {
     sourceSets.getByName("androidTest").assets.srcDir("$projectDir/schemas")
 }
 
+androidComponents {
+    onVariants { variant ->
+        if (variant.buildType == "release" ||
+            (variant.buildType == "performance" && providers.gradleProperty("traceDeckRendering").isPresent)
+        ) {
+            variant.sources.baselineProfiles?.addStaticSourceDirectory("src/main/baselineProfiles")
+        }
+    }
+}
+
+composeCompiler {
+    if (providers.gradleProperty("composeMetrics").isPresent) {
+        metricsDestination.set(layout.buildDirectory.dir("reports/compose/metrics"))
+        reportsDestination.set(layout.buildDirectory.dir("reports/compose"))
+    }
+}
+
 ksp {
     arg("room.schemaLocation", "$projectDir/schemas")
 }
@@ -66,6 +103,7 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.exifinterface)
+    implementation(libs.androidx.profileinstaller)
 
     // Compose
     implementation(platform(libs.androidx.compose.bom))

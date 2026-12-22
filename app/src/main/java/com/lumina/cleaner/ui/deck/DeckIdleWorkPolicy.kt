@@ -63,6 +63,19 @@ internal object DeckIdleWorkPolicy {
         !isModeMenuOpen &&
         !isVortexActive
 
+    /** 判断当前帧是否应优先使用静态顶栏模糊条（页面视差推拉期间主舞台刚性平移，顶栏背景不变，无需切回动态全屏层） */
+    fun shouldPreferStaticTopStrips(
+        isMainCovered: Boolean,
+        isVortexActive: Boolean,
+        isModeMenuOpen: Boolean,
+        isPartialAccess: Boolean,
+        isTrashPullActive: Boolean
+    ): Boolean = !isMainCovered &&
+        !isVortexActive &&
+        !isModeMenuOpen &&
+        !isPartialAccess &&
+        !isTrashPullActive
+
     /** 选出当前位置前方待滚动预解码的索引列表（跳过已命中显存项，最多返回 [maxToPrewarm] 个） */
     fun selectLookaheadIndices(
         deckSize: Int,

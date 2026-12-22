@@ -13,14 +13,12 @@ import com.lumina.cleaner.core.database.MundruDatabase
 import com.lumina.cleaner.core.database.PhotoEntity
 import com.lumina.cleaner.core.database.PhotoWriteQueue
 import com.lumina.cleaner.core.database.ReviewWriteCoalescer
-import com.lumina.cleaner.core.database.toPhotoItem
 import com.lumina.cleaner.core.model.MonthBucket
 import com.lumina.cleaner.core.model.PhotoItem
 import com.lumina.cleaner.core.model.SamplingMode
 import com.lumina.cleaner.core.model.resolveDisplayDimensions
 import com.lumina.cleaner.domain.sampling.SamplingEngine
 import com.lumina.cleaner.domain.sampling.hasKnownFileSize
-import com.lumina.cleaner.ui.deck.ColdStartLoadPolicy
 import com.lumina.cleaner.ui.deck.ColdStartLoadPolicy.DecodeState
 import com.lumina.cleaner.ui.deck.DeckIdleWorkPolicy
 import com.lumina.cleaner.ui.deck.buildDeckCardImageRequest
@@ -365,83 +363,11 @@ internal class LibrarySyncRepository(
         if (allowCachedFastStart && cached == null && permNow.hasPermission && !permNow.isPartialAccess) {
             reviewCoalescer.flushNow()
             photoWrites.awaitPendingWrites()
-            val fastLoaded = withContext(Dispatchers.IO) {
-                val activeEntities = photoDao.getAllActivePhotosSync()
-                if (!ColdStartLoadPolicy.canUseCachedFastStart(
-                        allowCachedFastStart = true,
-                        hasMemorySnapshot = false,
-                        cachedActivePhotoCount = activeEntities.size
-                    )
-                ) {
-                    return@withContext null
-                }
-                val activePhotos = ArrayList<PhotoItem>(activeEntities.size)
-                val activeIds = HashSet<Long>(activeEntities.size * 2)
-                val reviewStates = HashMap<Long, PhotoEntity>(activeEntities.size * 2)
-                val hashMap = HashMap<Long, Long>(activeEntities.size / 4 + 16)
-                for (entity in activeEntities) {
-                    activePhotos.add(entity.toPhotoItem())
-                    activeIds.add(entity.id)
-                    reviewStates[entity.id] = entity
-                    entity.dHash?.let { hashMap[entity.id] = it }
-                }
-                Triple(activePhotos to activeIds, reviewStates, hashMap)
-            }
-
-            if (fastLoaded != null) {
-                val (activePhotos, activeIds) = fastLoaded.first
-                val reviewStates = fastLoaded.second
-                val dHashMap = fastLoaded.third
-                val oversampleSize = if (activePhotos.size > batchSize) {
-                    (batchSize + 15).coerceAtMost(activePhotos.size)
-                } else {
-                    batchSize
-                }
-                val fastBatch = withContext(Dispatchers.Default) {
-                    samplingEngine.generateBatch(
-                        mode = mode,
-                        allPhotos = activePhotos,
-                        batchSize = oversampleSize,
-                        reviewStates = reviewStates,
-                        targetAlbumBucket = albumBucket,
-                        targetMonthBucket = monthBucket,
-                        dHashMap = dHashMap
-                    )
-                }
-                val (visibleFastBatch, confirmedMissingIds) = if (fastBatch.isEmpty()) {
-                    emptyList<PhotoItem>() to emptySet<Long>()
-                } else withContext(Dispatchers.IO) {
-                    // 单次 IN (...) 主键存在性校验（~2ms）：剔除外部已删幽灵行并从超采样池补满精确 batchSize
-                    val presence = contentResolver.checkMediaPresence(fastBatch.map { it.uri })
-                    val missingIds = fastBatch.mapNotNull { if (presence[it.uri] == false) it.id else null }.toSet()
-                    val verified = fastBatch.filter { presence[it.uri] != false }.take(batchSize)
-                    verified to missingIds
-                }
-                val fastBatchStunted = ColdStartLoadPolicy.isFastBatchStunted(
-                    verifiedCount = visibleFastBatch.size,
-                    requestedBatchSize = batchSize,
-                    sampledCount = fastBatch.size
-                )
-                if (!fastBatchStunted && !ColdStartLoadPolicy.shouldFallbackToFullScan(visibleFastBatch.size, DecodeState.PENDING)) {
-                    val snapshotPhotos = if (confirmedMissingIds.isEmpty()) {
-                        activePhotos
-                    } else {
-                        activePhotos.filter { it.id !in confirmedMissingIds }
-                    }
-                    val snapshotIds = if (confirmedMissingIds.isEmpty()) {
-                        activeIds
-                    } else {
-                        HashSet(activeIds).apply { removeAll(confirmedMissingIds) }
-                    }
-                    onFastStartSnapshot(LibrarySnapshot(snapshotPhotos, snapshotIds, revision))
-                    return BatchLoadResult(
-                        batch = visibleFastBatch,
-                        inCooldown = false,
-                        activePhotos = snapshotPhotos,
-                        dHashMap = dHashMap,
-                        usedCachedFastStart = true
-                    )
-                }
+            loadCachedColdStartBatch(
+                context, photoDao, samplingEngine, mode, batchSize, albumBucket, monthBucket, revision
+            )?.let { loaded ->
+                onFastStartSnapshot(loaded.snapshot)
+                return loaded.result
             }
         }
 

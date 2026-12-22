@@ -11,6 +11,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -27,6 +30,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableFloatState
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -40,6 +45,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RenderEffect as ComposeRenderEffect
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
@@ -68,6 +74,7 @@ import com.lumina.cleaner.ui.album.AlbumBottomSheet
 import com.lumina.cleaner.ui.album.MonthBottomSheet
 import com.lumina.cleaner.ui.glass.LiquidVortexState
 import com.lumina.cleaner.ui.glass.liquidBackdropSource
+import com.lumina.cleaner.ui.glass.liquidStaticTopBackdropSource
 import com.lumina.cleaner.ui.glass.liquidVortexEffect
 import com.lumina.cleaner.ui.glass.rememberLiquidBackdropState
 import com.lumina.cleaner.ui.theme.stableStatusBarsPadding
@@ -105,8 +112,7 @@ internal fun MainDeckStage(
     showBatchEmptySheet: Boolean,
     trashItems: List<LocalTrashEntity>,
     trashTotalBytes: Long,
-    stableAmbientPhoto: PhotoItem?,
-    onStableAmbientPhotoChange: (PhotoItem?) -> Unit,
+    stableAmbientPhotoState: MutableState<PhotoItem?>,
     lastAmbientSwitchMsRef: LongArray,
     vortexState: LiquidVortexState,
     trashTargetRef: Array<Offset?>,
@@ -137,21 +143,29 @@ internal fun MainDeckStage(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val backdropState = rememberLiquidBackdropState()
+    val backdropState = rememberLiquidBackdropState(shareTopBlur = true)
+    val wasMainCoveredRef = remember { booleanArrayOf(false) }
+    SideEffect {
+        if (wasMainCoveredRef[0] && !isMainCovered) {
+            backdropState.markNeedsResumeRefresh()
+        }
+        wasMainCoveredRef[0] = isMainCovered
+    }
 
     Box(
-        modifier = modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+        modifier = modifier.fillMaxSize()
     ) {
         // 第 1 层：液态玻璃实时采样底层舞台（实时相片氛围流光 + 三层纵深卡堆，作为玻璃兄弟底层，0 递归）
         // 漩涡换批期间暂停全屏离屏复录，避免顶部 5~6 枚玻璃胶囊重复执行全屏 AGSL 漩涡着色器；旋展结束立刻恢复实时采样
         val bgColor = MaterialTheme.colorScheme.background
         val ambientCrossfadeProgress = remember { Animatable(1f) }
-        var ambientSyncNonce by remember { mutableFloatStateOf(0f) }
-        var pendingAmbientSync by remember { mutableStateOf(false) }
+        val ambientSyncNonceState = remember { mutableFloatStateOf(0f) }
+        val pendingAmbientSyncRef = remember { booleanArrayOf(false) }
         val isAmbientAnimatingState = remember { mutableStateOf(false) }
         val horizontalOnlySwipeState = remember { mutableStateOf(false) }
+        val isTrashPullActiveForStaticTop = remember(trashPullState) {
+            derivedStateOf { trashPullState.floatValue > 0.005f }
+        }
         val ambientBlurEffect = remember {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 android.graphics.RenderEffect.createBlurEffect(
@@ -162,18 +176,19 @@ internal fun MainDeckStage(
         val currentPhoto = sessionState.currentPhoto
         val startupPhotoUnavailable = currentPhoto != null && currentPhoto.id in startupLoad?.placeholderIds.orEmpty()
         LaunchedEffect(vortexState.isActive) {
-            if (!vortexState.isActive && pendingAmbientSync) {
-                pendingAmbientSync = false
-                ambientSyncNonce += 1f
+            if (!vortexState.isActive && pendingAmbientSyncRef[0]) {
+                pendingAmbientSyncRef[0] = false
+                ambientSyncNonceState.floatValue += 1f
             }
         }
         LaunchedEffect(currentPhoto?.id, vortexState.isActive, startupPhotoUnavailable) {
-            if (currentPhoto != null && !startupPhotoUnavailable && (!vortexState.isActive || stableAmbientPhoto == null)) {
-                if (stableAmbientPhoto?.id == currentPhoto.id) {
+            val currentAmbient = stableAmbientPhotoState.value
+            if (currentPhoto != null && !startupPhotoUnavailable && (!vortexState.isActive || currentAmbient == null)) {
+                if (currentAmbient?.id == currentPhoto.id) {
                     // 漩涡奇点阶段已同步切换完氛围图；旋展收束瞬间递增 1 次信号刷新顶栏液态玻璃采样即归零静息
                     lastAmbientSwitchMsRef[0] = SystemClock.elapsedRealtime()
                     if (!MundruPerfTrace.optimizedVortex && !vortexState.isActive) {
-                        ambientSyncNonce += 1f
+                        ambientSyncNonceState.floatValue += 1f
                     }
                     return@LaunchedEffect
                 }
@@ -182,11 +197,11 @@ internal fun MainDeckStage(
                 val elapsed = if (prevSwitch > 0L) now - prevSwitch else Long.MAX_VALUE
                 lastAmbientSwitchMsRef[0] = now
                 // 慢速浏览 0ms 瞬切流光；极速连滑 (<240ms) 自动防抖 180ms，彻底杜绝 Crossfade 叠加 3~4 层全宽模糊
-                if (stableAmbientPhoto != null && DeckIdleWorkPolicy.shouldDebounceAmbientUpdate(elapsed)) {
+                if (currentAmbient != null && DeckIdleWorkPolicy.shouldDebounceAmbientUpdate(elapsed)) {
                     delay(DeckIdleWorkPolicy.RAPID_AMBIENT_DEBOUNCE_MS)
                 }
-                if (stableAmbientPhoto?.id != currentPhoto.id) {
-                    onStableAmbientPhotoChange(currentPhoto)
+                if (stableAmbientPhotoState.value?.id != currentPhoto.id) {
+                    stableAmbientPhotoState.value = currentPhoto
                     isAmbientAnimatingState.value = true
                     try {
                         ambientCrossfadeProgress.snapTo(0f)
@@ -200,17 +215,22 @@ internal fun MainDeckStage(
                 }
             }
         }
+        // Only the single, centered progress pill can use a narrower blur source.
+        val centeredProgress = selectedAlbumBucket == null && selectedMonthBucket == null &&
+            sessionState.initialBatchCount in 1..99 && LocalDensity.current.fontScale <= 1.2f
         val mainGlassCacheKey = remember(
+            centeredProgress,
             isDarkTheme,
-            ambientSyncNonce,
+            ambientSyncNonceState.floatValue,
             trashImpactTrigger,
             isLoading,
             sessionState.isBatchComplete,
             showModeSelector
         ) {
             listOf(
+                centeredProgress,
                 isDarkTheme,
-                ambientSyncNonce,
+                ambientSyncNonceState.floatValue,
                 trashImpactTrigger,
                 isLoading,
                 sessionState.isBatchComplete,
@@ -223,11 +243,21 @@ internal fun MainDeckStage(
                 !vortexState.isActive &&
                 (isAmbientAnimatingState.value || trashPullState.floatValue > 0.005f)
         }
+        val preferStaticTopStrips: () -> Boolean = {
+            DeckIdleWorkPolicy.shouldPreferStaticTopStrips(
+                isMainCovered = isMainCovered,
+                isVortexActive = vortexState.isActive,
+                isModeMenuOpen = showModeSelector,
+                isPartialAccess = isPartialAccess,
+                isTrashPullActive = isTrashPullActiveForStaticTop.value
+            )
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .liquidBackdropSource(
                     state = backdropState,
+                    centeredProgress = centeredProgress,
                     enabled = !vortexState.isActive && !isMainCovered,
                     pauseRecording = {
                         isPageTransitioning || DeckIdleWorkPolicy.shouldPauseBackdropRecording(
@@ -238,86 +268,32 @@ internal fun MainDeckStage(
                             isVortexActive = vortexState.isActive
                         )
                     },
-                    invalidationKey = mainGlassCacheKey
+                    invalidationKey = mainGlassCacheKey,
+                    topStripStatusBarHeight = WindowInsets.statusBars.asPaddingValues().calculateTopPadding(),
+                    preferStaticBlurStrips = preferStaticTopStrips
                 )
                 .background(bgColor)
         ) {
             // Blur the thumbnail in a small layer before scaling it into the stage.
-            val ambientPhoto = stableAmbientPhoto
-            if (ambientPhoto != null && !isLoading) {
-                Crossfade(
-                    targetState = ambientPhoto,
-                    animationSpec = tween(durationMillis = if (vortexState.isActive) 120 else 260),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(340.dp)
-                        .align(Alignment.TopCenter)
-                        .clipToBounds(),
-                    label = "ambient_glass_aura"
-                ) { photo ->
-                    BoxWithConstraints(
-                        modifier = Modifier.fillMaxSize().clipToBounds(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        val thumbnailWidth = with(LocalDensity.current) { 128.toDp() }
-                            .coerceAtMost(maxWidth)
-                        val thumbnailHeight = thumbnailWidth * (maxHeight / maxWidth.coerceAtLeast(1.dp))
-                        val scale = maxWidth / thumbnailWidth.coerceAtLeast(1.dp) * 1.18f
-                        val auraCacheKey = photo.uri to photo.dateModified
-                        val deckCardKey = deckCardMemoryCacheKey(photo, deckImageWidthPx)
-                        val auraRequest = remember(auraCacheKey, deckCardKey) {
-                            ImageRequest.Builder(context)
-                                .data(photo.uri)
-                                .profileImageSource("ambient")
-                                .size(128, 128)
-                                .memoryCacheKey("ambient:${photo.uri}:${photo.dateModified}")
-                                .placeholderMemoryCacheKey(deckCardKey)
-                                .build()
-                        }
-                        AsyncImage(
-                            model = auraRequest,
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            onSuccess = { state ->
-                                (state.result.drawable as? android.graphics.drawable.Animatable)?.stop()
-                                if (!MundruPerfTrace.optimizedVortex) {
-                                    ambientSyncNonce += 1f
-                                } else if (photo.id == stableAmbientPhoto?.id) {
-                                    if (vortexState.isActive) {
-                                        pendingAmbientSync = true
-                                    } else {
-                                        pendingAmbientSync = false
-                                        ambientSyncNonce += 1f
-                                    }
-                                }
-                            },
-                            modifier = Modifier
-                                .size(thumbnailWidth, thumbnailHeight)
-                                .graphicsLayer {
-                                    scaleX = scale
-                                    scaleY = scale
-                                    alpha = if (isDarkTheme) 0.50f else 0.36f
-                                    renderEffect = ambientBlurEffect
-                                }
-                        )
-                        // 底部柔和羽化融入主背景，在 86% 处即完全衰减为纯背景色，彻底杜绝任何硬边缘
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(
-                                    Brush.verticalGradient(
-                                        colorStops = arrayOf(
-                                            0.00f to bgColor.copy(alpha = if (isDarkTheme) 0.14f else 0.16f),
-                                            0.42f to bgColor.copy(alpha = if (isDarkTheme) 0.58f else 0.60f),
-                                            0.84f to bgColor,
-                                            1.00f to bgColor
-                                        )
-                                    )
-                                )
-                        )
-                    }
-                }
-            }
+            AmbientAuraLayer(
+                stableAmbientPhotoState = stableAmbientPhotoState,
+                ambientSyncNonceState = ambientSyncNonceState,
+                pendingAmbientSyncRef = pendingAmbientSyncRef,
+                backdropState = backdropState,
+                bgColor = bgColor,
+                isDarkTheme = isDarkTheme,
+                isLoading = isLoading,
+                vortexActive = vortexState.isActive,
+                isMainCovered = isMainCovered,
+                deckImageWidthPx = deckImageWidthPx,
+                ambientBlurEffect = ambientBlurEffect,
+                preferStaticTopStrips = preferStaticTopStrips,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(340.dp)
+                    .align(Alignment.TopCenter)
+                    .clipToBounds()
+            )
 
             Column(
                 modifier = Modifier
@@ -453,7 +429,7 @@ internal fun MainDeckStage(
                                     onTrashArcImpact = onTrashArcImpact,
                                     backdropState = backdropState,
                                     horizontalOnlySwipeState = horizontalOnlySwipeState,
-                                    ambientMotionSignal = { ambientCrossfadeProgress.value + ambientSyncNonce },
+                                    ambientMotionSignal = { ambientCrossfadeProgress.value + ambientSyncNonceState.floatValue },
                                     vortexBloomProgress = { vortexState.bloomProgress.value },
                                     isVortexActive = vortexState.isActive,
                                     completionCardPreview = { isTrashingLastPhoto, contentBlurModifier ->
@@ -592,6 +568,119 @@ internal fun MainDeckStage(
                         HapticFeedback.heavy(context)
                         onRequestSystemDelete(trashItems.map { Uri.parse(it.uriString) })
                     }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AmbientAuraLayer(
+    stableAmbientPhotoState: MutableState<PhotoItem?>,
+    ambientSyncNonceState: MutableFloatState,
+    pendingAmbientSyncRef: BooleanArray,
+    backdropState: com.lumina.cleaner.ui.glass.LiquidBackdropState,
+    bgColor: Color,
+    isDarkTheme: Boolean,
+    isLoading: Boolean,
+    vortexActive: Boolean,
+    isMainCovered: Boolean,
+    deckImageWidthPx: Int,
+    ambientBlurEffect: ComposeRenderEffect?,
+    preferStaticTopStrips: () -> Boolean,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val ambientPhoto = stableAmbientPhotoState.value
+    val nonce = ambientSyncNonceState.floatValue
+    val staticTopKey = remember(ambientPhoto?.id, nonce, isDarkTheme, isLoading) {
+        listOf(ambientPhoto?.id, nonce, isDarkTheme, isLoading)
+    }
+    Box(
+        modifier = modifier.liquidStaticTopBackdropSource(
+            state = backdropState,
+            backgroundColor = bgColor,
+            enabled = !vortexActive && !isMainCovered,
+            shouldRecord = preferStaticTopStrips,
+            invalidationKey = staticTopKey
+        )
+    ) {
+        if (ambientPhoto != null && !isLoading) {
+            BoxWithConstraints(
+                modifier = Modifier.fillMaxSize().clipToBounds(),
+                contentAlignment = Alignment.Center
+            ) {
+                val thumbnailWidth = with(LocalDensity.current) { 128.toDp() }
+                    .coerceAtMost(maxWidth)
+                val thumbnailHeight = thumbnailWidth * (maxHeight / maxWidth.coerceAtLeast(1.dp))
+                val scale = maxWidth / thumbnailWidth.coerceAtLeast(1.dp) * 1.18f
+                val fadeBrush = remember(bgColor, isDarkTheme) {
+                    Brush.verticalGradient(
+                        colorStops = arrayOf(
+                            0.00f to bgColor.copy(alpha = if (isDarkTheme) 0.14f else 0.16f),
+                            0.42f to bgColor.copy(alpha = if (isDarkTheme) 0.58f else 0.60f),
+                            0.84f to bgColor,
+                            1.00f to bgColor
+                        )
+                    )
+                }
+                Crossfade(
+                    targetState = ambientPhoto,
+                    animationSpec = tween(durationMillis = if (vortexActive) 120 else 260),
+                    modifier = Modifier.fillMaxSize(),
+                    label = "ambient_glass_aura"
+                ) { photo ->
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val auraCacheKey = photo.uri to photo.dateModified
+                        val deckCardKey = deckCardMemoryCacheKey(photo, deckImageWidthPx)
+                        val auraRequest = remember(auraCacheKey, deckCardKey) {
+                            ImageRequest.Builder(context)
+                                .data(photo.uri)
+                                .profileImageSource("ambient")
+                                .size(128, 128)
+                                .memoryCacheKey("ambient:${photo.uri}:${photo.dateModified}")
+                                .placeholderMemoryCacheKey(deckCardKey)
+                                .build()
+                        }
+                        AsyncImage(
+                            model = auraRequest,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            onSuccess = { state ->
+                                (state.result.drawable as? android.graphics.drawable.Animatable)?.stop()
+                                val skipStaticSync = backdropState.staticTopBlurLayer != null &&
+                                    backdropState.hasRecordedStaticTop &&
+                                    preferStaticTopStrips()
+                                if (!MundruPerfTrace.optimizedVortex) {
+                                    if (!skipStaticSync) ambientSyncNonceState.floatValue += 1f
+                                } else if (photo.id == stableAmbientPhotoState.value?.id) {
+                                    if (vortexActive) {
+                                        pendingAmbientSyncRef[0] = true
+                                    } else {
+                                        pendingAmbientSyncRef[0] = false
+                                        if (!skipStaticSync) ambientSyncNonceState.floatValue += 1f
+                                    }
+                                }
+                            },
+                            modifier = Modifier
+                                .size(thumbnailWidth, thumbnailHeight)
+                                .graphicsLayer {
+                                    scaleX = scale
+                                    scaleY = scale
+                                    alpha = if (isDarkTheme) 0.50f else 0.36f
+                                    renderEffect = ambientBlurEffect
+                                }
+                        )
+                    }
+                }
+                // 底部柔和羽化融入主背景，在 84% 处即完全衰减为纯背景色，彻底杜绝任何硬边缘
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(fadeBrush)
                 )
             }
         }

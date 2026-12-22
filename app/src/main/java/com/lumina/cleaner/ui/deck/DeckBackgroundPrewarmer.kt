@@ -1,6 +1,8 @@
 package com.lumina.cleaner.ui.deck
 
 import android.content.Context
+import android.graphics.drawable.BitmapDrawable
+import coil.request.SuccessResult
 import android.os.Build
 import android.os.SystemClock
 import androidx.compose.runtime.Composable
@@ -8,6 +10,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import coil.Coil
@@ -32,8 +35,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.conflate
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
@@ -346,35 +349,24 @@ internal fun DeckBackgroundPrewarmEffects(
         enrichmentController.startMenuPrewarm(job)
     }
 
-    // 滚动前瞻单并发预解码（按批次常驻 + snapshotFlow.conflate）：
-    // 绝不因 currentIndex 前进而中途打断正在进行的 BitmapFactory.decodeStream（彻底杜绝 InterruptedIOException 与重复解码），
-    // 每次顺滑解完当前前瞻图入显存后再自动取最新索引推进，覆盖整批第 2~15 张零卡顿。
-    val lookaheadBatchHeadId = sessionState.visibleDeck.firstOrNull()?.id
-    LaunchedEffect(lookaheadBatchHeadId, isLoading, activeScreen, deckImageWidthPx) {
-        if (isLoading || activeScreen != ActiveScreen.MAIN || lookaheadBatchHeadId == null) {
-            return@LaunchedEffect
-        }
+    // Finish the active decode, then use the latest deck even when removing
+    // a card left the index unchanged.
+    val latestSession by rememberUpdatedState(sessionState)
+    val latestVortex by rememberUpdatedState(isVortexActiveProvider)
+    // Trashing the first card changes the head ID, not the lifetime of the worker.
+    val lookaheadEnabled = sessionState.canRunLookahead(isLoading, activeScreen)
+    LaunchedEffect(lookaheadEnabled, deckImageWidthPx) {
+        if (!lookaheadEnabled) return@LaunchedEffect
         val imageLoader = Coil.imageLoader(context)
-        snapshotFlow {
-            if (isVortexActiveProvider() || sessionState.isBatchComplete) -1 else sessionState.currentIndex
-        }
-            .distinctUntilChanged()
-            .conflate()
-            .collect { idx ->
-                if (idx < 0) return@collect
-                val deck = sessionState.visibleDeck
-                val targetIndices = DeckIdleWorkPolicy.selectLookaheadIndices(
-                    deckSize = deck.size,
-                    currentIndex = idx,
-                    isCachedAt = { i ->
-                        // 仅跳过仍在占位期且正由冷启卡堆自行挂载解码的卡片，首 3 张解完后立即恢复全批前瞻预解码
-                        val mountedInStartupDeck = deck[i].id in coldStartDeckLoad?.placeholderIds.orEmpty()
-                        val key = coil.memory.MemoryCache.Key(
-                            deckCardMemoryCacheKey(deck[i], deckImageWidthPx)
-                        )
-                        mountedInStartupDeck || imageLoader.memoryCache?.get(key) != null
-                    }
-                )
+        deckLookaheadSessions({ latestSession }, { latestVortex() })
+            .collect { session ->
+                if (session == null) return@collect
+                val idx = session.currentIndex
+                val deck = session.visibleDeck
+                val targetIndices = unmountedLookaheadIndices(deck.size, idx) { i ->
+                    val key = coil.memory.MemoryCache.Key(deckCardMemoryCacheKey(deck[i], deckImageWidthPx))
+                    imageLoader.memoryCache?.get(key) != null
+                }
                 if (targetIndices.isEmpty()) return@collect
                 withContext(Dispatchers.IO) {
                     for (i in targetIndices) {
@@ -384,9 +376,10 @@ internal fun DeckBackgroundPrewarmEffects(
                             deckCardMemoryCacheKey(photo, deckImageWidthPx)
                         )
                         if (imageLoader.memoryCache?.get(key) == null) {
-                            imageLoader.execute(
+                            val result = imageLoader.execute(
                                 buildDeckCardImageRequest(context, photo, deckImageWidthPx, "deck-lookahead")
                             )
+                            prepareDeckTexture(photo, result as? SuccessResult)
                         }
                     }
                 }
@@ -430,3 +423,56 @@ internal fun DeckBackgroundPrewarmEffects(
         }
     }
 }
+
+/** Reserve the first decode slot for the opening photo before warming the rear cards. */
+internal suspend fun warmColdStartCards(
+    context: Context,
+    batch: List<PhotoItem>,
+    widthPx: Int,
+    isCurrent: () -> Boolean,
+    onFrontReady: () -> Unit
+) = coroutineScope {
+    val loader = Coil.imageLoader(context)
+    val front = batch.first()
+    withTimeoutOrNull(180L) {
+        val result = loader.execute(buildDeckCardImageRequest(context, front, widthPx, "cold-start-front"))
+        prepareDeckTexture(front, result as? SuccessResult)
+    }
+    if (isCurrent()) onFrontReady()
+    for (photo in batch.drop(1).take(2)) {
+        if (!isCurrent()) break
+        launch {
+            if (isCurrent()) {
+                val result = loader.execute(buildDeckCardImageRequest(context, photo, widthPx, "cold-start-rear"))
+                prepareDeckTexture(photo, result as? SuccessResult)
+            }
+        }
+    }
+}
+
+private fun prepareDeckTexture(photo: PhotoItem, result: SuccessResult?) {
+    if (!photo.isHdr && !photo.isLivePhoto && !photo.displayName.endsWith(".gif", ignoreCase = true)) {
+        (result?.drawable as? BitmapDrawable)?.bitmap?.prepareToDraw()
+    }
+}
+
+internal fun DeckSessionState.canRunLookahead(isLoading: Boolean, screen: ActiveScreen): Boolean =
+    !isLoading && screen == ActiveScreen.MAIN && currentPhoto != null
+
+internal fun deckLookaheadSessions(
+    current: () -> DeckSessionState,
+    vortexActive: () -> Boolean
+) = snapshotFlow {
+    current().takeUnless { it.isBatchComplete || vortexActive() }
+}.conflate()
+
+// NEXT, THIRD and FOURTH own their requests even before Coil writes the cache.
+internal fun unmountedLookaheadIndices(
+    deckSize: Int,
+    currentIndex: Int,
+    isCachedAt: (Int) -> Boolean
+) = DeckIdleWorkPolicy.selectLookaheadIndices(
+    deckSize = deckSize,
+    currentIndex = currentIndex,
+    isCachedAt = { it <= currentIndex + 3 || isCachedAt(it) }
+)

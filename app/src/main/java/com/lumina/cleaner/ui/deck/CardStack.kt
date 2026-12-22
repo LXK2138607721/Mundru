@@ -1,5 +1,9 @@
 package com.lumina.cleaner.ui.deck
 
+import com.lumina.cleaner.ui.glass.LocalDeckFrameRateController
+import android.os.Build
+import androidx.compose.ui.platform.LocalView
+import com.lumina.cleaner.BuildConfig
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -92,6 +96,8 @@ fun CardStack(
     }
 
     val context = LocalContext.current
+    val frameRate = LocalDeckFrameRateController.current
+    val latestFrameRate by rememberUpdatedState(frameRate)
     val coroutineScope = rememberCoroutineScope()
     val configuration = LocalConfiguration.current
     val density = LocalDensity.current
@@ -123,7 +129,7 @@ fun CardStack(
     val frontRestingBoundsRef = remember(currentPhoto.id) { arrayOfNulls<Rect>(1) }
 
     // 生产环境手势协同器：持有真实生命周期，管理双动画协调、照片身份守卫、无缝打断与景深连续过渡
-    val coordinator = remember { DeckGestureCoordinator(coroutineScope) }
+    val coordinator = remember(frameRate) { DeckGestureCoordinator(coroutineScope, frameRate) }
 
     // 通过 rememberUpdatedState 提供最新状态给永不重启的 pointerInput(Unit)
     val latestPhotos by rememberUpdatedState(photos)
@@ -165,7 +171,7 @@ fun CardStack(
 
     DisposableEffect(backdropState, motion, ambientMotionSignal) {
         backdropState?.bindMotionSignal {
-            val upwardY = motion.offsetY.value.let { if (it < -6f) it else 0f }
+            val upwardY = motion.currentOffsetY.let { if (it < -6f) it else 0f }
             val arcP = motion.trashArcProgress.value * 100f
             val ambientP = ambientMotionSignal?.invoke() ?: 0f
             upwardY + arcP + ambientP
@@ -246,7 +252,7 @@ fun CardStack(
                     if (coordinator.isCommittingSwipe) {
                         val oldId = coordinator.currentPhotoId
                         val oldMotion = motionController.motionPool[oldId]
-                        val oldOffsetX = oldMotion?.offsetX?.value ?: 0f
+                        val oldOffsetX = oldMotion?.currentOffsetX ?: 0f
                         val oldReturnStart = oldMotion?.returnStart
                         val oldReturnP = oldMotion?.returnProgress?.value ?: 1f
                         val flushed = coordinator.flushCommitWithTarget() ?: return@awaitEachGesture
@@ -357,6 +363,8 @@ fun CardStack(
                     var gestureCanceled = false
                     val velocityTracker = VelocityTracker()
                     isPointerPressed = true
+                    val refreshRate = latestFrameRate
+                    refreshRate?.acquireHighRefreshRate(down)
 
                     try {
                         while (true) {
@@ -409,11 +417,11 @@ fun CardStack(
                                         val hThresh = latestHThreshold
                                         val vThresh = latestVThreshold
                                         coordinator.onDragStart(
-                                            initialX = activeMotion.offsetX.value,
-                                            initialY = activeMotion.offsetY.value,
+                                            initialX = activeMotion.currentOffsetX,
+                                            initialY = activeMotion.currentOffsetY,
                                             hThreshold = hThresh,
                                             vThreshold = vThresh,
-                                            initialDepth = activeMotion.depthProgress.value
+                                            initialDepth = activeMotion.currentDepthProgress
                                         )
 
                                         val curX = coordinator.dragLogicalX
@@ -430,14 +438,16 @@ fun CardStack(
                                             hThreshold = hThresh,
                                             vThreshold = vThresh,
                                             animDepthProgress = activeMotion.depthProgress,
-                                            updateJobScope = coroutineScope
+                                            updateJobScope = coroutineScope,
+                                            directMotion = activeMotion
                                         )
                                         coordinator.updateVisualOffset(
                                             targetX = newX,
                                             targetY = newY,
                                             animOffsetX = activeMotion.offsetX,
                                             animOffsetY = activeMotion.offsetY,
-                                            updateJobScope = coroutineScope
+                                            updateJobScope = coroutineScope,
+                                            directMotion = activeMotion
                                         )
                                         motionController.setHorizontalSwipePause(
                                             coordinator = coordinator,
@@ -466,14 +476,16 @@ fun CardStack(
                                         hThreshold = hThresh,
                                         vThreshold = vThresh,
                                         animDepthProgress = activeMotion.depthProgress,
-                                        updateJobScope = coroutineScope
+                                        updateJobScope = coroutineScope,
+                                        directMotion = activeMotion
                                     )
                                     coordinator.updateVisualOffset(
                                         targetX = newX,
                                         targetY = newY,
                                         animOffsetX = activeMotion.offsetX,
                                         animOffsetY = activeMotion.offsetY,
-                                        updateJobScope = coroutineScope
+                                        updateJobScope = coroutineScope,
+                                        directMotion = activeMotion
                                     )
 
                                     val pull = DeckTrashArcModel.dragTrashPull(newX, newY, vThresh)
@@ -500,6 +512,7 @@ fun CardStack(
                             }
                         }
                     } finally {
+                        refreshRate?.releaseHighRefreshRate(down)
                         isPointerPressed = false
                         longPressJob?.cancel()
                         if (longPressed) {
@@ -527,6 +540,7 @@ fun CardStack(
                                 animOffsetY = activeMotion.offsetY,
                                 startOffsetX = dx,
                                 startOffsetY = dy,
+                                directMotion = activeMotion,
                                 onBounceComplete = {
                                     motionController.setHorizontalSwipePause(coordinator, active = false, immediate = false)
                                 }
@@ -572,11 +586,11 @@ fun CardStack(
                                     latestPhotos, activePhoto.id, ReleaseAction.COMMIT_RIGHT
                                 )
                                 // 快甩松手时若 dragVisualJob 尚未落地到 >0f，回落至逻辑位移 dx，防止 previousAlpha 跌回 0.001f 透明闪入
-                                val useLogicalStart = activeMotion.offsetX.value <= 0f && dx > 0f
+                                val useLogicalStart = activeMotion.currentOffsetX <= 0f && dx > 0f
                                 activeMotion.returnStart = DeckReturnModel.capture(
-                                    if (useLogicalStart) dx else activeMotion.offsetX.value,
-                                    if (useLogicalStart) dy else activeMotion.offsetY.value,
-                                    activeMotion.depthProgress.value,
+                                    if (useLogicalStart) dx else activeMotion.currentOffsetX,
+                                    if (useLogicalStart) dy else activeMotion.currentOffsetY,
+                                    activeMotion.currentDepthProgress,
                                     vx,
                                     vy,
                                     hThresh
@@ -585,6 +599,7 @@ fun CardStack(
                                     progress = activeMotion.returnProgress,
                                     targetPhotoId = nextTarget?.id,
                                     targetHasPrev = nextHasPrev,
+                                    directMotion = activeMotion,
                                     onCommitSuccess = {
                                         motionController.setHorizontalSwipePause(coordinator, active = false, immediate = false)
                                         latestOnSwipeRight()
@@ -603,6 +618,7 @@ fun CardStack(
                                     animOffsetY = activeMotion.offsetY,
                                     startOffsetX = dx,
                                     startOffsetY = dy,
+                                    directMotion = activeMotion,
                                     onBounceComplete = {
                                         motionController.setHorizontalSwipePause(coordinator, active = false, immediate = false)
                                     }
@@ -628,6 +644,7 @@ fun CardStack(
                                     direction = ReleaseAction.COMMIT_LEFT,
                                     targetPhotoId = nextTarget?.id,
                                     targetHasPrev = nextHasPrev,
+                                    directMotion = activeMotion,
                                     onCommitSuccess = {
                                         motionController.setHorizontalSwipePause(coordinator, active = false, immediate = false)
                                         latestOnSwipeLeft(activePhoto)
@@ -671,6 +688,7 @@ fun CardStack(
                                     durationMillis = arc.durationMillis,
                                     targetPhotoId = nextTarget?.id,
                                     targetHasPrev = nextHasPrev,
+                                    directMotion = activeMotion,
                                     onArcImpact = {
                                         HapticFeedback.heavy(context)
                                         trashPullState?.floatValue = 0f
@@ -693,6 +711,7 @@ fun CardStack(
                                     animOffsetY = activeMotion.offsetY,
                                     startOffsetX = dx,
                                     startOffsetY = dy,
+                                    directMotion = activeMotion,
                                     onBounceComplete = {
                                         motionController.setHorizontalSwipePause(coordinator, active = false, immediate = false)
                                     }
@@ -812,6 +831,23 @@ fun CardStack(
             )
         }
 
+        val depthGraph = if (Build.VERSION.SDK_INT >= 31 &&
+            (BuildConfig.DECK_CARD_GRAPH || BuildConfig.DECK_CARD_COMPARE && CardGraphTrial.enabled.value) &&
+            LocalView.current.isHardwareAccelerated
+        ) remember { DeckDepthGraph() } else null
+        val grouped = if (Build.VERSION.SDK_INT >= 31 && depthGraph != null) {
+            val rear = listOfNotNull(nextPhoto, thirdPhoto, fourthPhoto)
+            if (canGroupDepthCards(promotedRoleOffset, isVortexActive, rear)) {
+                rear.map { item ->
+                    key(item.id) {
+                        val node = remember(depthGraph) { depthGraph.Card(item.id) }
+                        DisposableEffect(node) { onDispose { node.release() } }
+                        node
+                    }
+                }
+            } else emptyList()
+        } else emptyList()
+
         for ((role, photo) in layers) key(photo.id) {
             // The same card moves between layers; its loaded painter stays alive at handoff.
             val isFront = role == DeckRole.FRONT
@@ -826,7 +862,10 @@ fun CardStack(
             val visualSlot = baseSlot - promotedRoleOffset
             val isVisualFront = visualSlot == 0
 
-            val layerModifier = Modifier.deckRoleLayerTransform(
+            val groupedCard = grouped.getOrNull(visualSlot - 1)
+            val layerModifier = if (Build.VERSION.SDK_INT >= 31 && groupedCard != null) {
+                groupedCard.capture
+            } else Modifier.deckRoleLayerTransform(
                 role = role,
                 photo = photo,
                 visualSlot = visualSlot,
@@ -847,6 +886,8 @@ fun CardStack(
             val onInteractiveDrawCallback = remember(onInteractiveDraw, photo.id) {
                 onInteractiveDraw?.let { callback -> { callback(photo.id) } }
             }
+            val isExitingLeft = motionController.exitingLeftPhotoId == photo.id
+            val isSettlingReturn = motionController.settlingReturnPhotoId == photo.id
             Box(Modifier.fillMaxWidth().zIndex(role.ordinal.toFloat()).then(layerModifier)) {
                 DeckCard(
                     photo = photo,
@@ -855,8 +896,10 @@ fun CardStack(
                     isLivePressingExternal = motionController.livePressingPhotoId == photo.id,
                     isVortexActive = isFront && isVortexActive,
                     hideRimStroke = hideVortexRims,
-                    smoothOutline = isFront && !isVortexActive,
-                    cacheMovingCard = !isVortexActive && (isFront && motion.returnStart == null && motion.trashArcStart == null),
+                    smoothOutline = (isFront || isExitingLeft || isSettlingReturn) && !isVortexActive,
+                    cacheFixedBlur = visualSlot in 2..3 && !isVortexActive && photo.canReuseDeckBitmap(),
+                    depthLayer = if (Build.VERSION.SDK_INT >= 31) groupedCard?.depth(visualSlot >= 2) else null,
+                    cacheMovingCard = !isVortexActive && ((isFront && motion.returnStart == null && motion.trashArcStart == null) || isExitingLeft),
                     deferImage = role == DeckRole.FOURTH && promotedRoleOffset == 0 && (isVortexActive || !gesturesEnabled),
                     showLoadingSurface = photo.id in startupPlaceholderIds,
                     onImageLoaded = onPhotoLoadedCallback,
@@ -908,6 +951,13 @@ fun CardStack(
                     }
                 )
             }
+        }
+        if (Build.VERSION.SDK_INT >= 31 && depthGraph != null && grouped.isNotEmpty()) {
+            Box(
+                Modifier.matchParentSize()
+                    .zIndex(DeckRole.NEXT.ordinal + 0.5f)
+                    .then(depthGraph.stack(grouped, currentPhoto.id, activeFrontMotion, motionController, vortexBloomProgress))
+            )
         }
     }
 }

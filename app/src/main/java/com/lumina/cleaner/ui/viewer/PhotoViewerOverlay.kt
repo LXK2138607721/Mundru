@@ -1,5 +1,7 @@
 package com.lumina.cleaner.ui.viewer
 
+import com.lumina.cleaner.ui.glass.withHighRefreshRate
+import com.lumina.cleaner.ui.glass.LocalDeckFrameRateController
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -156,6 +158,7 @@ fun PhotoViewerOverlay(
     sourceBounds: Rect? = null
 ) {
     val context = LocalContext.current
+    val frameRate = LocalDeckFrameRateController.current
     val view = LocalView.current
     val coroutineScope = rememberCoroutineScope()
     val viewerBackdrop = rememberLiquidBackdropState()
@@ -268,14 +271,16 @@ fun PhotoViewerOverlay(
     val effectiveAspectRatio = decodedAspectRatio ?: photo.aspectRatio
 
     LaunchedEffect(photo.id) {
-        animProgress.animateTo(
-            targetValue = 1f,
-            animationSpec = spring(
-                dampingRatio = 0.84f,
-                stiffness = 480f,
-                visibilityThreshold = 0.002f
+        frameRate.withHighRefreshRate {
+            animProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = 0.84f,
+                    stiffness = 480f,
+                    visibilityThreshold = 0.002f
+                )
             )
-        )
+        }
         if (isDismissing) return@LaunchedEffect
         isViewerSettled = true
         hudAlpha.animateTo(
@@ -393,14 +398,16 @@ fun PhotoViewerOverlay(
             if (!fromPull && requestedScale > 1.02f) {
                 animateTransform(PhotoTransform(), 180)
             }
-            animProgress.animateTo(
-                targetValue = 0f,
-                animationSpec = spring(
-                    dampingRatio = 0.88f,
-                    stiffness = 560f,
-                    visibilityThreshold = 0.005f
+            frameRate.withHighRefreshRate {
+                animProgress.animateTo(
+                    targetValue = 0f,
+                    animationSpec = spring(
+                        dampingRatio = 0.88f,
+                        stiffness = 560f,
+                        visibilityThreshold = 0.005f
+                    )
                 )
-            )
+            }
             restoreSystemBars()
             onDismiss()
         }
@@ -440,88 +447,93 @@ fun PhotoViewerOverlay(
             .pointerInput(photo.id, effectiveAspectRatio) {
                 val touchSlop = viewConfiguration.touchSlop
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
-                    var pastTouchSlop = false
-                    var pullActive = false
-                    var totalZoom = 1f
-                    var totalPan = Offset.Zero
-                    val velocityTracker = VelocityTracker()
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    frameRate?.acquireHighRefreshRate(down)
+                    try {
+                        var pastTouchSlop = false
+                        var pullActive = false
+                        var totalZoom = 1f
+                        var totalPan = Offset.Zero
+                        val velocityTracker = VelocityTracker()
 
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val changes = event.changes
-                        val pressedChanges = changes.filter { it.pressed }
-                        if (pressedChanges.isEmpty()) break
-                        if (isDismissing || showDetailSheet) break
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val changes = event.changes
+                            val pressedChanges = changes.filter { it.pressed }
+                            if (pressedChanges.isEmpty()) break
+                            if (isDismissing || showDetailSheet) break
 
-                        val multiTouch = pressedChanges.size >= 2
-                        val zoomedIn = transform.scale > 1.02f
+                            val multiTouch = pressedChanges.size >= 2
+                            val zoomedIn = transform.scale > 1.02f
 
-                        val zoomChange = event.calculateZoom()
-                        val panChange = event.calculatePan()
+                            val zoomChange = event.calculateZoom()
+                            val panChange = event.calculatePan()
 
-                        if (!pastTouchSlop) {
-                            totalZoom *= zoomChange
-                            totalPan += panChange
-                            val centroidSize = event.calculateCentroidSize(useCurrent = false)
-                            val zoomMotion = abs(1f - totalZoom) * centroidSize
-                            val panMotion = totalPan.getDistance()
-                            if (multiTouch || zoomMotion > touchSlop || panMotion > touchSlop) {
-                                pastTouchSlop = true
-                                pullActive = !multiTouch && !zoomedIn && abs(totalPan.y) >= abs(totalPan.x) * 0.8f
-                                if (pullActive) {
-                                    pullRebound?.cancel()
-                                    isPulling = true
+                            if (!pastTouchSlop) {
+                                totalZoom *= zoomChange
+                                totalPan += panChange
+                                val centroidSize = event.calculateCentroidSize(useCurrent = false)
+                                val zoomMotion = abs(1f - totalZoom) * centroidSize
+                                val panMotion = totalPan.getDistance()
+                                if (multiTouch || zoomMotion > touchSlop || panMotion > touchSlop) {
+                                    pastTouchSlop = true
+                                    pullActive = !multiTouch && !zoomedIn && abs(totalPan.y) >= abs(totalPan.x) * 0.8f
+                                    if (pullActive) {
+                                        pullRebound?.cancel()
+                                        isPulling = true
+                                    }
                                 }
                             }
-                        }
 
-                        if (pastTouchSlop) {
-                            if (multiTouch && pullActive) {
-                                pullActive = false
-                                isPulling = false
-                                pullRebound?.cancel()
-                                pullOffset = Offset.Zero
-                            }
+                            if (pastTouchSlop) {
+                                if (multiTouch && pullActive) {
+                                    pullActive = false
+                                    isPulling = false
+                                    pullRebound?.cancel()
+                                    pullOffset = Offset.Zero
+                                }
 
-                            if (pullActive) {
-                                val first = pressedChanges.first()
-                                velocityTracker.addPosition(first.uptimeMillis, first.position)
-                                pullOffset += Offset(panChange.x * 0.65f, panChange.y)
-                                changes.forEach { if (it.positionChanged()) it.consume() }
-                            } else if (multiTouch || zoomedIn) {
-                                if (zoomChange != 1f || panChange != Offset.Zero) {
-                                    transformJob?.cancel()
-                                    transformJob = null
-                                    transform = transform.transformed(
-                                        zoomChange, panChange.x, panChange.y,
-                                        viewportSize.width, viewportSize.height, effectiveAspectRatio
-                                    )
-                                    requestedScale = transform.scale
+                                if (pullActive) {
+                                    val first = pressedChanges.first()
+                                    velocityTracker.addPosition(first.uptimeMillis, first.position)
+                                    pullOffset += Offset(panChange.x * 0.65f, panChange.y)
+                                    changes.forEach { if (it.positionChanged()) it.consume() }
+                                } else if (multiTouch || zoomedIn) {
+                                    if (zoomChange != 1f || panChange != Offset.Zero) {
+                                        transformJob?.cancel()
+                                        transformJob = null
+                                        transform = transform.transformed(
+                                            zoomChange, panChange.x, panChange.y,
+                                            viewportSize.width, viewportSize.height, effectiveAspectRatio
+                                        )
+                                        requestedScale = transform.scale
+                                        changes.forEach { if (it.positionChanged()) it.consume() }
+                                    }
+                                } else {
                                     changes.forEach { if (it.positionChanged()) it.consume() }
                                 }
-                            } else {
-                                changes.forEach { if (it.positionChanged()) it.consume() }
                             }
                         }
-                    }
 
-                    if (pullActive && !isDismissing) {
-                        val velY = velocityTracker.calculateVelocity().y
-                        val dismissThreshold = (viewportSize.height * 0.14f).coerceAtLeast(140f)
-                        if (abs(pullOffset.y) > dismissThreshold || abs(velY) > 950f) {
-                            currentDismiss(true)
-                        } else {
-                            isPulling = false
-                            val start = pullOffset
-                            pullRebound = coroutineScope.launch {
-                                animate(1f, 0f, animationSpec = spring(dampingRatio = 0.70f, stiffness = 440f)) { fraction, _ ->
-                                    pullOffset = start * fraction
+                        if (pullActive && !isDismissing) {
+                            val velY = velocityTracker.calculateVelocity().y
+                            val dismissThreshold = (viewportSize.height * 0.14f).coerceAtLeast(140f)
+                            if (abs(pullOffset.y) > dismissThreshold || abs(velY) > 950f) {
+                                currentDismiss(true)
+                            } else {
+                                isPulling = false
+                                val start = pullOffset
+                                pullRebound = coroutineScope.launch {
+                                    animate(1f, 0f, animationSpec = spring(dampingRatio = 0.70f, stiffness = 440f)) { fraction, _ ->
+                                        pullOffset = start * fraction
+                                    }
                                 }
                             }
+                        } else {
+                            isPulling = false
                         }
-                    } else {
-                        isPulling = false
+                    } finally {
+                        frameRate?.releaseHighRefreshRate(down)
                     }
                 }
             }

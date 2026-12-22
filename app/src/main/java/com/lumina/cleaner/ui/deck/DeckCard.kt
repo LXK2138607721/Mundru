@@ -3,6 +3,7 @@ package com.lumina.cleaner.ui.deck
 import android.content.Context
 import android.graphics.drawable.Animatable
 import android.os.Build
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -18,15 +19,20 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -40,9 +46,11 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
@@ -53,13 +61,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.offset
 import androidx.compose.ui.unit.sp
+import coil.Coil
 import coil.compose.AsyncImage
+import coil.memory.MemoryCache
 import coil.request.ImageRequest
 import com.lumina.cleaner.core.util.profileImageSource
 import coil.size.Precision
 import coil.size.Scale
 import com.lumina.cleaner.MundruApp
 import com.lumina.cleaner.core.model.PhotoDisplayAspectCache
+import com.lumina.cleaner.BuildConfig
 import com.lumina.cleaner.core.model.PhotoItem
 import com.lumina.cleaner.core.util.HapticFeedback
 import com.lumina.cleaner.core.util.MundruPerfTrace
@@ -92,6 +103,16 @@ internal fun deckCardAspectRatio(aspectRatio: Float): Float {
 
 internal fun deckCardTargetWidthPx(screenWidthDp: Int, density: Float): Int =
     ((screenWidthDp - 48).coerceAtLeast(240) * density).roundToInt().coerceIn(360, 1280)
+
+internal val retainedDeckBlurDp = DeckDepthModel.interpolateThirdLayer(0f).blurDp
+
+internal fun PhotoItem.canReuseDeckBitmap(): Boolean =
+    width > 0 && height > 0 && !isHdr && !isLivePhoto &&
+        (displayName.endsWith(".jpg", true) || displayName.endsWith(".jpeg", true) ||
+            displayName.endsWith(".png", true))
+
+internal fun PhotoItem.needsDeckAspectCorrection(actualRatio: Float): Boolean =
+    width <= 0 || height <= 0 || abs(actualRatio - aspectRatio) / aspectRatio.coerceAtLeast(0.01f) > 0.04f
 
 internal data class DeckCardImageSpec(
     val width: Int,
@@ -142,6 +163,9 @@ internal fun buildDeckCardImageRequest(
         .memoryCacheKey(spec.cacheKey)
         .placeholderMemoryCacheKey(spec.cacheKey)
         .apply {
+            if (!photo.isLivePhoto && !photo.isHdr && !photo.displayName.endsWith(".gif", ignoreCase = true)) {
+                allowHardware(true)
+            }
             if (spec.useFastThumb) setParameter(FAST_THUMB_PARAM_KEY, spec.cacheKey, memoryCacheKey = null)
         }
         .crossfade(false)
@@ -154,27 +178,53 @@ private val MovingCardLayer = Modifier.layout { measurable, constraints ->
     val gutter = 48.dp.roundToPx()
     val layer = measurable.measure(constraints.offset(gutter * 2, gutter * 2))
     layout(layer.width - gutter * 2, layer.height - gutter * 2) { layer.place(-gutter, -gutter) }
-}.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }.padding(48.dp)
+}.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+    .then(
+        if (BuildConfig.TRACE_DECK_RENDERING) {
+            Modifier.drawWithContent {
+                MundruPerfTrace.deckRenderSection("card-cache-record", size.width, size.height) { drawContent() }
+            }
+        } else Modifier
+    )
+    .padding(48.dp)
 
 /** 先在照片本地坐标中生成透明边缘，再对整个轮廓旋转、缩放和平移。 */
-private val SmoothPhotoOutline = Modifier
-    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+private val SmoothPhotoOutlineMask = Modifier
     .drawWithCache {
         // 一个透明纹素加一小段覆盖过渡。使用物理像素，不随屏幕密度加宽。
         val inset = minOf(1.25f, size.minDimension / 2f)
-        val outside = Path().apply {
-            fillType = PathFillType.EvenOdd
-            addRect(Rect(-1f, -1f, size.width + 1f, size.height + 1f))
-            addRoundRect(
-                RoundRect(
-                    Rect(inset, inset, size.width - inset, size.height - inset),
-                    CornerRadius((PhotoCornerRadius.toPx() - inset).coerceAtLeast(0f))
+        val innerRadiusPx = (PhotoCornerRadius.toPx() - inset).coerceAtLeast(0f)
+        if (Build.VERSION.SDK_INT >= 29) {
+            val outerRectF = android.graphics.RectF(-1f, -1f, size.width + 1f, size.height + 1f)
+            val innerRectF = android.graphics.RectF(inset, inset, size.width - inset, size.height - inset)
+            val clearPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                blendMode = android.graphics.BlendMode.CLEAR
+            }
+            onDrawWithContent {
+                drawContent()
+                MundruPerfTrace.deckRenderSection("card-outline-mask", size.width, size.height) {
+                    drawContext.canvas.nativeCanvas.drawDoubleRoundRect(
+                        outerRectF, 0f, 0f, innerRectF, innerRadiusPx, innerRadiusPx, clearPaint
+                    )
+                }
+            }
+        } else {
+            val outside = Path().apply {
+                fillType = PathFillType.EvenOdd
+                addRect(Rect(-1f, -1f, size.width + 1f, size.height + 1f))
+                addRoundRect(
+                    RoundRect(
+                        Rect(inset, inset, size.width - inset, size.height - inset),
+                        CornerRadius(innerRadiusPx)
+                    )
                 )
-            )
-        }
-        onDrawWithContent {
-            drawContent()
-            drawPath(outside, Color.Black, blendMode = BlendMode.Clear)
+            }
+            onDrawWithContent {
+                drawContent()
+                MundruPerfTrace.deckRenderSection("card-outline-mask", size.width, size.height) {
+                    drawPath(outside, Color.Black, blendMode = BlendMode.Clear)
+                }
+            }
         }
     }
 
@@ -196,6 +246,8 @@ fun DeckCard(
     trashGlowAlpha: () -> Float = { 0f },
     smoothOutline: Boolean = false,
     cacheMovingCard: Boolean = false,
+    cacheFixedBlur: Boolean = false,
+    depthLayer: Modifier? = null,
     deferImage: Boolean = false,
     showFileSize: Boolean = false,
     isFront: Boolean = enableGestures,
@@ -207,6 +259,10 @@ fun DeckCard(
     onInteractiveDraw: (() -> Unit)? = null
 ) {
     val interactiveDraw by rememberUpdatedState(onInteractiveDraw)
+    val latestTrashGlow by rememberUpdatedState(trashGlowAlpha)
+    val resolvedTrashGlow = remember {
+        derivedStateOf(structuralEqualityPolicy()) { latestTrashGlow().coerceIn(0f, 1f) }
+    }
     val context = LocalContext.current
     val density = LocalDensity.current
     val configuration = LocalConfiguration.current
@@ -270,9 +326,19 @@ fun DeckCard(
     val isGif = photo.displayName.endsWith(".gif", ignoreCase = true)
     val hasGlassBadges = isFront && (photo.isHdr || photo.isLivePhoto || isGif)
     val enableBadgeBackdrop = hasGlassBadges && !isVortexActive
-    val reuseMovingLayer = cacheMovingCard && !photo.isLivePhoto && !photo.isHdr && !animatedFace && !hasGlassBadges
+    val reuseMovingLayer = cacheMovingCard && !photo.isLivePhoto && !photo.isHdr && !isGif && !animatedFace && !hasGlassBadges
     // HDR 照片切入 FRONT 时跳过 Offscreen 轮廓层，避免 Gainmap 降格导致的亮暗闪变
     val applySmoothOutline = smoothOutline && !photo.isHdr
+
+    val readyBitmap = remember(context, photo, cardCacheKey, deferImage) {
+        if (deferImage || !photo.canReuseDeckBitmap()) null else {
+            Coil.imageLoader(context).memoryCache?.get(MemoryCache.Key(cardCacheKey))
+                ?.bitmap?.takeUnless {
+                    photo.needsDeckAspectCorrection(it.width.toFloat() / it.height)
+                }
+        }
+    }
+    val ready = remember(readyBitmap) { readyBitmap?.asImageBitmap() }
 
     // 点击播放单次标志
     var badgeImageReady by remember(photo.id, cardImageRequest) { mutableStateOf(false) }
@@ -325,43 +391,59 @@ fun DeckCard(
     val cardBackdrop = if (hasGlassBadges) rememberLiquidBackdropState() else null
     val activeBadgeBackdrop = if (enableBadgeBackdrop) cardBackdrop else null
 
-    Surface(
-        shape = PhotoShape,
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        // The outer shadow supplies elevation. Surface clips the photo once in local coordinates.
-        modifier = modifier
-            .fillMaxWidth()
-            .aspectRatio(cardAspectRatio)
-            .then(if (reuseMovingLayer && !applySmoothOutline) MovingCardLayer else Modifier)
+    val cardFrameModifier = modifier
+        .fillMaxWidth()
+        .aspectRatio(cardAspectRatio)
+        .then(if (reuseMovingLayer) MovingCardLayer else Modifier)
+        .then(
+            if (MundruPerfTrace.skipVortexCardShadow) {
+                Modifier.graphicsLayer {
+                    shadowElevation = if (hideRimStroke()) 0f else 20.dp.toPx()
+                    shape = PhotoShape
+                    clip = false
+                    ambientShadowColor = Color.Black.copy(alpha = 0.06f)
+                    spotShadowColor = Color.Black.copy(alpha = 0.10f)
+                }
+            } else {
+                Modifier.shadow(
+                    elevation = 20.dp,
+                    shape = PhotoShape,
+                    clip = false,
+                    ambientColor = Color.Black.copy(alpha = 0.06f),
+                    spotColor = Color.Black.copy(alpha = 0.10f)
+                )
+            }
+        )
+        .then(
+            if (!applySmoothOutline) Modifier
+            else if (reuseMovingLayer) SmoothPhotoOutlineMask
+            else Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                .then(SmoothPhotoOutlineMask)
+        )
+        .then(gestureModifier)
+
+    val cardInnerContent: @Composable () -> Unit = {
+        // Third and fourth cards share a fixed local blur. Keep their geometry,
+        // opacity, rounded clip and elevation outside the retained pixels.
+        val depth = depthLayer ?: Modifier
             .then(
-                if (MundruPerfTrace.skipVortexCardShadow) {
-                    Modifier.graphicsLayer {
-                        shadowElevation = if (hideRimStroke()) 0f else 20.dp.toPx()
-                        shape = PhotoShape
-                        clip = false
-                        ambientShadowColor = Color.Black.copy(alpha = 0.06f)
-                        spotShadowColor = Color.Black.copy(alpha = 0.10f)
+                if (cacheFixedBlur && blurCache != null) {
+                    Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                } else Modifier
+            )
+            .graphicsLayer {
+                // The fourth slot is invisible before its reveal. Keep its filter
+                // attached through the reveal and promotion to the third slot.
+                val blurDp = if (cacheFixedBlur) retainedDeckBlurDp else depthBlurRadiusDp()
+                val px = with(density) { blurDp.dp.toPx() }
+                val blurEffect = if (blurDp > 0.5f && px > 1f) {
+                    MundruPerfTrace.deckRenderSection("card-depth-effect", size.width, size.height) {
+                        blurCache?.at(px).also { renderEffect = it }
                     }
                 } else {
-                    Modifier.shadow(
-                        elevation = 20.dp,
-                        shape = PhotoShape,
-                        clip = false,
-                        ambientColor = Color.Black.copy(alpha = 0.06f),
-                        spotColor = Color.Black.copy(alpha = 0.10f)
-                    )
+                    renderEffect = null
+                    null
                 }
-            )
-            .then(if (applySmoothOutline) SmoothPhotoOutline else Modifier)
-            .then(gestureModifier)
-    ) {
-        val contentBoxModifier = Modifier
-            .fillMaxSize()
-            .graphicsLayer {
-                val blurDp = depthBlurRadiusDp()
-                val px = with(density) { blurDp.dp.toPx() }
-                val blurEffect = if (blurDp > 0.5f && px > 1f) blurCache?.at(px) else null
-                renderEffect = blurEffect
                 // 漩涡期间 2/3 号卡内容与模糊半径恒定，临时缓存模糊后的硬件图层避免每帧重跑双通道高斯模糊；落定即还原 Auto 零静息占用
                 compositingStrategy = if (blurEffect != null && hideRimStroke()) {
                     CompositingStrategy.Offscreen
@@ -369,6 +451,8 @@ fun DeckCard(
                     CompositingStrategy.Auto
                 }
             }
+        val contentBoxModifier = Modifier.fillMaxSize()
+            .then(depth)
             .drawWithCache {
                 val w = size.width.coerceAtLeast(1f)
                 val h = size.height.coerceAtLeast(1f)
@@ -412,7 +496,7 @@ fun DeckCard(
                     interactiveDraw?.let { if (badgeImageReady) it() }
                     // 上滑回收蓄力期：Draw-Phase 零重组零分配绘制精致朱红光学高光边与顶部柔和晕染；
                     // 常态下以单层半透微光斜角玻璃相框包边（深浅照片皆立体通透，绝无双圈感）
-                    val glow = trashGlowAlpha().coerceIn(0f, 1f)
+                    val glow = resolvedTrashGlow.value
                     val glassAlpha = (1f - glow * 1.15f).coerceIn(0f, 1f)
                     if (!hideRimStroke() && glassAlpha > 0.01f) {
                         drawRoundRect(
@@ -468,7 +552,20 @@ fun DeckCard(
                         } else Modifier
                     )
             ) {
-                if (!deferImage) {
+                // A prewarmed static photo already has its final pixels. Keep Coil's
+                // drawable path for animations, badge sources and aspect repairs.
+                if (ready != null) {
+                    Image(
+                        bitmap = ready,
+                        contentDescription = photo.displayName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    LaunchedEffect(ready) {
+                        if (!badgeImageReady) badgeImageReady = true
+                        onImageLoaded?.invoke(true)
+                    }
+                } else if (!deferImage) {
                     AsyncImage(
                         model = cardImageRequest,
                         onSuccess = { state ->
@@ -488,10 +585,7 @@ fun DeckCard(
                             val dh = drawable.intrinsicHeight
                             if (dw > 0 && dh > 0) {
                                 val actualRatio = dw.toFloat() / dh.toFloat()
-                                val expectedRatio = photo.aspectRatio
-                                val needsCorrection = photo.width <= 0 || photo.height <= 0 ||
-                                    abs(actualRatio - expectedRatio) / expectedRatio.coerceAtLeast(0.01f) > 0.04f
-                                if (needsCorrection) {
+                                if (photo.needsDeckAspectCorrection(actualRatio)) {
                                     PhotoDisplayAspectCache.put(photo.id, actualRatio)
                                     if (decodedAspectRatio == null || abs(decodedAspectRatio!! - actualRatio) > 0.01f) {
                                         decodedAspectRatio = actualRatio
@@ -696,5 +790,13 @@ fun DeckCard(
                 )
             }
         }
+    }
+
+    Surface(
+        shape = PhotoShape,
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = cardFrameModifier
+    ) {
+        cardInnerContent()
     }
 }

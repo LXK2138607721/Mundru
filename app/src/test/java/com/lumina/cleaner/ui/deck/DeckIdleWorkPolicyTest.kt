@@ -214,4 +214,62 @@ class DeckIdleWorkPolicyTest {
             )
         )
     }
+
+    @Test
+    fun `static top strips stay preferred across page transitions unless main is covered or dynamic overlay active`() {
+        assertTrue(
+            DeckIdleWorkPolicy.shouldPreferStaticTopStrips(
+                isMainCovered = false,
+                isVortexActive = false,
+                isModeMenuOpen = false,
+                isPartialAccess = false,
+                isTrashPullActive = false
+            )
+        )
+        assertFalse(
+            DeckIdleWorkPolicy.shouldPreferStaticTopStrips(
+                isMainCovered = true,
+                isVortexActive = false,
+                isModeMenuOpen = false,
+                isPartialAccess = false,
+                isTrashPullActive = false
+            )
+        )
+        assertFalse(
+            DeckIdleWorkPolicy.shouldPreferStaticTopStrips(
+                isMainCovered = false,
+                isVortexActive = true,
+                isModeMenuOpen = false,
+                isPartialAccess = false,
+                isTrashPullActive = false
+            )
+        )
+        assertFalse(
+            DeckIdleWorkPolicy.shouldPreferStaticTopStrips(
+                isMainCovered = false,
+                isVortexActive = false,
+                isModeMenuOpen = true,
+                isPartialAccess = false,
+                isTrashPullActive = false
+            )
+        )
+        assertFalse(
+            DeckIdleWorkPolicy.shouldPreferStaticTopStrips(
+                isMainCovered = false,
+                isVortexActive = false,
+                isModeMenuOpen = false,
+                isPartialAccess = true,
+                isTrashPullActive = false
+            )
+        )
+        assertFalse(
+            DeckIdleWorkPolicy.shouldPreferStaticTopStrips(
+                isMainCovered = false,
+                isVortexActive = false,
+                isModeMenuOpen = false,
+                isPartialAccess = false,
+                isTrashPullActive = true
+            )
+        )
+    }
 }

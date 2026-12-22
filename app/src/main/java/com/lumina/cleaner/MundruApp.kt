@@ -1,8 +1,10 @@
 package com.lumina.cleaner
 
+import android.Manifest
 import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
 import coil.Coil
@@ -16,7 +18,13 @@ import com.lumina.cleaner.core.database.MundruDatabase
 import com.lumina.cleaner.core.database.PhotoWriteQueue
 import com.lumina.cleaner.core.database.ReviewWriteCoalescer
 import com.lumina.cleaner.core.util.MundruPerfTrace
+import com.lumina.cleaner.core.model.SamplingMode
+import com.lumina.cleaner.domain.album.ColdStartPrefetcher
+import com.lumina.cleaner.domain.album.loadCachedColdStartBatch
+import com.lumina.cleaner.domain.sampling.SamplingEngine
 import com.lumina.cleaner.ui.deck.DeckFastThumbCache
+import com.lumina.cleaner.ui.deck.deckCardTargetWidthPx
+import com.lumina.cleaner.ui.deck.warmColdStartCards
 import com.lumina.cleaner.ui.glass.DevicePerformanceClassifier
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -24,6 +32,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Mundru 应用程序主入口 (Application)
@@ -54,7 +63,9 @@ class MundruApp : Application(), ImageLoaderFactory {
                 .build()
         )
     }
-    internal val libraryDeletionGeneration = java.util.concurrent.atomic.AtomicInteger()
+    internal val libraryDeletionGeneration = AtomicInteger()
+    internal val photoMutationEpoch = AtomicInteger()
+    internal val coldStartPrefetcher = ColdStartPrefetcher(appWriteScope, photoMutationEpoch)
     internal val photoWrites = PhotoWriteQueue(appWriteScope)
     internal val reviewCoalescer: ReviewWriteCoalescer by lazy {
         val dao = MundruDatabase.getInstance(this).photoDao()
@@ -69,10 +80,33 @@ class MundruApp : Application(), ImageLoaderFactory {
         super.onCreate()
         // 双重确保全局 ImageLoader 立即挂载并支持 GIF 动图解析播放
         Coil.setImageLoader(this)
+        val readPermission = if (Build.VERSION.SDK_INT >= 33) {
+            Manifest.permission.READ_MEDIA_IMAGES
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        if (checkSelfPermission(readPermission) == PackageManager.PERMISSION_GRANTED) {
+            val prefs = getSharedPreferences("mundru_prefs", MODE_PRIVATE)
+            val widthPx = deckCardTargetWidthPx(resources.configuration.screenWidthDp, resources.displayMetrics.density)
+            coldStartPrefetcher.start(
+                hasCompletedOnboarding = prefs.getBoolean("has_completed_onboarding", false),
+                mode = SamplingMode.RANDOM_WALK,
+                batchSize = prefs.getInt("batch_size", 15),
+                widthPx = widthPx
+            ) { mode, size, width, isCurrent, publish ->
+                val load = loadCachedColdStartBatch(
+                    this, MundruDatabase.getInstance(this).photoDao(), SamplingEngine(), mode, size
+                )
+                if (load != null && isCurrent()) {
+                    warmColdStartCards(this, load.result.batch, width, isCurrent) { publish(load) }
+                }
+            }
+        }
         DevicePerformanceClassifier.initialize(this, appWriteScope)
     }
 
-    /** Coil 强引用内存缓存限定为 32–56 MB，弱引用缓存关闭。 */
+    /** Cap strong references at 32–56 MiB. On hardware-rendered decks,
+     * reuse evicted previews while the bitmap is still alive. */
     override fun newImageLoader(): ImageLoader {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memClassMb = (am?.memoryClass ?: 256).coerceAtLeast(128)
@@ -87,7 +121,7 @@ class MundruApp : Application(), ImageLoaderFactory {
                     MemoryCache.Builder(this)
                         .maxSizeBytes(maxCacheBytes)
                         .strongReferencesEnabled(true)
-                        .weakReferencesEnabled(false)
+                        .weakReferencesEnabled(Build.VERSION.SDK_INT >= 31 && am?.isLowRamDevice == false)
                 )
             }
             .bitmapFactoryMaxParallelism(2)

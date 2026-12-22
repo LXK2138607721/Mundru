@@ -108,6 +108,16 @@ internal object MundruPerfTrace {
         }
     }
 
+    inline fun <T> deckRenderSection(name: String, width: Float, height: Float, block: () -> T): T {
+        if (!BuildConfig.TRACE_DECK_RENDERING || Build.VERSION.SDK_INT < 29 || !Trace.isEnabled()) return block()
+        Trace.beginSection("Mundru:$name:${width.toInt()}x${height.toInt()}")
+        return try {
+            block()
+        } finally {
+            Trace.endSection()
+        }
+    }
+
     suspend inline fun <T> asyncSection(name: String, block: () -> T): T {
         if (!BuildConfig.PERFORMANCE_PROFILE) return block()
         val cookie = beginAsync(name)

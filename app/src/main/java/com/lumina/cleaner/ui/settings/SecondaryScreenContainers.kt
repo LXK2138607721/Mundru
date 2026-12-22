@@ -1,14 +1,20 @@
 package com.lumina.cleaner.ui.settings
 
+import com.lumina.cleaner.ui.glass.LocalDeckFrameRateController
+import androidx.compose.runtime.DisposableEffect
 import android.content.ContentResolver
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -22,9 +28,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -34,6 +45,7 @@ import com.lumina.cleaner.core.model.PhotoItem
 import com.lumina.cleaner.domain.album.ActiveLibraryCountCache
 import com.lumina.cleaner.domain.album.SettingsVisibleIdsState
 import com.lumina.cleaner.domain.album.visibleImageIds
+import com.lumina.cleaner.ui.onboarding.OnboardingScreen
 import com.lumina.cleaner.ui.theme.AppThemeMode
 import com.lumina.cleaner.ui.trash.RecycleBinScreen
 import kotlinx.coroutines.delay
@@ -100,6 +112,14 @@ internal fun rememberSecondaryNavigationState(activeScreen: ActiveScreen): Secon
     val isPageTransitioningState = remember {
         derivedStateOf { isSettingsTransitioningState.value || isBinTransitioningState.value }
     }
+    val frameRate = LocalDeckFrameRateController.current
+    if (isPageTransitioningState.value) {
+        DisposableEffect(frameRate) {
+            val token = Any()
+            frameRate?.acquireHighRefreshRate(token)
+            onDispose { frameRate?.releaseHighRefreshRate(token) }
+        }
+    }
     val isMainCoveredState = remember {
         derivedStateOf { settingsSlideState.value >= 0.999f || binSlideState.value >= 0.999f }
     }
@@ -147,7 +167,8 @@ internal fun SettingsSlideContainer(
     currentThemeMode: AppThemeMode,
     onThemeModeChange: (AppThemeMode) -> Unit,
     onShowTutorial: () -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    tutorialSlideProgress: () -> Float = { 0f }
 ) {
     if (!navState.settingsMounted) return
     val isSettingsActive = activeScreen == ActiveScreen.SETTINGS
@@ -182,7 +203,8 @@ internal fun SettingsSlideContainer(
             .fillMaxSize()
             .graphicsLayer {
                 val p = navState.settingsSlideState.value
-                translationX = -size.width * (1f - p)
+                val tutorialP = tutorialSlideProgress()
+                translationX = -size.width * (1f - p) - size.width * 0.22f * tutorialP
                 alpha = if (p > 0.001f) 1f else 0f
                 clip = true
             }
@@ -272,5 +294,134 @@ internal fun RecycleBinSlideContainer(
             isTransitioning = navState.isBinTransitioning,
             canDirectDelete = canDirectDelete
         )
+    }
+}
+
+/**
+ * 与设置页/回收站同源的缓动曲线，驱动重温手势指南的右滑进场与退场动画。
+ */
+@Composable
+internal fun rememberTutorialSlideProgress(visible: Boolean): State<Float> {
+    val navEase = remember { CubicBezierEasing(0.22f, 1f, 0.36f, 1f) }
+    return animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = tween(
+            durationMillis = if (visible) 290 else 260,
+            easing = navEase
+        ),
+        label = "tutorial_slide"
+    )
+}
+
+/**
+ * 设置页「手势指南」平滑视差右滑浮层容器：
+ * - 进退场纯 GPU translationX / alpha，零布局重组；
+ * - 过渡期间自动申请高刷并在落定后释放，保持静置 0 帧；
+ * - 退场期间屏蔽语义并拦截点击，杜绝连点穿透。
+ */
+@Composable
+internal fun TutorialSlideOverlay(
+    visible: Boolean,
+    progressState: State<Float>,
+    onDismiss: () -> Unit
+) {
+    val mounted by remember(visible) {
+        derivedStateOf { visible || progressState.value > 0.001f }
+    }
+    if (!mounted) return
+
+    val isTransitioning by remember {
+        derivedStateOf { progressState.value in 0.001f..0.999f }
+    }
+    val frameRate = LocalDeckFrameRateController.current
+    if (isTransitioning) {
+        DisposableEffect(frameRate) {
+            val token = Any()
+            frameRate?.acquireHighRefreshRate(token)
+            onDispose { frameRate?.releaseHighRefreshRate(token) }
+        }
+    }
+
+    BackHandler(enabled = visible) {
+        onDismiss()
+    }
+
+    val edgeShadowBrush = remember {
+        Brush.horizontalGradient(
+            colors = listOf(
+                Color.Transparent,
+                Color.Black.copy(alpha = 0.08f),
+                Color.Black.copy(alpha = 0.16f)
+            )
+        )
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        // 同步压暗幕布（Draw-Phase 零重组）
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .drawBehind {
+                    val p = progressState.value.coerceIn(0f, 1f)
+                    if (p > 0.001f) {
+                        drawRect(Color.Black.copy(alpha = 0.14f * p))
+                    }
+                }
+        )
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    val p = progressState.value
+                    translationX = size.width * (1f - p)
+                    alpha = if (p > 0.001f) 1f else 0f
+                    clip = true
+                }
+                .then(
+                    if (visible) {
+                        Modifier.clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {}
+                        )
+                    } else {
+                        Modifier.clearAndSetSemantics { }
+                    }
+                )
+        ) {
+            OnboardingScreen(
+                hasPermission = true,
+                isReplayMode = true,
+                onComplete = onDismiss
+            )
+
+            // 左边缘柔和滑动投影带，仅在滑动中段可见，起止完全隐去
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .fillMaxHeight()
+                    .width(18.dp)
+                    .graphicsLayer {
+                        val p = progressState.value.coerceIn(0f, 1f)
+                        translationX = -size.width
+                        alpha = (p * (1f - p) * 4f).coerceIn(0f, 1f)
+                    }
+                    .background(edgeShadowBrush)
+            )
+
+            // 退场期间覆盖透明点击拦截层，杜绝 260ms 退场内二次误触
+            if (!visible) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {}
+                        )
+                )
+            }
+        }
     }
 }

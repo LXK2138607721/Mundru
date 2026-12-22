@@ -11,6 +11,7 @@ import androidx.compose.runtime.MutableFloatState
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -30,6 +31,17 @@ internal class DeckCardMotionState(val photoId: Long) {
     val offsetX = Animatable(0f)
     val offsetY = Animatable(0f)
     val depthProgress = Animatable(0f)
+    internal val directOffsetX = mutableFloatStateOf(0f)
+    internal val directOffsetY = mutableFloatStateOf(0f)
+    internal val directDepthProgress = mutableFloatStateOf(0f)
+    internal var useDirectOffset by mutableStateOf(false)
+    internal var useDirectDepth by mutableStateOf(false)
+    val currentOffsetX: Float
+        get() = if (useDirectOffset) directOffsetX.floatValue else offsetX.value
+    val currentOffsetY: Float
+        get() = if (useDirectOffset) directOffsetY.floatValue else offsetY.value
+    val currentDepthProgress: Float
+        get() = if (useDirectDepth) directDepthProgress.floatValue else depthProgress.value
     val returnProgress = Animatable(0f)
     val trashArcProgress = Animatable(0f)
     var returnStart by mutableStateOf<DeckReturnStart?>(null)

@@ -1,5 +1,6 @@
 package com.lumina.cleaner.ui.deck
 
+import com.lumina.cleaner.ui.glass.DeckFrameRateController
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -7,6 +8,7 @@ import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
@@ -43,8 +45,9 @@ data class CommitHandoffResult(
  * 5. 【双动画结构化并发终验】（解决 R3/F3/H2）：
  *    提交飞出时支持双动画规格或不同物理沉降时间，并发等待位移动画与景深动画均到达终点，保证回调幂等且仅触发一次。
  */
-class DeckGestureCoordinator(
-    private val scope: CoroutineScope
+internal class DeckGestureCoordinator(
+    private val scope: CoroutineScope,
+    private val frameRate: DeckFrameRateController? = null
 ) {
     // 当前绑定的照片身份
     var currentPhotoId: Long = -1L
@@ -297,7 +300,8 @@ class DeckGestureCoordinator(
         hThreshold: Float,
         vThreshold: Float,
         animDepthProgress: Animatable<Float, *>,
-        updateJobScope: CoroutineScope = scope
+        updateJobScope: CoroutineScope = scope,
+        directMotion: DeckCardMotionState? = null
     ) {
         if (isCommittingSwipe) return
 
@@ -315,7 +319,7 @@ class DeckGestureCoordinator(
         lastDragIntent = currentIntent
         pendingTargetDepthP = targetDepthP
 
-        val currentP = animDepthProgress.value
+        val currentP = directMotion?.currentDepthProgress ?: animDepthProgress.value
         val diff = abs(targetDepthP - currentP)
 
         val isTransitionActive = depthTransitionJob != null && depthTransitionJob!!.isActive
@@ -340,9 +344,14 @@ class DeckGestureCoordinator(
             hasUnsettledDepth = false
             dragDepthJob?.cancel()
             dragDepthJob = null
+            val handoffFromDirect = directMotion != null && directMotion.useDirectDepth
             // 意图切换、反向、大幅更新或接管未消化落差：立即取消旧动画，从当前进度平滑重定向至最新目标
             depthTransitionJob?.cancel()
-            depthTransitionJob = updateJobScope.launch {
+            depthTransitionJob = updateJobScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                if (handoffFromDirect) {
+                    animDepthProgress.snapTo(currentP)
+                    directMotion!!.useDirectDepth = false
+                }
                 animatingTargetDepthP = targetDepthP
                 while (isActive) {
                     val target = pendingTargetDepthP
@@ -362,15 +371,22 @@ class DeckGestureCoordinator(
             }
         } else {
             // 若当前无活跃过渡动画，1:1 直接跟手
-            if (!isTransitionActive && (targetDepthP != currentP || dragDepthJob?.isActive == true)) {
-                if (dragDepthJob?.isActive != true) {
-                    val capturedPhotoId = currentPhotoId
-                    val capturedEpoch = gestureEpoch
-                    dragDepthJob = updateJobScope.launch {
-                        while (isDragging && currentPhotoId == capturedPhotoId && gestureEpoch == capturedEpoch) {
-                            val target = pendingTargetDepthP
-                            animDepthProgress.snapTo(target)
-                            if (target == pendingTargetDepthP) break
+            if (!isTransitionActive) {
+                if (directMotion != null) {
+                    dragDepthJob?.cancel()
+                    dragDepthJob = null
+                    directMotion.directDepthProgress.floatValue = targetDepthP
+                    if (!directMotion.useDirectDepth) directMotion.useDirectDepth = true
+                } else if (targetDepthP != currentP || dragDepthJob?.isActive == true) {
+                    if (dragDepthJob?.isActive != true) {
+                        val capturedPhotoId = currentPhotoId
+                        val capturedEpoch = gestureEpoch
+                        dragDepthJob = updateJobScope.launch {
+                            while (isDragging && currentPhotoId == capturedPhotoId && gestureEpoch == capturedEpoch) {
+                                val target = pendingTargetDepthP
+                                animDepthProgress.snapTo(target)
+                                if (target == pendingTargetDepthP) break
+                            }
                         }
                     }
                 }
@@ -387,11 +403,20 @@ class DeckGestureCoordinator(
         targetY: Float,
         animOffsetX: Animatable<Float, *>,
         animOffsetY: Animatable<Float, *>,
-        updateJobScope: CoroutineScope = scope
+        updateJobScope: CoroutineScope = scope,
+        directMotion: DeckCardMotionState? = null
     ) {
         if (isCommittingSwipe || !isDragging) return
         targetOffsetX = targetX
         targetOffsetY = targetY
+        if (directMotion != null) {
+            dragVisualJob?.cancel()
+            dragVisualJob = null
+            directMotion.directOffsetX.floatValue = targetX
+            directMotion.directOffsetY.floatValue = targetY
+            if (!directMotion.useDirectOffset) directMotion.useDirectOffset = true
+            return
+        }
         if (animOffsetX.value == targetX && animOffsetY.value == targetY) {
             dragVisualJob?.cancel()
             dragVisualJob = null
@@ -546,6 +571,7 @@ class DeckGestureCoordinator(
         direction: ReleaseAction = ReleaseAction.COMMIT_LEFT,
         targetPhotoId: Long? = null,
         targetHasPrev: Boolean = false,
+        directMotion: DeckCardMotionState? = null,
         onCommitSuccess: () -> Unit
     ) {
         if (isCommittingSwipe) return
@@ -557,10 +583,23 @@ class DeckGestureCoordinator(
             onCommitSuccess = onCommitSuccess
         )
 
+        val handoffDirectOffset = directMotion != null && directMotion.useDirectOffset
+        val handoffDirectDepth = directMotion != null && directMotion.useDirectDepth
+        val startY = directMotion?.currentOffsetY ?: 0f
+        val startDepth = directMotion?.currentDepthProgress ?: animDepthProgress.value
+
         activeSwipeJob = scope.launch {
             try {
                 // 确保动画从逻辑位移处连续起飞，并继承真实甩出初速度
                 animOffset.snapTo(startOffset)
+                if (handoffDirectOffset) {
+                    directMotion!!.offsetY.snapTo(startY)
+                    directMotion.useDirectOffset = false
+                }
+                if (handoffDirectDepth) {
+                    animDepthProgress.snapTo(startDepth)
+                    directMotion!!.useDirectDepth = false
+                }
                 coroutineScope {
                     launch { animDepthProgress.animateTo(targetDepthP, depthSpring) }
                     launch {
@@ -573,7 +612,7 @@ class DeckGestureCoordinator(
                 }
                 finishCommitIfCurrent(capturedPhotoId, capturedEpoch)
             } catch (_: CancellationException) {}
-        }
+        }.also { frameRate?.track(it) }
     }
 
     /**
@@ -589,6 +628,7 @@ class DeckGestureCoordinator(
         durationMillis: Int,
         targetPhotoId: Long? = null,
         targetHasPrev: Boolean = false,
+        directMotion: DeckCardMotionState? = null,
         onArcImpact: () -> Unit,
         onCommitSuccess: () -> Unit
     ) {
@@ -601,8 +641,18 @@ class DeckGestureCoordinator(
             onCommitSuccess = onCommitSuccess
         )
 
+        val handoffDirectDepth = directMotion != null && directMotion.useDirectDepth
+        val startDepth = directMotion?.currentDepthProgress ?: animDepthProgress.value
+
         activeSwipeJob = scope.launch {
             try {
+                if (handoffDirectDepth) {
+                    animDepthProgress.snapTo(startDepth)
+                    directMotion!!.useDirectDepth = false
+                }
+                if (directMotion != null && directMotion.useDirectOffset) {
+                    directMotion.useDirectOffset = false
+                }
                 arcProgress.snapTo(0f)
                 coroutineScope {
                     launch { animDepthProgress.animateTo(1f, depthSpring) }
@@ -620,7 +670,7 @@ class DeckGestureCoordinator(
                 }
                 finishCommitIfCurrent(capturedPhotoId, capturedEpoch)
             } catch (_: CancellationException) {}
-        }
+        }.also { frameRate?.track(it) }
     }
 
     /** 右滑回看共用一条时间轴；所有图层就位后才撤回索引。 */
@@ -628,6 +678,7 @@ class DeckGestureCoordinator(
         progress: Animatable<Float, *>,
         targetPhotoId: Long? = null,
         targetHasPrev: Boolean = false,
+        directMotion: DeckCardMotionState? = null,
         onCommitSuccess: () -> Unit
     ) {
         if (isCommittingSwipe) return
@@ -641,6 +692,10 @@ class DeckGestureCoordinator(
 
         activeSwipeJob = scope.launch {
             try {
+                if (directMotion != null) {
+                    if (directMotion.useDirectOffset) directMotion.useDirectOffset = false
+                    if (directMotion.useDirectDepth) directMotion.useDirectDepth = false
+                }
                 progress.snapTo(0f)
                 progress.animateTo(
                     targetValue = 1f,
@@ -648,7 +703,7 @@ class DeckGestureCoordinator(
                 )
                 finishCommitIfCurrent(capturedPhotoId, capturedEpoch)
             } catch (_: CancellationException) {}
-        }
+        }.also { frameRate?.track(it) }
     }
 
     /**
@@ -661,6 +716,7 @@ class DeckGestureCoordinator(
         animOffsetY: Animatable<Float, *>,
         startOffsetX: Float = dragLogicalX,
         startOffsetY: Float = dragLogicalY,
+        directMotion: DeckCardMotionState? = null,
         onBounceComplete: (() -> Unit)? = null
     ) {
         if (isCommittingSwipe) return
@@ -675,10 +731,21 @@ class DeckGestureCoordinator(
         activeBounceY = animOffsetY
         activeBounceDepth = animDepthProgress
 
+        val handoffDirectOffset = directMotion != null && directMotion.useDirectOffset
+        val handoffDirectDepth = directMotion != null && directMotion.useDirectDepth
+        val startDepth = directMotion?.currentDepthProgress ?: animDepthProgress.value
+
         activeSwipeJob = scope.launch {
             try {
                 animOffsetX.snapTo(startOffsetX)
                 animOffsetY.snapTo(startOffsetY)
+                if (handoffDirectOffset) {
+                    directMotion!!.useDirectOffset = false
+                }
+                if (handoffDirectDepth) {
+                    animDepthProgress.snapTo(startDepth)
+                    directMotion!!.useDirectDepth = false
+                }
                 coroutineScope {
                     launch { animDepthProgress.animateTo(0f, softSpring) }
                     launch { animOffsetX.animateTo(0f, softSpring) }
@@ -691,6 +758,6 @@ class DeckGestureCoordinator(
                     onBounceComplete?.invoke()
                 }
             } catch (_: CancellationException) {}
-        }
+        }.also { frameRate?.track(it) }
     }
 }

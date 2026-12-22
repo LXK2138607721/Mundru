@@ -31,6 +31,8 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.room.withTransaction
+import coil.Coil
+import coil.memory.MemoryCache
 import com.lumina.cleaner.core.database.LocalTrashEntity
 import com.lumina.cleaner.core.database.MundruDatabase
 import com.lumina.cleaner.core.database.PhotoWriteQueue
@@ -58,6 +60,7 @@ import com.lumina.cleaner.ui.deck.DeckFastThumbCache
 import com.lumina.cleaner.ui.deck.DeckIdleWorkPolicy
 import com.lumina.cleaner.ui.deck.DeckSessionState
 import com.lumina.cleaner.ui.deck.MainDeckStage
+import com.lumina.cleaner.ui.deck.deckCardMemoryCacheKey
 import com.lumina.cleaner.ui.deck.deckCardTargetWidthPx
 import com.lumina.cleaner.ui.glass.rememberLiquidVortexState
 import com.lumina.cleaner.ui.settings.RecycleBinSlideContainer
@@ -106,10 +109,12 @@ internal fun MainScreenHost(
     onBackgroundBlurEnabledChanged: (Boolean) -> Unit,
     currentThemeMode: AppThemeMode,
     onThemeModeChange: (AppThemeMode) -> Unit,
-    onShowTutorial: () -> Unit
+    onShowTutorial: () -> Unit,
+    tutorialSlideProgress: () -> Float = { 0f }
 ) {
     val prefs = remember(activity) { activity.getSharedPreferences("mundru_prefs", Context.MODE_PRIVATE) }
     val coroutineScope = rememberCoroutineScope()
+    val coldStartPrefetcher = (activity.application as MundruApp).coldStartPrefetcher
     val photoDao = remember(database) { database.photoDao() }
     val deckImageWidthPx = deckCardTargetWidthPx(LocalConfiguration.current.screenWidthDp, LocalDensity.current.density)
 
@@ -168,7 +173,7 @@ internal fun MainScreenHost(
     var lastLibraryScanElapsedMs by remember { mutableLongStateOf(0L) }
     var libraryReconciliationPending by remember { mutableStateOf(false) }
     // 顶部柔和氛围流光状态提升至主舞台级，确保刷新/切模式奇点瞬间与第一张卡片同帧切齐，绝不慢半拍
-    var stableAmbientPhoto by remember { mutableStateOf<PhotoItem?>(null) }
+    val stableAmbientPhotoState = remember { mutableStateOf<PhotoItem?>(null) }
     val lastAmbientSwitchMsRef = remember { longArrayOf(0L) }
 
     // 月份选择弹层状态（点击「月份专清」时在后台线程聚合，不在主界面组合期同步遍历全库）
@@ -300,6 +305,7 @@ internal fun MainScreenHost(
             hasSuccessfulScan = lastLibraryScanElapsedMs > 0L,
             pendingReconciliation = libraryReconciliationPending
         )
+        if (!allowCachedFastStart) coldStartPrefetcher.discard()
         reloadBatchJob?.cancel()
         libraryRepository.cancelBatchPrewarm()
         enrichmentController.cancelEnrichmentJobs()
@@ -354,7 +360,7 @@ internal fun MainScreenHost(
                             // 奇点同步切齐顶部氛围背景（此时 isAmbientAnimatingState 保持 false，零顶栏 5 枚液态玻璃 120fps 实时重绘）
                             result.batch.firstOrNull()?.let { newFront ->
                                 lastAmbientSwitchMsRef[0] = 0L
-                                stableAmbientPhoto = newFront
+                                stableAmbientPhotoState.value = newFront
                             }
                             isLoading = false
                         }
@@ -377,7 +383,16 @@ internal fun MainScreenHost(
             reloadBatchJob = coroutineScope.launch {
                 val cached = librarySnapshot
                 val loadCardsInDeck = allowCachedFastStart || excludedColdStartPhotoId != null
-                val result = libraryRepository.computeNextBatchFast(
+                val revision = latestInventoryRevision
+                val prefetched = if (allowCachedFastStart && latestHasPermission && !latestIsPartialAccess) {
+                    coldStartPrefetcher.consumeIfCompatible(mode, batchSize, deckImageWidthPx, photoMutationEpoch.get())
+                        ?.takeIf { revision == latestInventoryRevision && latestHasPermission && !latestIsPartialAccess }
+                        ?.also { librarySnapshot = it.snapshot.copy(revision = revision) }
+                } else {
+                    coldStartPrefetcher.discard()
+                    null
+                }
+                val result = prefetched?.result ?: libraryRepository.computeNextBatchFast(
                     mode = mode,
                     batchSize = batchSize,
                     albumBucket = albumBucket,
@@ -401,13 +416,21 @@ internal fun MainScreenHost(
                     excludedColdStartPhotoId = excludedColdStartPhotoId
                 )
                 val deckLoad = if (loadCardsInDeck && result.batch.isNotEmpty()) {
-                    ColdStartDeckLoad(result.batch, result.usedCachedFastStart)
+                    ColdStartDeckLoad(result.batch, result.usedCachedFastStart).also { load ->
+                        if (prefetched != null) {
+                            val memoryCache = Coil.imageLoader(activity).memoryCache
+                            result.batch.take(3).forEach { photo ->
+                                val key = MemoryCache.Key(deckCardMemoryCacheKey(photo, deckImageWidthPx))
+                                if (memoryCache?.get(key) != null) load.recordResult(photo.id, succeeded = true)
+                            }
+                        }
+                    }
                 } else null
                 coldStartDeckLoad = deckLoad
                 isBatchInCooldown = result.inCooldown
                 sessionState = DeckSessionState.startBatch(result.batch)
                 if (deckLoad != null) {
-                    stableAmbientPhoto = null
+                    stableAmbientPhotoState.value = null
                     val frontState = ColdStartLoadPolicy.awaitFrontDecode(snapshotFlow { deckLoad.frontState })
                     if (result.usedCachedFastStart && ColdStartLoadPolicy.shouldFallbackToFullScan(
                             result.batch.size, frontState
@@ -416,7 +439,7 @@ internal fun MainScreenHost(
                 }
                 result.batch.firstOrNull()?.takeUnless { it.id in deckLoad?.placeholderIds.orEmpty() }?.let { newFront ->
                     lastAmbientSwitchMsRef[0] = 0L
-                    stableAmbientPhoto = newFront
+                    stableAmbientPhotoState.value = newFront
                 }
                 isLoading = false
 
@@ -441,7 +464,7 @@ internal fun MainScreenHost(
             withTimeoutOrNull(600L) {
                 snapshotFlow { startupLoad.placeholderIds.isEmpty() }.first { it }
             }
-            enrichmentController.waitForDeckIdle(900L)
+            enrichmentController.waitForDeckIdle(2_500L)
             if (isActive && coldStartDeckLoad === startupLoad && !startupLoad.reconciliationStarted) {
                 startupLoad.reconciliationStarted = true
                 syncLibrarySilentlyInBackground(pruneUpcomingDeck = true)
@@ -502,7 +525,10 @@ internal fun MainScreenHost(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .then(
+                if (activeScreen == ActiveScreen.MAIN && !navState.isPageTransitioning && !navState.isMainCovered) Modifier
+                else Modifier.background(MaterialTheme.colorScheme.background)
+            )
     ) {
         // 常驻底层：主舞台（保持挂载不卸载、进出全程纯 GPU 位移零重组；被全屏覆盖时在绘制层置 alpha=0 跳过后台空绘并屏蔽读屏语义）
         Box(
@@ -541,8 +567,7 @@ internal fun MainScreenHost(
                 showBatchEmptySheet = showBatchEmptySheet,
                 trashItems = trashItems,
                 trashTotalBytes = trashTotalBytes,
-                stableAmbientPhoto = stableAmbientPhoto,
-                onStableAmbientPhotoChange = { stableAmbientPhoto = it },
+                stableAmbientPhotoState = stableAmbientPhotoState,
                 lastAmbientSwitchMsRef = lastAmbientSwitchMsRef,
                 vortexState = vortexState,
                 trashTargetRef = trashTargetRef,
@@ -715,7 +740,8 @@ internal fun MainScreenHost(
             currentThemeMode = currentThemeMode,
             onThemeModeChange = onThemeModeChange,
             onShowTutorial = onShowTutorial,
-            onBack = { activeScreen = ActiveScreen.MAIN }
+            onBack = { activeScreen = ActiveScreen.MAIN },
+            tutorialSlideProgress = tutorialSlideProgress
         )
 
         RecycleBinSlideContainer(

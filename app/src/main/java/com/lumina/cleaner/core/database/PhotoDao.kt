@@ -1,5 +1,6 @@
 package com.lumina.cleaner.core.database
 
+import android.net.Uri
 import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
@@ -16,6 +17,30 @@ data class MotionHdrUpdate(
     val length: Long,
     val isHdr: Boolean
 )
+
+data class ColdStartPhotoRow(
+    val id: Long,
+    val uriString: String,
+    val displayName: String,
+    val dateModified: Long,
+    val dateTaken: Long,
+    val size: Long,
+    val width: Int,
+    val height: Int,
+    val bucketName: String?,
+    val isLivePhoto: Boolean,
+    val motionVideoOffset: Long,
+    val motionVideoLength: Long,
+    val isHdr: Boolean,
+    override val viewCount: Int,
+    override val lastViewedAt: Long,
+    val dHash: Long?
+) : PhotoReviewState {
+    fun toPhotoItem(): PhotoItem = PhotoItem(
+        id, Uri.parse(uriString), displayName, dateModified, dateTaken, size, width, height,
+        bucketName, isLivePhoto, motionVideoOffset, motionVideoLength, isHdr
+    )
+}
 
 data class ActivePhotoState(
     val id: Long,
@@ -60,6 +85,13 @@ interface PhotoDao {
      */
     @Query("SELECT * FROM photos WHERE id NOT IN (SELECT photoId FROM local_trash) ORDER BY dateModified DESC")
     suspend fun getAllActivePhotosSync(): List<PhotoEntity>
+
+    @Query("""
+        SELECT id, uriString, displayName, dateModified, dateTaken, size, width, height, bucketName,
+               isLivePhoto, motionVideoOffset, motionVideoLength, isHdr, viewCount, lastViewedAt, dHash
+        FROM photos WHERE id NOT IN (SELECT photoId FROM local_trash) ORDER BY dateModified DESC
+    """)
+    suspend fun getColdStartPhotos(): List<ColdStartPhotoRow>
 
     /** 可见图库由 MediaStore 快照提供，换批只读取 Room 持有的活动状态。 */
     @Query("""

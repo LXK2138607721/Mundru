@@ -61,6 +61,7 @@ fun LiquidTrashPill(
     modifier: Modifier = Modifier,
     staticBackdropCache: Boolean = false,
     backdropCacheKey: Any? = null,
+    useSharedBlurredStrip: Boolean = false,
     liveBackdropUpdates: (() -> Boolean)? = null
 ) {
     val lidAngle = remember { Animatable(0f) }
@@ -155,6 +156,7 @@ fun LiquidTrashPill(
             staticBackdropCache = staticBackdropCache,
             backdropCacheKey = backdropCacheKey,
             liveBackdropUpdates = liveBackdropUpdates,
+            useSharedBlurredStrip = useSharedBlurredStrip,
             onClick = onClick,
             modifier = Modifier
                 .heightIn(min = 40.dp)

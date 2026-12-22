@@ -1,5 +1,8 @@
 package com.lumina.cleaner
 
+import com.lumina.cleaner.ui.deck.CardGraphTrial
+import com.lumina.cleaner.ui.glass.DeckGlassTrial
+import com.lumina.cleaner.ui.glass.ProvideDeckFrameRateController
 import android.Manifest
 import android.content.Context
 import android.content.Intent
@@ -50,6 +53,8 @@ import com.lumina.cleaner.ui.onboarding.ManageMediaPermissionSheet
 import com.lumina.cleaner.ui.onboarding.OnboardingScreen
 import com.lumina.cleaner.ui.onboarding.PermissionScreen
 import com.lumina.cleaner.ui.onboarding.PrivacyProtectionCurtain
+import com.lumina.cleaner.ui.settings.TutorialSlideOverlay
+import com.lumina.cleaner.ui.settings.rememberTutorialSlideProgress
 import com.lumina.cleaner.ui.theme.AppThemeMode
 import com.lumina.cleaner.ui.theme.MundruTheme
 import com.lumina.cleaner.ui.theme.stableStatusBarsPadding
@@ -58,7 +63,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Mundru 核心主界面 (MainActivity)
@@ -74,7 +78,7 @@ class MainActivity : ComponentActivity() {
     private val database by lazy { MundruDatabase.getInstance(this) }
     private val photoWrites get() = (application as MundruApp).photoWrites
     private val reviewCoalescer get() = (application as MundruApp).reviewCoalescer
-    private val photoMutationEpoch = AtomicInteger(0)
+    private val photoMutationEpoch get() = (application as MundruApp).photoMutationEpoch
     private val toastController = LiquidToastController()
     private val samplingEngine = SamplingEngine()
     private val albumManager by lazy { AlbumManager(this) }
@@ -144,6 +148,20 @@ class MainActivity : ComponentActivity() {
         }
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        if (BuildConfig.DECK_CARD_COMPARE) {
+            addOnNewIntentListener { updated ->
+                if (updated.hasExtra(CardGraphTrial.EXTRA)) {
+                    CardGraphTrial.enabled.value = updated.getBooleanExtra(CardGraphTrial.EXTRA, false)
+                }
+            }
+        }
+        if (BuildConfig.DECK_GLASS_COMPARE) {
+            addOnNewIntentListener { updated ->
+                if (updated.hasExtra(DeckGlassTrial.EXTRA)) {
+                    DeckGlassTrial.enabled.value = updated.getBooleanExtra(DeckGlassTrial.EXTRA, false)
+                }
+            }
+        }
 
         deleteController.restoreInstanceState(savedInstanceState)
 
@@ -177,18 +195,34 @@ class MainActivity : ComponentActivity() {
             }
 
             MundruTheme(themeMode = themeMode) {
-                Surface(
-                    modifier = Modifier.fillMaxSize(),
-                    color = MaterialTheme.colorScheme.background
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(MaterialTheme.colorScheme.background)
-                    ) {
                 var hasCompletedOnboarding by remember {
                     mutableStateOf(prefs.getBoolean("has_completed_onboarding", false))
                 }
+                val themeBgArgb = if (MaterialTheme.colorScheme.background.luminance() < 0.5f) {
+                    0xFF0C0D10.toInt()
+                } else {
+                    0xFFF7F7F5.toInt()
+                }
+                LaunchedEffect(hasCompletedOnboarding, hasPermission, themeBgArgb) {
+                    if (hasCompletedOnboarding && hasPermission) {
+                        window.decorView.post {
+                            if (hasCompletedOnboarding && hasPermission) {
+                                window.setBackgroundDrawable(null)
+                            }
+                        }
+                    } else {
+                        window.setBackgroundDrawable(ColorDrawable(themeBgArgb))
+                    }
+                }
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = if (hasCompletedOnboarding && hasPermission) {
+                        androidx.compose.ui.graphics.Color.Transparent
+                    } else {
+                        MaterialTheme.colorScheme.background
+                    }
+                ) {
+                    Box(modifier = Modifier.fillMaxSize()) {
                 var showTutorial by remember { mutableStateOf(false) }
                 var hasPromptedManageMedia by remember {
                     mutableStateOf(prefs.getBoolean("has_prompted_manage_media", false))
@@ -236,51 +270,50 @@ class MainActivity : ComponentActivity() {
                     }
                     hasPermission -> {
                         // 重温手势指南时保持 MainContent 常驻底层，退回即可无缝回到设置页且不重载牌堆
-                        MainScreenHost(
-                            activity = this@MainActivity,
-                            deckSession = deckSession,
-                            database = database,
-                            photoWrites = photoWrites,
-                            reviewCoalescer = reviewCoalescer,
-                            photoMutationEpoch = photoMutationEpoch,
-                            libraryDeletionGeneration = (application as MundruApp).libraryDeletionGeneration,
-                            deckFastThumbCache = (application as MundruApp).deckFastThumbCache,
-                            samplingEngine = samplingEngine,
-                            albumManager = albumManager,
-                            hasPermission = hasPermission,
-                            isPartialAccess = isPartialAccess,
-                            canManageMedia = canManageMedia,
-                            hasManageMediaSettingsEntry = hasManageMediaSettingsEntry,
-                            inventoryRevision = inventoryRevision,
-                            onPermissionSecurityException = {
-                                val wasPartialAccess = isPartialAccess
-                                updatePermissionStatus()
-                                if (hasPermission && wasPartialAccess != isPartialAccess) inventoryRevision++
-                            },
-                            onRequestRequiredPermissions = ::requestRequiredPermissions,
-                            onOpenManageMediaSettings = ::openManageMediaSettings,
-                            onCanDirectDelete = ::canDirectDeleteMedia,
-                            onRequestSystemDelete = ::requestSystemDelete,
-                            onShowMessage = ::showDeleteMessage,
-                            onBackgroundBlurEnabledChanged = { enabled ->
-                                isBackgroundBlurEnabled = enabled
-                                applySecurityFlags(enabled)
-                            },
-                            currentThemeMode = themeMode,
-                            onThemeModeChange = { newMode ->
-                                themeMode = newMode
-                                prefs.edit().putInt("theme_mode", newMode.code).apply()
-                            },
-                            onShowTutorial = { showTutorial = true }
-                        )
-                        if (showTutorial) {
-                            BackHandler {
-                                showTutorial = false
-                            }
-                            OnboardingScreen(
-                                hasPermission = true,
-                                isReplayMode = true,
-                                onComplete = { showTutorial = false }
+                        ProvideDeckFrameRateController {
+                            val tutorialSlideState = rememberTutorialSlideProgress(showTutorial)
+                            MainScreenHost(
+                                activity = this@MainActivity,
+                                deckSession = deckSession,
+                                database = database,
+                                photoWrites = photoWrites,
+                                reviewCoalescer = reviewCoalescer,
+                                photoMutationEpoch = photoMutationEpoch,
+                                libraryDeletionGeneration = (application as MundruApp).libraryDeletionGeneration,
+                                deckFastThumbCache = (application as MundruApp).deckFastThumbCache,
+                                samplingEngine = samplingEngine,
+                                albumManager = albumManager,
+                                hasPermission = hasPermission,
+                                isPartialAccess = isPartialAccess,
+                                canManageMedia = canManageMedia,
+                                hasManageMediaSettingsEntry = hasManageMediaSettingsEntry,
+                                inventoryRevision = inventoryRevision,
+                                onPermissionSecurityException = {
+                                    val wasPartialAccess = isPartialAccess
+                                    updatePermissionStatus()
+                                    if (hasPermission && wasPartialAccess != isPartialAccess) inventoryRevision++
+                                },
+                                onRequestRequiredPermissions = ::requestRequiredPermissions,
+                                onOpenManageMediaSettings = ::openManageMediaSettings,
+                                onCanDirectDelete = ::canDirectDeleteMedia,
+                                onRequestSystemDelete = ::requestSystemDelete,
+                                onShowMessage = ::showDeleteMessage,
+                                onBackgroundBlurEnabledChanged = { enabled ->
+                                    isBackgroundBlurEnabled = enabled
+                                    applySecurityFlags(enabled)
+                                },
+                                currentThemeMode = themeMode,
+                                onThemeModeChange = { newMode ->
+                                    themeMode = newMode
+                                    prefs.edit().putInt("theme_mode", newMode.code).apply()
+                                },
+                                onShowTutorial = { showTutorial = true },
+                                tutorialSlideProgress = { tutorialSlideState.value }
+                            )
+                            TutorialSlideOverlay(
+                                visible = showTutorial,
+                                progressState = tutorialSlideState,
+                                onDismiss = { showTutorial = false }
                             )
                         }
                     }
