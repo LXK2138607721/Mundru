@@ -34,6 +34,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.RenderEffect as ComposeRenderEffect
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.asComposePath
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
@@ -49,6 +50,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.lumina.cleaner.ui.deck.DeckTrashArcModel
 import com.lumina.cleaner.ui.deck.DownSlingGestureModel
+import com.lumina.cleaner.ui.deck.PaperCurlModel
 import com.lumina.cleaner.ui.deck.PaperGeometry
 import com.lumina.cleaner.ui.deck.TrashLaunchMode
 import com.lumina.cleaner.ui.deck.deckPhotoPaperColors
@@ -85,7 +87,8 @@ internal data class DemoCardFrameState(
     val rotationX: Float = 0f,
     val rotationY: Float = 0f,
     val scaleX: Float = scale,
-    val scaleY: Float = scale
+    val scaleY: Float = scale,
+    val curlAmount: Float = 0f
 )
 
 internal object OnboardingDeckMotionModel {
@@ -247,6 +250,10 @@ internal object OnboardingDeckMotionModel {
                     val a = if (offsetX < -fadeStart) {
                         (1f - ((-offsetX - fadeStart) / fadeRange)).coerceIn(0f, 1f)
                     } else 1f
+                    val curlAmt = if (!isUpPull && offsetX < 0f) {
+                        val dw = PaperCurlModel.dragDirectionWeight(offsetX, offsetY, upPull)
+                        PaperCurlModel.dragCurl(-offsetX, 188f * density, dw)
+                    } else 0f
                     DemoCardFrameState(
                         scale = s,
                         translationX = offsetX,
@@ -255,7 +262,8 @@ internal object OnboardingDeckMotionModel {
                         alpha = a,
                         blurDp = 0f,
                         badgeAlpha = 1f,
-                        trashGlow = upPull
+                        trashGlow = upPull,
+                        curlAmount = curlAmt
                     )
                 }
             }
@@ -332,31 +340,65 @@ internal class DemoBlurEffectCache(private val density: Float) {
 @Composable
 internal fun DemoArtCardView(
     card: DemoArtCard,
-    blurCache: DemoBlurEffectCache,
+    blurCache: DemoBlurEffectCache?,
     frameStateProvider: () -> DemoCardFrameState,
     modifier: Modifier = Modifier
 ) {
     val renderPolicy = LocalDeckRenderPolicy.current
     val isSimpleMode = renderPolicy.style == MotionStyle.SIMPLE
-    val allowBlur = renderPolicy.allowDepthBlur
+    val allowBlur = renderPolicy.allowDepthBlur && blurCache != null
     val density = LocalDensity.current
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val paperColors = remember(isDark) { deckPhotoPaperColors(isDark) }
     val geomRef = remember { arrayOfNulls<PaperGeometry>(1) }
     val fallbackOuterR = with(density) { 22.dp.toPx() }
-    val outerShape = remember(geomRef, fallbackOuterR) {
+    val outerPts = remember { FloatArray(256) }
+    val innerPts = remember { FloatArray(256) }
+    val outerShape = remember(geomRef, fallbackOuterR, isSimpleMode, density.density) {
         object : Shape {
             override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
                 val r = (geomRef[0]?.outerRadiusPx ?: fallbackOuterR).coerceIn(0f, size.minDimension * 0.5f)
-                return Outline.Rounded(RoundRect(Rect(Offset.Zero, size), CornerRadius(r, r)))
+                val curl = if (isSimpleMode) 0f else frameStateProvider().curlAmount
+                if (curl <= PaperCurlModel.ACTIVE_EPSILON) {
+                    return Outline.Rounded(RoundRect(Rect(Offset.Zero, size), CornerRadius(r, r)))
+                }
+                val n = PaperCurlModel.fillDeformedRoundRectPoints(
+                    0f, 0f, size.width, size.height, r, size.width, size.height,
+                    curl, density.density, outerPts
+                )
+                val p = android.graphics.Path()
+                if (n > 0) {
+                    p.moveTo(outerPts[0], outerPts[1])
+                    for (i in 1 until n) p.lineTo(outerPts[i * 2], outerPts[i * 2 + 1])
+                    p.close()
+                }
+                return Outline.Generic(p.asComposePath())
             }
         }
     }
-    val innerShape = remember(geomRef, fallbackOuterR) {
+    val innerShape = remember(geomRef, fallbackOuterR, isSimpleMode, density.density) {
         object : Shape {
             override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
-                val r = (geomRef[0]?.innerRadiusPx ?: (fallbackOuterR * 0.65f)).coerceIn(0f, size.minDimension * 0.5f)
-                return Outline.Rounded(RoundRect(Rect(Offset.Zero, size), CornerRadius(r, r)))
+                val geom = geomRef[0]
+                val r = (geom?.innerRadiusPx ?: (fallbackOuterR * 0.65f)).coerceIn(0f, size.minDimension * 0.5f)
+                val curl = if (isSimpleMode) 0f else frameStateProvider().curlAmount
+                if (curl <= PaperCurlModel.ACTIVE_EPSILON || geom == null) {
+                    return Outline.Rounded(RoundRect(Rect(Offset.Zero, size), CornerRadius(r, r)))
+                }
+                val inset = geom.insetPx.toFloat()
+                val ow = geom.outer.width.coerceAtLeast(1f)
+                val oh = geom.outer.height.coerceAtLeast(1f)
+                val n = PaperCurlModel.fillDeformedRoundRectPoints(
+                    inset, inset, ow - inset, oh - inset, r, ow, oh,
+                    curl, density.density, innerPts
+                )
+                val p = android.graphics.Path()
+                if (n > 0) {
+                    p.moveTo(innerPts[0] - inset, innerPts[1] - inset)
+                    for (i in 1 until n) p.lineTo(innerPts[i * 2] - inset, innerPts[i * 2 + 1] - inset)
+                    p.close()
+                }
+                return Outline.Generic(p.asComposePath())
             }
         }
     }
@@ -371,20 +413,15 @@ internal fun DemoArtCardView(
     Box(
         modifier = modifier
             .aspectRatio(0.76f)
-            .then(
-                if (isSimpleMode) {
-                    Modifier
-                } else {
-                    Modifier.shadow(
-                        elevation = 12.dp,
-                        shape = outerShape,
-                        clip = false,
-                        ambientColor = Color.Black.copy(alpha = 0.09f),
-                        spotColor = Color.Black.copy(alpha = 0.14f)
-                    )
-                }
-            )
-            .clip(outerShape)
+            .graphicsLayer {
+                val curl = if (isSimpleMode) 0f else frameStateProvider().curlAmount
+                val activeShadow = !isSimpleMode && curl <= PaperCurlModel.ACTIVE_EPSILON
+                shadowElevation = if (activeShadow) 12.dp.toPx() else 0f
+                shape = outerShape
+                clip = true
+                ambientShadowColor = Color.Black.copy(alpha = 0.09f)
+                spotShadowColor = Color.Black.copy(alpha = 0.14f)
+            }
             .background(paperColors.surface)
     ) {
         Layout(
@@ -400,7 +437,7 @@ internal fun DemoArtCardView(
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
-                                renderEffect = if (allowBlur) blurCache.effectForDp(frameStateProvider().blurDp) else null
+                                renderEffect = if (allowBlur) blurCache?.effectForDp(frameStateProvider().blurDp) else null
                             }
                             .drawWithCache {
                                 val bgBrush = Brush.verticalGradient(card.palette)
@@ -550,8 +587,42 @@ internal fun DemoArtCardView(
                         addRoundRect(RoundRect(0f, 0f, w, h, outerCorner))
                         addRoundRect(RoundRect(inset, inset, inset + innerW, inset + innerH, innerCorner))
                     }
+                    val borderStroke = normalRimStroke
+                    val innerMatPath = Path()
+                    val outerBorderPath = Path()
+                    val borderPtsLocal = FloatArray(256)
+                    val innerPtsLocal = FloatArray(256)
                     onDrawBehind {
-                        val glow = frameStateProvider().trashGlow.coerceIn(0f, 1f)
+                        val fs = frameStateProvider()
+                        val glow = fs.trashGlow.coerceIn(0f, 1f)
+                        val curl = if (isSimpleMode) 0f else fs.curlAmount
+                        if (curl > PaperCurlModel.ACTIVE_EPSILON) {
+                            val inCount = PaperCurlModel.fillDeformedRoundRectPoints(
+                                inset, inset, inset + innerW, inset + innerH, innerR, w, h,
+                                curl, density.density, innerPtsLocal
+                            )
+                            innerMatPath.rewind()
+                            if (inCount > 0) {
+                                innerMatPath.moveTo(innerPtsLocal[0], innerPtsLocal[1])
+                                for (i in 1 until inCount) innerMatPath.lineTo(innerPtsLocal[i * 2], innerPtsLocal[i * 2 + 1])
+                                innerMatPath.close()
+                            }
+                            drawPath(innerMatPath, color = paperColors.innerMatBorder, style = matStroke)
+
+                            val outCount = PaperCurlModel.fillDeformedRoundRectPoints(
+                                borderInset, borderInset, w - borderInset, h - borderInset,
+                                (outerR - borderInset).coerceAtLeast(0f), w, h,
+                                curl, density.density, borderPtsLocal
+                            )
+                            outerBorderPath.rewind()
+                            if (outCount > 0) {
+                                outerBorderPath.moveTo(borderPtsLocal[0], borderPtsLocal[1])
+                                for (i in 1 until outCount) outerBorderPath.lineTo(borderPtsLocal[i * 2], borderPtsLocal[i * 2 + 1])
+                                outerBorderPath.close()
+                            }
+                            drawPath(outerBorderPath, color = paperColors.outerBorder, style = borderStroke)
+                            return@onDrawBehind
+                        }
                         drawRoundRect(
                             color = paperColors.innerMatBorder,
                             topLeft = Offset(inset, inset),

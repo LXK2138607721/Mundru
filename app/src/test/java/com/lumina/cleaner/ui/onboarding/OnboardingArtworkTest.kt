@@ -183,4 +183,16 @@ class OnboardingArtworkTest {
         assertEquals(0f, fEnd.rotationX, 0.001f)
         assertEquals(0f, fEnd.rotationY, 0.001f)
     }
+
+    @Test
+    fun leftDrag_appliesPaperCurlWhileRightAndUpStayFlat() {
+        val left = frame(delta = 0, offsetX = -160f * density, offsetY = 0f, depthProgress = 0.7f)
+        assertTrue("Expected positive curl on left drag, got ${left.curlAmount}", left.curlAmount > 0.25f)
+
+        val right = frame(delta = 0, offsetX = 160f * density, offsetY = 0f, depthProgress = 0f)
+        assertEquals(0f, right.curlAmount, 0.0001f)
+
+        val up = frame(delta = 0, offsetX = 0f, offsetY = -120f * density, depthProgress = 0.6f, allowPullRight = false)
+        assertEquals(0f, up.curlAmount, 0.0001f)
+    }
 }

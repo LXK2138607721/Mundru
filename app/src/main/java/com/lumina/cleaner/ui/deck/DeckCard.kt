@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -667,13 +666,9 @@ fun DeckCard(
         )
         .then(
             if (isSimpleMode || !applySmoothOutline) Modifier
-            else if (reuseMovingLayer) Modifier.drawWithContent {
-                drawContent()
-            }.then(
-                Modifier.smoothPhotoOutlineMask(skipMask = { isCurlVisualActive() }) {
-                    activeGeomSlot.geometry?.outerRadiusPx ?: defaultOuterRadiusPx
-                }
-            )
+            else if (reuseMovingLayer) Modifier.smoothPhotoOutlineMask(skipMask = { isCurlVisualActive() }) {
+                activeGeomSlot.geometry?.outerRadiusPx ?: defaultOuterRadiusPx
+            }
             else Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                 .smoothPhotoOutlineMask(skipMask = { isCurlVisualActive() }) {
                     activeGeomSlot.geometry?.outerRadiusPx ?: defaultOuterRadiusPx

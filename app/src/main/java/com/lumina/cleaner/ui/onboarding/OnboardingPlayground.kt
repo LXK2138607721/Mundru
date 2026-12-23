@@ -92,7 +92,10 @@ internal fun OnboardingPlayground(
     val density = LocalDensity.current
     val configuration = LocalConfiguration.current
     val scope = rememberCoroutineScope()
-    val blurCache = remember(density.density) { DemoBlurEffectCache(density.density) }
+    val renderPolicy = com.lumina.cleaner.ui.glass.LocalDeckRenderPolicy.current
+    val blurCache = remember(density.density, renderPolicy.allowDepthBlur) {
+        if (renderPolicy.allowDepthBlur) DemoBlurEffectCache(density.density) else null
+    }
 
     var virtualCursor by remember { mutableIntStateOf(0) }
     var demoTrashCount by remember { mutableIntStateOf(0) }

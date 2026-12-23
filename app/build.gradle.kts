@@ -28,7 +28,7 @@ android {
         buildConfigField("boolean", "DECK_GLASS_COMPARE", (graphMode == "compare").toString())
         buildConfigField("boolean", "DECK_GLASS_GRAPH", (graphMode == "on").toString())
         buildConfigField("boolean", "TRACE_DECK_RENDERING", "false")
-        buildConfigField("boolean", "PAPER_CURL_ENABLED", providers.gradleProperty("paperCurlTrial").isPresent.toString())
+        buildConfigField("boolean", "PAPER_CURL_ENABLED", "true")
     }
 
     buildTypes {

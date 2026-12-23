@@ -53,7 +53,6 @@ internal class PaperCurlRenderer {
     private val innerPath = Path()
     private val ringPath = Path().apply { fillType = Path.FillType.EVEN_ODD }
     private val borderPath = Path()
-    private val shadowPath = Path()
 
     private val meshPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }

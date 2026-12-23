@@ -1192,7 +1192,7 @@ fun CardStack(
                                 activeFrontMotion.downPull.floatValue > 0.005f
                             )
                     },
-                    onCurlDrawDiagnostic = if (BuildConfig.PAPER_CURL_ENABLED) {
+                    onCurlDrawDiagnostic = if (BuildConfig.DEBUG || BuildConfig.TRACE_DECK_RENDERING) {
                         { eligible, active, reasonName ->
                             android.util.Log.i("MundruCurl", "eligible=$eligible active=$active reason=$reasonName")
                         }
