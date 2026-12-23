@@ -79,4 +79,34 @@ class PhotoTransformTest {
             }
         }
     }
+
+    @Test fun `viewer start scale is not clamped at 1 point 25 for 32 by 9 and 9 by 32`() {
+        val wideGeom = PhotoViewerTransitionGeometry.compute(
+            viewportWidth = 1224f,
+            viewportHeight = 2664f,
+            imageAspectRatio = 32f / 9f,
+            sourceLeft = 104f,
+            sourceTop = 1000f,
+            sourceWidth = 1016f,
+            sourceHeight = 572f,
+            hasSourceBounds = true
+        )
+        assertTrue("Expected startScale > 1.25 for 32:9, got ${wideGeom.startScale}", wideGeom.startScale > 1.25f)
+        assertEquals(1016f, wideGeom.startLocalClipWidth * wideGeom.startScale, 0.5f)
+        assertEquals(572f, wideGeom.startLocalClipHeight * wideGeom.startScale, 0.5f)
+
+        val tallGeom = PhotoViewerTransitionGeometry.compute(
+            viewportWidth = 1224f,
+            viewportHeight = 2664f,
+            imageAspectRatio = 9f / 32f,
+            sourceLeft = 104f,
+            sourceTop = 400f,
+            sourceWidth = 1016f,
+            sourceHeight = 1806f,
+            hasSourceBounds = true
+        )
+        assertTrue("Expected startScale > 1.25 for 9:32, got ${tallGeom.startScale}", tallGeom.startScale > 1.25f)
+        assertEquals(1016f, tallGeom.startLocalClipWidth * tallGeom.startScale, 0.5f)
+        assertEquals(1806f, tallGeom.startLocalClipHeight * tallGeom.startScale, 0.5f)
+    }
 }

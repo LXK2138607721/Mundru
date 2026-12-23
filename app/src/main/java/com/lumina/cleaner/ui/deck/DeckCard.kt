@@ -5,13 +5,12 @@ import android.graphics.drawable.Animatable
 import android.os.Build
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -43,21 +42,28 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.offset
 import androidx.compose.ui.unit.sp
@@ -86,25 +92,43 @@ import com.lumina.cleaner.ui.viewer.PhotoTransform
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private val PhotoCornerRadius = 24.dp
+private val PhotoCornerRadius = DEFAULT_PAPER_OUTER_RADIUS_DP.dp
 private val PhotoShape = RoundedCornerShape(PhotoCornerRadius)
-private val TrashVermilion = Color(0xFFEA4335)
-private const val MIN_DECK_PORTRAIT_RATIO = 9f / 16f
-private const val MAX_DECK_LANDSCAPE_RATIO = 3.2f
 
-/**
- * 卡片显示画幅计算：
- * - 保留 9:16 至 3.2:1 区间内所有竖图、方图、横图与横向长图（含 16:9、2.1:1、20:9、21:9）的真实显示比例，
- *   做到主界面不裁切、不拉伸、不旋转，并与全屏大图查看器 1:1 比例无缝衔接；
- * - 仅对极端超长竖图（< 9:16）与极端全景长条（> 3.2:1）施加安全上下限，保障纵图卡堆高度与触控热区舒适稳定。
- */
-internal fun deckCardAspectRatio(aspectRatio: Float): Float {
-    if (!aspectRatio.isFinite() || aspectRatio <= 0f) return 3f / 4f
-    return aspectRatio.coerceIn(MIN_DECK_PORTRAIT_RATIO, MAX_DECK_LANDSCAPE_RATIO)
+class DeckCardGeometrySlot {
+    internal var geometry: PaperGeometry? = null
+    internal var imageRatio: Float = DEFAULT_PAPER_PHOTO_RATIO
+    internal var previewKey: String = ""
 }
 
-internal fun deckCardTargetWidthPx(screenWidthDp: Int, density: Float): Int =
-    ((screenWidthDp - 48).coerceAtLeast(240) * density).roundToInt().coerceIn(360, 1280)
+private class DynamicCornerShape(
+    private val radiusProvider: () -> Float
+) : Shape {
+    override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
+        val r = radiusProvider().coerceIn(0f, size.minDimension * 0.5f)
+        return Outline.Rounded(RoundRect(Rect(Offset.Zero, size), CornerRadius(r, r)))
+    }
+}
+
+/**
+ * 卡片内照片区显示画幅计算：
+ * - 将内照片区宽高比约束至 `[9/16, 16/9]` 区间，极端长图/宽图居中裁切显示主体；
+ * - 常规 3:4、4:3、方图、16:9 保持原比例意象，并与全屏大图查看器 Fit 原图无缝衔接。
+ */
+internal fun deckCardAspectRatio(aspectRatio: Float): Float = clampedPaperPhotoRatio(aspectRatio)
+
+/**
+ * 统一的主舞台内照片区目标解码宽度（扣除舞台左右 48dp 与两侧 8dp 相纸边）。
+ * 四处调用方（冷启动预热、主屏、卡片渲染、查看器首帧）共享同一稳定键。
+ */
+internal fun deckCardTargetWidthPx(screenWidthDp: Int, density: Float): Int {
+    val safeD = if (density.isFinite() && density > 0f) density else 1f
+    val outerWidthPx = ((screenWidthDp - 48).coerceAtLeast(240) * safeD).roundToInt().coerceIn(360, 1280)
+    val defaultInsetPx = (DEFAULT_PAPER_INSET_DP * safeD).roundToInt().coerceAtLeast(0)
+    val maxInsetByShortSide = (outerWidthPx * MAX_PAPER_INSET_FRACTION).toInt().coerceAtLeast(0)
+    val insetPx = minOf(defaultInsetPx, maxInsetByShortSide, ((outerWidthPx - 1) / 2).coerceAtLeast(0))
+    return (outerWidthPx - insetPx * 2).coerceIn(360, 1280)
+}
 
 internal val retainedDeckBlurDp = DeckDepthModel.interpolateThirdLayer(0f).blurDp
 
@@ -190,41 +214,59 @@ private val MovingCardLayer = Modifier.layout { measurable, constraints ->
     )
     .padding(48.dp)
 
-/** 先在照片本地坐标中生成透明边缘，再对整个轮廓旋转、缩放和平移。 */
-private val SmoothPhotoOutlineMask = Modifier
-    .drawWithCache {
-        // 一个透明纹素加一小段覆盖过渡。使用物理像素，不随屏幕密度加宽。
+/** 先在相片纸外框本地坐标中生成透明边缘，再对整个轮廓旋转、缩放和平移。 */
+private fun Modifier.smoothPhotoOutlineMask(outerRadiusProvider: () -> Float): Modifier =
+    drawWithCache {
         val inset = minOf(1.25f, size.minDimension / 2f)
-        val innerRadiusPx = (PhotoCornerRadius.toPx() - inset).coerceAtLeast(0f)
-        if (Build.VERSION.SDK_INT >= 29) {
-            val outerRectF = android.graphics.RectF(-1f, -1f, size.width + 1f, size.height + 1f)
-            val innerRectF = android.graphics.RectF(inset, inset, size.width - inset, size.height - inset)
-            val clearPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        val initialRadius = outerRadiusProvider()
+        val clearPaint = if (Build.VERSION.SDK_INT >= 29) {
+            android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
                 blendMode = android.graphics.BlendMode.CLEAR
             }
-            onDrawWithContent {
-                drawContent()
-                MundruPerfTrace.deckRenderSection("card-outline-mask", size.width, size.height) {
-                    drawContext.canvas.nativeCanvas.drawDoubleRoundRect(
-                        outerRectF, 0f, 0f, innerRectF, innerRadiusPx, innerRadiusPx, clearPaint
-                    )
-                }
-            }
-        } else {
-            val outside = Path().apply {
+        } else null
+        val outerRectF = android.graphics.RectF(-1f, -1f, size.width + 1f, size.height + 1f)
+        val innerRectF = android.graphics.RectF(inset, inset, size.width - inset, size.height - inset)
+        var cachedRadius = initialRadius
+        var cachedInnerRadius = (initialRadius - inset).coerceAtLeast(0f)
+        var cachedPath = if (Build.VERSION.SDK_INT < 29) {
+            Path().apply {
                 fillType = PathFillType.EvenOdd
                 addRect(Rect(-1f, -1f, size.width + 1f, size.height + 1f))
                 addRoundRect(
                     RoundRect(
                         Rect(inset, inset, size.width - inset, size.height - inset),
-                        CornerRadius(innerRadiusPx)
+                        CornerRadius(cachedInnerRadius)
                     )
                 )
             }
-            onDrawWithContent {
-                drawContent()
-                MundruPerfTrace.deckRenderSection("card-outline-mask", size.width, size.height) {
-                    drawPath(outside, Color.Black, blendMode = BlendMode.Clear)
+        } else null
+
+        onDrawWithContent {
+            val currentRadius = outerRadiusProvider()
+            if (abs(currentRadius - cachedRadius) > 0.25f) {
+                cachedRadius = currentRadius
+                cachedInnerRadius = (currentRadius - inset).coerceAtLeast(0f)
+                if (Build.VERSION.SDK_INT < 29) {
+                    cachedPath = Path().apply {
+                        fillType = PathFillType.EvenOdd
+                        addRect(Rect(-1f, -1f, size.width + 1f, size.height + 1f))
+                        addRoundRect(
+                            RoundRect(
+                                Rect(inset, inset, size.width - inset, size.height - inset),
+                                CornerRadius(cachedInnerRadius)
+                            )
+                        )
+                    }
+                }
+            }
+            drawContent()
+            MundruPerfTrace.deckRenderSection("card-outline-mask", size.width, size.height) {
+                if (Build.VERSION.SDK_INT >= 29 && clearPaint != null) {
+                    drawContext.canvas.nativeCanvas.drawDoubleRoundRect(
+                        outerRectF, 0f, 0f, innerRectF, cachedInnerRadius, cachedInnerRadius, clearPaint
+                    )
+                } else {
+                    cachedPath?.let { drawPath(it, Color.Black, blendMode = BlendMode.Clear) }
                 }
             }
         }
@@ -258,10 +300,14 @@ fun DeckCard(
     isVortexActive: Boolean = false,
     hideRimStroke: () -> Boolean = { isVortexActive },
     showLoadingSurface: Boolean = false,
+    lockGeometry: Boolean = false,
+    paperFrameAlphaProvider: () -> Float = { 1f },
+    geometrySlot: DeckCardGeometrySlot? = null,
     onImageLoaded: ((succeeded: Boolean) -> Unit)? = null,
     onInteractiveDraw: (() -> Unit)? = null
 ) {
     val interactiveDraw by rememberUpdatedState(onInteractiveDraw)
+    val latestPaperFrameAlpha by rememberUpdatedState(paperFrameAlphaProvider)
     val renderPolicy = LocalDeckRenderPolicy.current
     val isSimpleMode = renderPolicy.style == MotionStyle.SIMPLE
     val allowDepthBlur = renderPolicy.allowDepthBlur
@@ -281,22 +327,35 @@ fun DeckCard(
     }
     val scrimColor = MaterialTheme.colorScheme.surfaceVariant
     val isDarkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val paperColors = remember(isDarkTheme) { deckPhotoPaperColors(isDarkTheme) }
+    val defaultOuterRadiusPx = with(density) { PhotoCornerRadius.toPx() }
+    val localGeomSlot = remember(photo.id) { DeckCardGeometrySlot() }
+    val activeGeomSlot = geometrySlot ?: localGeomSlot
+    val dynamicOuterShape = remember(activeGeomSlot, defaultOuterRadiusPx) {
+        DynamicCornerShape { activeGeomSlot.geometry?.outerRadiusPx ?: defaultOuterRadiusPx }
+    }
+    val dynamicInnerShape = remember(activeGeomSlot, density.density) {
+        DynamicCornerShape {
+            activeGeomSlot.geometry?.innerRadiusPx
+                ?: (DEFAULT_PAPER_INNER_RADIUS_DP * density.density)
+        }
+    }
     val glassRimColors = remember(isDarkTheme) {
         if (isDarkTheme) {
             listOf(
-                Color.White.copy(alpha = 0.46f),
-                Color.White.copy(alpha = 0.20f),
+                Color.White.copy(alpha = 0.24f),
+                Color.White.copy(alpha = 0.10f),
+                Color.White.copy(alpha = 0.04f),
                 Color.White.copy(alpha = 0.07f),
-                Color.White.copy(alpha = 0.13f),
-                Color.White.copy(alpha = 0.28f)
+                Color.White.copy(alpha = 0.16f)
             )
         } else {
             listOf(
-                Color.White.copy(alpha = 0.78f),
-                Color.White.copy(alpha = 0.36f),
-                Color.White.copy(alpha = 0.12f),
-                Color.White.copy(alpha = 0.22f),
-                Color.White.copy(alpha = 0.50f)
+                Color.White.copy(alpha = 0.62f),
+                Color.White.copy(alpha = 0.28f),
+                Color.White.copy(alpha = 0.08f),
+                Color.White.copy(alpha = 0.16f),
+                Color.White.copy(alpha = 0.40f)
             )
         }
     }
@@ -353,19 +412,28 @@ fun DeckCard(
     var isLivePressingLocal by remember(photo.id, isFront) { mutableStateOf(false) }
     val isPlayingLive = isLivePlaying || isLivePressingLocal || isLivePressingExternal
 
-    // 真实显示比例：优先使用已纠偏或 MediaStore 旋转规整后的比例；解码后若发现异常元数据差异 >4% 则自动原地自愈
+    // 真实显示比例：优先使用已纠偏或 MediaStore 旋转规整后的比例；手势/飞行期间锁住几何，落定后应用纠偏
     var decodedAspectRatio by remember(photo.id, photo.uri) {
         mutableStateOf(PhotoDisplayAspectCache.get(photo.id))
     }
-    val effectiveAspectRatio = decodedAspectRatio ?: photo.aspectRatio
-    val cardAspectRatio = remember(effectiveAspectRatio) {
-        deckCardAspectRatio(effectiveAspectRatio)
+    var appliedAspectRatio by remember(photo.id, photo.uri) {
+        mutableStateOf(decodedAspectRatio ?: photo.aspectRatio)
     }
+    LaunchedEffect(decodedAspectRatio, lockGeometry, photo.aspectRatio) {
+        if (!lockGeometry) {
+            val target = decodedAspectRatio ?: photo.aspectRatio
+            if (abs(appliedAspectRatio - target) > 0.001f) {
+                appliedAspectRatio = target
+            }
+        }
+    }
+    activeGeomSlot.imageRatio = appliedAspectRatio
+    activeGeomSlot.previewKey = cardCacheKey
 
     val canLiveLongPress = photo.isLivePhoto && photo.motionVideoLength > 0
 
     val gestureModifier = if (enableGestures) {
-        Modifier.pointerInput(photo.id, canLiveLongPress) {
+        Modifier.pointerInput(photo.id, canLiveLongPress, appliedAspectRatio) {
             detectSnappyTapAndLivePress(
                 doubleTapWindowMs = 135L,
                 enableLongPress = canLiveLongPress,
@@ -381,9 +449,24 @@ fun DeckCard(
                 onTap = { currentOnClick() },
                 onDoubleTap = onDoubleClick?.let {
                     { position ->
-                        val focus = PhotoTransform.imageFocusFromCrop(
-                            position.x, position.y, effectiveAspectRatio, size.width, size.height
-                        )
+                        val g = activeGeomSlot.geometry
+                        val focus = if (g != null) {
+                            mapInnerPointToImageFocus(
+                                localX = position.x - g.insetPx,
+                                localY = position.y - g.insetPx,
+                                sourceAspectRatio = appliedAspectRatio,
+                                innerWidth = g.photo.width,
+                                innerHeight = g.photo.height
+                            )
+                        } else {
+                            mapInnerPointToImageFocus(
+                                localX = position.x,
+                                localY = position.y,
+                                sourceAspectRatio = appliedAspectRatio,
+                                innerWidth = size.width.toFloat(),
+                                innerHeight = size.height.toFloat()
+                            )
+                        }
                         currentOnDoubleClick?.invoke(Offset(focus.x, focus.y))
                     }
                 }
@@ -397,36 +480,56 @@ fun DeckCard(
     val cardBackdrop = if (renderPolicy.allowGlass && hasGlassBadges) rememberLiquidBackdropState() else null
     val activeBadgeBackdrop = if (enableBadgeBackdrop) cardBackdrop else null
 
+    val paperLayoutModifier = Modifier.layout { measurable, constraints ->
+        val fallbackW = ((configuration.screenWidthDp - 48).coerceAtLeast(240) * density.density).roundToInt()
+        val fallbackH = (configuration.screenHeightDp * density.density * 0.78f).roundToInt().coerceAtLeast(240)
+        val availW = if (constraints.hasBoundedWidth) constraints.maxWidth else fallbackW
+        val availH = if (constraints.hasBoundedHeight) constraints.maxHeight else fallbackH
+        val geom = measurePaper(availW, availH, appliedAspectRatio, density.density)
+        activeGeomSlot.geometry = geom
+        activeGeomSlot.imageRatio = appliedAspectRatio
+        activeGeomSlot.previewKey = cardCacheKey
+        val placeable = measurable.measure(Constraints.fixed(geom.outerWidthPx, geom.outerHeightPx))
+        layout(geom.outerWidthPx, geom.outerHeightPx) {
+            placeable.place(0, 0)
+        }
+    }
+
     val cardFrameModifier = modifier
-        .fillMaxWidth()
-        .aspectRatio(cardAspectRatio)
+        .then(paperLayoutModifier)
         .then(if (reuseMovingLayer && !isSimpleMode) MovingCardLayer else Modifier)
         .then(
             if (isSimpleMode) {
                 Modifier
             } else if (MundruPerfTrace.skipVortexCardShadow) {
                 Modifier.graphicsLayer {
-                    shadowElevation = if (hideRimStroke()) 0f else 20.dp.toPx()
-                    shape = PhotoShape
+                    val frameAlpha = latestPaperFrameAlpha().coerceIn(0f, 1f)
+                    shadowElevation = if (hideRimStroke() || frameAlpha <= 0.01f) 0f else 20.dp.toPx() * frameAlpha
+                    shape = dynamicOuterShape
                     clip = false
-                    ambientShadowColor = Color.Black.copy(alpha = 0.06f)
-                    spotShadowColor = Color.Black.copy(alpha = 0.10f)
+                    ambientShadowColor = Color.Black.copy(alpha = 0.06f * frameAlpha)
+                    spotShadowColor = Color.Black.copy(alpha = 0.10f * frameAlpha)
                 }
             } else {
-                Modifier.shadow(
-                    elevation = 20.dp,
-                    shape = PhotoShape,
-                    clip = false,
-                    ambientColor = Color.Black.copy(alpha = 0.06f),
-                    spotColor = Color.Black.copy(alpha = 0.10f)
-                )
+                Modifier.graphicsLayer {
+                    val frameAlpha = latestPaperFrameAlpha().coerceIn(0f, 1f)
+                    shadowElevation = if (frameAlpha <= 0.01f) 0f else 20.dp.toPx() * frameAlpha
+                    shape = dynamicOuterShape
+                    clip = false
+                    ambientShadowColor = Color.Black.copy(alpha = 0.06f * frameAlpha)
+                    spotShadowColor = Color.Black.copy(alpha = 0.10f * frameAlpha)
+                }
             }
         )
         .then(
             if (isSimpleMode || !applySmoothOutline) Modifier
-            else if (reuseMovingLayer) SmoothPhotoOutlineMask
+            else if (reuseMovingLayer) Modifier.smoothPhotoOutlineMask {
+                activeGeomSlot.geometry?.outerRadiusPx ?: defaultOuterRadiusPx
+            }
             else Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                .then(SmoothPhotoOutlineMask)
+                .smoothPhotoOutlineMask {
+                    activeGeomSlot.geometry?.outerRadiusPx ?: defaultOuterRadiusPx
+                }
         )
         .then(gestureModifier)
 
@@ -464,13 +567,29 @@ fun DeckCard(
             .drawWithCache {
                 val w = size.width.coerceAtLeast(1f)
                 val h = size.height.coerceAtLeast(1f)
-                val cornerPx = PhotoCornerRadius.toPx()
-                val sealInset = 0.8f
-                val sealCorner = CornerRadius((cornerPx - sealInset).coerceAtLeast(0f))
-                val sealTopLeft = Offset(sealInset, sealInset)
-                val sealSize = Size((w - sealInset * 2f).coerceAtLeast(1f), (h - sealInset * 2f).coerceAtLeast(1f))
-                val sealColor = Color.Black.copy(alpha = if (isDarkTheme) 0.22f else 0.13f)
-                val sealStroke = Stroke(width = 0.55.dp.toPx())
+                val geom = activeGeomSlot.geometry
+                val insetPx = (geom?.insetPx ?: (DEFAULT_PAPER_INSET_DP * density.density).roundToInt()).toFloat()
+                    .coerceIn(0f, minOf(w, h) * 0.45f)
+                val cornerPx = (geom?.outerRadiusPx ?: PhotoCornerRadius.toPx()).coerceIn(0f, minOf(w, h) * 0.5f)
+                val innerLeft = insetPx
+                val innerTop = insetPx
+                val innerW = (w - insetPx * 2f).coerceAtLeast(1f)
+                val innerH = (h - insetPx * 2f).coerceAtLeast(1f)
+                val innerCornerPx = (geom?.innerRadiusPx ?: (cornerPx - insetPx)).coerceIn(0f, minOf(innerW, innerH) * 0.5f)
+
+                val outerCorner = CornerRadius(cornerPx, cornerPx)
+                val innerCorner = CornerRadius(innerCornerPx, innerCornerPx)
+                val innerTopLeft = Offset(innerLeft, innerTop)
+                val innerSize = Size(innerW, innerH)
+
+                val borderWidthPx = if (isSimpleMode) 1.dp.toPx() else 0.75.dp.toPx()
+                val borderInset = borderWidthPx * 0.5f
+                val borderCorner = CornerRadius((cornerPx - borderInset).coerceAtLeast(0f))
+                val borderTopLeft = Offset(borderInset, borderInset)
+                val borderSize = Size((w - borderInset * 2f).coerceAtLeast(1f), (h - borderInset * 2f).coerceAtLeast(1f))
+                val borderStroke = Stroke(width = borderWidthPx)
+
+                val matStroke = Stroke(width = maxOf(0.5.dp.toPx(), 1f))
 
                 val rimInset = 1.6f
                 val rimCorner = CornerRadius((cornerPx - rimInset).coerceAtLeast(0f))
@@ -481,11 +600,17 @@ fun DeckCard(
                     start = Offset.Zero,
                     end = Offset(w, h)
                 )
-                val rimStroke = Stroke(width = 1.15.dp.toPx())
-                val trashStroke = Stroke(width = 2.6.dp.toPx())
+                val rimStroke = Stroke(width = 1.dp.toPx())
+
+                val trashStrokeWidth = 2.6.dp.toPx()
+                val trashInset = trashStrokeWidth * 0.5f
+                val trashCorner = CornerRadius((cornerPx - trashInset).coerceAtLeast(0f))
+                val trashTopLeft = Offset(trashInset, trashInset)
+                val trashSize = Size((w - trashInset * 2f).coerceAtLeast(1f), (h - trashInset * 2f).coerceAtLeast(1f))
+                val trashStroke = Stroke(width = trashStrokeWidth)
                 val trashWashBrush = Brush.verticalGradient(
                     colors = listOf(
-                        TrashVermilion.copy(alpha = 0.24f),
+                        paperColors.trashHighlight.copy(alpha = 0.28f),
                         Color.Transparent
                     ),
                     startY = 0f,
@@ -493,63 +618,100 @@ fun DeckCard(
                 )
                 val trashRimBrush = Brush.verticalGradient(
                     colors = listOf(
-                        TrashVermilion.copy(alpha = 0.92f),
-                        TrashVermilion.copy(alpha = 0.42f)
+                        paperColors.trashHighlight.copy(alpha = 0.92f),
+                        paperColors.trashHighlight.copy(alpha = 0.42f)
                     )
                 )
-                val outerCorner = CornerRadius(cornerPx, cornerPx)
+                val paperRingPath = Path().apply {
+                    fillType = PathFillType.EvenOdd
+                    addRoundRect(RoundRect(0f, 0f, w, h, outerCorner))
+                    addRoundRect(
+                        RoundRect(
+                            left = innerLeft,
+                            top = innerTop,
+                            right = innerLeft + innerW,
+                            bottom = innerTop + innerH,
+                            cornerRadius = innerCorner
+                        )
+                    )
+                }
 
                 onDrawWithContent {
+                    val frameAlpha = latestPaperFrameAlpha().coerceIn(0f, 1f)
+                    if (frameAlpha > 0.01f) {
+                        drawRoundRect(
+                            color = paperColors.surface,
+                            cornerRadius = outerCorner,
+                            alpha = frameAlpha
+                        )
+                    }
                     drawContent()
                     interactiveDraw?.let { if (badgeImageReady) it() }
-                    // 上滑回收蓄力期：Draw-Phase 零重组零分配绘制精致朱红光学高光边与顶部柔和晕染；
-                    // 常态下以单层半透微光斜角玻璃相框包边（深浅照片皆立体通透，绝无双圈感）
+
                     val glow = resolvedTrashGlow.value
-                    val glassAlpha = (1f - glow * 1.15f).coerceIn(0f, 1f)
+                    val edgeAlpha = ((1f - glow * 1.15f).coerceIn(0f, 1f)) * frameAlpha
+                    if (frameAlpha > 0.01f) {
+                        drawRoundRect(
+                            color = paperColors.innerMatBorder,
+                            topLeft = innerTopLeft,
+                            size = innerSize,
+                            cornerRadius = innerCorner,
+                            alpha = frameAlpha,
+                            style = matStroke
+                        )
+                    }
                     if (isSimpleMode) {
                         if (glow > 0.01f) {
                             drawRoundRect(
-                                color = TrashVermilion,
-                                cornerRadius = outerCorner,
-                                alpha = glow,
+                                color = paperColors.trashHighlight,
+                                topLeft = trashTopLeft,
+                                size = trashSize,
+                                cornerRadius = trashCorner,
+                                alpha = glow * frameAlpha,
                                 style = trashStroke
                             )
-                        } else {
+                        } else if (frameAlpha > 0.01f) {
                             drawRoundRect(
-                                color = sealColor,
-                                topLeft = sealTopLeft,
-                                size = sealSize,
-                                cornerRadius = sealCorner,
-                                style = Stroke(width = 1.dp.toPx())
+                                color = paperColors.outerBorder,
+                                topLeft = borderTopLeft,
+                                size = borderSize,
+                                cornerRadius = borderCorner,
+                                alpha = frameAlpha,
+                                style = borderStroke
                             )
                         }
                     } else {
-                        if (!hideRimStroke() && glassAlpha > 0.01f) {
+                        if (!hideRimStroke() && edgeAlpha > 0.01f) {
                             drawRoundRect(
-                                color = sealColor.copy(alpha = sealColor.alpha * glassAlpha),
-                                topLeft = sealTopLeft,
-                                size = sealSize,
-                                cornerRadius = sealCorner,
-                                style = sealStroke
+                                color = paperColors.outerBorder,
+                                topLeft = borderTopLeft,
+                                size = borderSize,
+                                cornerRadius = borderCorner,
+                                alpha = edgeAlpha,
+                                style = borderStroke
                             )
                             drawRoundRect(
                                 brush = rimBrush,
                                 topLeft = rimTopLeft,
                                 size = rimSize,
                                 cornerRadius = rimCorner,
-                                alpha = glassAlpha,
+                                alpha = edgeAlpha,
                                 style = rimStroke
                             )
                         }
-                        if (glow > 0.01f) {
-                            drawRect(
-                                brush = trashWashBrush,
-                                alpha = glow
-                            )
+                        if (glow > 0.01f && frameAlpha > 0.01f) {
+                            clipPath(paperRingPath) {
+                                drawRect(
+                                    brush = trashWashBrush,
+                                    alpha = glow * frameAlpha
+                                )
+                            }
                             drawRoundRect(
                                 brush = trashRimBrush,
-                                cornerRadius = outerCorner,
-                                alpha = glow,
+                                topLeft = trashTopLeft,
+                                size = trashSize,
+                                cornerRadius = trashCorner,
+                                alpha = glow * frameAlpha,
                                 style = trashStroke
                             )
                         }
@@ -557,271 +719,303 @@ fun DeckCard(
                 }
             }
 
-        Box(modifier = contentBoxModifier) {
-            // 底层静态图片 + 实况层（作为角标液态玻璃的兄弟采样底层；漩涡期间暂停离屏复录）
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .then(
-                        if (showLoadingSurface) {
-                            Modifier.background(
-                                Brush.verticalGradient(listOf(MaterialTheme.colorScheme.surface, scrimColor))
+        Layout(
+            modifier = contentBoxModifier,
+            content = {
+                Box(
+                    modifier = Modifier
+                        .graphicsLayer {
+                            clip = true
+                            shape = dynamicInnerShape
+                        }
+                ) {
+                    // 底层静态图片 + 实况层（作为角标液态玻璃的兄弟采样底层；漩涡期间暂停离屏复录）
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .then(
+                                if (showLoadingSurface) {
+                                    Modifier.background(
+                                        Brush.verticalGradient(listOf(MaterialTheme.colorScheme.surface, scrimColor))
+                                    )
+                                } else Modifier
                             )
-                        } else Modifier
-                    )
-                    .then(
-                        if (cardBackdrop != null) {
-                            Modifier.liquidBackdropSource(
-                                cardBackdrop,
-                                enabled = enableBadgeBackdrop,
-                                invalidationKey = badgeImageReady
+                            .then(
+                                if (cardBackdrop != null) {
+                                    Modifier.liquidBackdropSource(
+                                        cardBackdrop,
+                                        enabled = enableBadgeBackdrop,
+                                        invalidationKey = badgeImageReady
+                                    )
+                                } else Modifier
                             )
-                        } else Modifier
-                    )
-            ) {
-                // A prewarmed static photo already has its final pixels. Keep Coil's
-                // drawable path for animations, badge sources and aspect repairs.
-                if (ready != null) {
-                    Image(
-                        bitmap = ready,
-                        contentDescription = photo.displayName,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                    LaunchedEffect(ready) {
-                        if (!badgeImageReady) badgeImageReady = true
-                        onImageLoaded?.invoke(true)
+                    ) {
+                        // A prewarmed static photo already has its final pixels. Keep Coil's
+                        // drawable path for animations, badge sources and aspect repairs.
+                        if (ready != null) {
+                            Image(
+                                bitmap = ready,
+                                contentDescription = photo.displayName,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            LaunchedEffect(ready) {
+                                if (!badgeImageReady) badgeImageReady = true
+                                onImageLoaded?.invoke(true)
+                            }
+                        } else if (!deferImage) {
+                            AsyncImage(
+                                model = cardImageRequest,
+                                onSuccess = { state ->
+                                    badgeImageReady = true
+                                    val drawable = state.result.drawable
+                                    val anim = drawable as? Animatable
+                                    animatedFace = anim != null
+                                    animatableDrawable = anim
+                                    if (anim != null) {
+                                        if (latestShouldPlayAnim) {
+                                            if (!anim.isRunning) anim.start()
+                                        } else {
+                                            if (anim.isRunning) anim.stop()
+                                        }
+                                    }
+                                    val dw = drawable.intrinsicWidth
+                                    val dh = drawable.intrinsicHeight
+                                    if (dw > 0 && dh > 0) {
+                                        val actualRatio = dw.toFloat() / dh.toFloat()
+                                        if (photo.needsDeckAspectCorrection(actualRatio)) {
+                                            PhotoDisplayAspectCache.put(photo.id, actualRatio)
+                                            if (decodedAspectRatio == null || abs(decodedAspectRatio!! - actualRatio) > 0.01f) {
+                                                decodedAspectRatio = actualRatio
+                                            }
+                                        }
+                                    }
+                                    onImageLoaded?.invoke(true)
+                                },
+                                onError = { onImageLoaded?.invoke(false) },
+                                contentDescription = photo.displayName,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+
+                        // 实况照片播放器层（播放激活时平滑浮现渲染，保持等比裁切，绝不拉伸变形）
+                        if (photo.isLivePhoto && photo.motionVideoLength > 0) {
+                            // A retained card keeps its image, but never retains an active player offstage.
+                            key(isFront) {
+                                MotionPhotoPlayer(
+                                    imageUri = photo.uri,
+                                    videoOffset = photo.motionVideoOffset,
+                                    videoLength = photo.motionVideoLength,
+                                    isPlaying = isPlayingLive,
+                                    scaleType = MotionScaleType.CROP,
+                                    photoWidth = photo.width,
+                                    photoHeight = photo.height,
+                                    onPlaybackComplete = {
+                                        isLivePlaying = false
+                                    },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                        }
                     }
-                } else if (!deferImage) {
-                    AsyncImage(
-                        model = cardImageRequest,
-                        onSuccess = { state ->
-                            badgeImageReady = true
-                            val drawable = state.result.drawable
-                            val anim = drawable as? Animatable
-                            animatedFace = anim != null
-                            animatableDrawable = anim
-                            if (anim != null) {
-                                if (latestShouldPlayAnim) {
-                                    if (!anim.isRunning) anim.start()
-                                } else {
-                                    if (anim.isRunning) anim.stop()
+
+                    // HDR、实况照片（Live Photo）与 GIF 动图真·液态玻璃折射徽标组（位于内图左上角，距内边 10dp）
+                    if (isFront && (photo.isHdr || photo.isLivePhoto || isGif)) {
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (isGif) {
+                                LiquidGlassSurface(
+                                    backdrop = activeBadgeBackdrop,
+                                    isDark = true,
+                                    cornerRadius = 11.dp,
+                                    blurRadius = 12.dp,
+                                    refractionStrengthDp = 8.dp,
+                                    tintColor = if (activeBadgeBackdrop != null) Color(0x520E1016) else Color(0x88101218),
+                                    elevation = 4.dp,
+                                    pressBounce = false,
+                                    staticBackdropCache = true,
+                                    backdropCacheKey = photo.id to badgeImageReady,
+                                    modifier = Modifier.pointerInput(photo.id, enableBadgeGestures) {
+                                        if (!enableBadgeGestures) return@pointerInput
+                                        detectTapGestures(onTap = { HapticFeedback.tick(context) })
+                                    }
+                                ) {
+                                    Text(
+                                        text = "GIF",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                    )
                                 }
                             }
-                            val dw = drawable.intrinsicWidth
-                            val dh = drawable.intrinsicHeight
-                            if (dw > 0 && dh > 0) {
-                                val actualRatio = dw.toFloat() / dh.toFloat()
-                                if (photo.needsDeckAspectCorrection(actualRatio)) {
-                                    PhotoDisplayAspectCache.put(photo.id, actualRatio)
-                                    if (decodedAspectRatio == null || abs(decodedAspectRatio!! - actualRatio) > 0.01f) {
-                                        decodedAspectRatio = actualRatio
+
+                            if (photo.isHdr) {
+                                LiquidGlassSurface(
+                                    backdrop = activeBadgeBackdrop,
+                                    isDark = true,
+                                    cornerRadius = 11.dp,
+                                    blurRadius = 12.dp,
+                                    refractionStrengthDp = 8.dp,
+                                    tintColor = if (activeBadgeBackdrop != null) Color(0x520E1016) else Color(0x88101218),
+                                    elevation = 4.dp,
+                                    pressBounce = false,
+                                    staticBackdropCache = true,
+                                    backdropCacheKey = photo.id to badgeImageReady,
+                                    modifier = Modifier.pointerInput(photo.id, enableBadgeGestures) {
+                                        if (!enableBadgeGestures) return@pointerInput
+                                        detectTapGestures(onTap = { HapticFeedback.tick(context) })
+                                    }
+                                ) {
+                                    Text(
+                                        text = "HDR",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+
+                            if (photo.isLivePhoto) {
+                                LiquidGlassSurface(
+                                    backdrop = activeBadgeBackdrop,
+                                    isDark = true,
+                                    cornerRadius = 11.dp,
+                                    blurRadius = 12.dp,
+                                    refractionStrengthDp = 8.dp,
+                                    tintColor = if (isPlayingLive) Color(0x991E824C) else if (activeBadgeBackdrop != null) Color(0x520E1016) else Color(0x88101218),
+                                    elevation = 4.dp,
+                                    pressBounce = false,
+                                    staticBackdropCache = !isPlayingLive,
+                                    backdropCacheKey = photo.id to badgeImageReady,
+                                    modifier = Modifier.pointerInput(photo.id, enableBadgeGestures, photo.motionVideoLength) {
+                                        if (!enableBadgeGestures || photo.motionVideoLength <= 0) return@pointerInput
+                                        detectTapGestures(
+                                            onTap = {
+                                                HapticFeedback.click(context)
+                                                isLivePlaying = !isLivePlaying
+                                            },
+                                            onLongPress = {
+                                                if (!isLivePlaying) {
+                                                    HapticFeedback.tick(context)
+                                                    isLivePressingLocal = true
+                                                }
+                                            },
+                                            onPress = {
+                                                try {
+                                                    tryAwaitRelease()
+                                                } finally {
+                                                    isLivePressingLocal = false
+                                                }
+                                            }
+                                        )
+                                    }
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(
+                                            text = if (isPlayingLive) "▶ 播放中" else "LIVE",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White
+                                        )
                                     }
                                 }
                             }
-                            onImageLoaded?.invoke(true)
-                        },
-                        onError = { onImageLoaded?.invoke(false) },
-                        contentDescription = photo.displayName,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
+                        }
+                    }
 
-                // 实况照片播放器层（播放激活时平滑浮现渲染，保持等比裁切，绝不拉伸变形）
-                if (photo.isLivePhoto && photo.motionVideoLength > 0) {
-                    // A retained card keeps its image, but never retains an active player offstage.
-                    key(isFront) {
-                        MotionPhotoPlayer(
-                            imageUri = photo.uri,
-                            videoOffset = photo.motionVideoOffset,
-                            videoLength = photo.motionVideoLength,
-                            isPlaying = isPlayingLive,
-                            scaleType = MotionScaleType.CROP,
-                            photoWidth = photo.width,
-                            photoHeight = photo.height,
-                            onPlaybackComplete = {
-                                isLivePlaying = false
-                            },
-                            modifier = Modifier.fillMaxSize()
+                    if (isFront && showFileSize) {
+                        val sizeLabel = remember(photo.size) { formatFileSize(photo.size) }
+                        val sizePillShape = remember { RoundedCornerShape(11.dp) }
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(10.dp)
+                                .then(
+                                    if (isSimpleMode) {
+                                        Modifier
+                                            .background(Color(0xFF181B24), sizePillShape)
+                                            .border(1.dp, Color.White.copy(alpha = 0.24f), sizePillShape)
+                                    } else {
+                                        Modifier.drawWithCache {
+                                            val r = 11.dp.toPx()
+                                            val corner = CornerRadius(r, r)
+                                            val bodyBrush = Brush.linearGradient(
+                                                colors = listOf(Color(0xBC181B24), Color(0xCC0D0F15)),
+                                                start = Offset.Zero,
+                                                end = Offset(size.width, size.height)
+                                            )
+                                            val rimBrush = Brush.linearGradient(
+                                                colors = listOf(
+                                                    Color.White.copy(alpha = 0.44f),
+                                                    Color.White.copy(alpha = 0.16f),
+                                                    Color.White.copy(alpha = 0.08f),
+                                                    Color.White.copy(alpha = 0.26f)
+                                                ),
+                                                start = Offset.Zero,
+                                                end = Offset(size.width, size.height)
+                                            )
+                                            val rimStroke = Stroke(width = 0.8.dp.toPx())
+                                            onDrawWithContent {
+                                                drawRoundRect(brush = bodyBrush, cornerRadius = corner)
+                                                drawContent()
+                                                drawRoundRect(brush = rimBrush, cornerRadius = corner, style = rimStroke)
+                                            }
+                                        }
+                                    }
+                                )
+                        ) {
+                            Text(
+                                text = sizeLabel,
+                                maxLines = 1,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    // API 28~30 降级遮罩：仅在 Android 12 以下渲染，通过动态 alpha 降低对比度，不拦截事件
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    alpha = depthScrimAlpha().coerceIn(0f, 1f)
+                                }
+                                .background(scrimColor)
                         )
                     }
                 }
             }
-
-            // HDR、实况照片（Live Photo）与 GIF 动图真·液态玻璃折射徽标组（静态一次烘焙 + 漩涡零嵌套开销）
-            if (isFront && (photo.isHdr || photo.isLivePhoto || isGif)) {
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (isGif) {
-                        LiquidGlassSurface(
-                            backdrop = activeBadgeBackdrop,
-                            isDark = true,
-                            cornerRadius = 11.dp,
-                            blurRadius = 12.dp,
-                            refractionStrengthDp = 8.dp,
-                            tintColor = if (activeBadgeBackdrop != null) Color(0x520E1016) else Color(0x88101218),
-                            elevation = 4.dp,
-                            pressBounce = false,
-                            staticBackdropCache = true,
-                            backdropCacheKey = photo.id to badgeImageReady,
-                            modifier = Modifier.pointerInput(photo.id, enableBadgeGestures) {
-                                if (!enableBadgeGestures) return@pointerInput
-                                detectTapGestures(onTap = { HapticFeedback.tick(context) })
-                            }
-                        ) {
-                            Text(
-                                text = "GIF",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = Color.White,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-
-                    if (photo.isHdr) {
-                        LiquidGlassSurface(
-                            backdrop = activeBadgeBackdrop,
-                            isDark = true,
-                            cornerRadius = 11.dp,
-                            blurRadius = 12.dp,
-                            refractionStrengthDp = 8.dp,
-                            tintColor = if (activeBadgeBackdrop != null) Color(0x520E1016) else Color(0x88101218),
-                            elevation = 4.dp,
-                            pressBounce = false,
-                            staticBackdropCache = true,
-                            backdropCacheKey = photo.id to badgeImageReady,
-                            modifier = Modifier.pointerInput(photo.id, enableBadgeGestures) {
-                                if (!enableBadgeGestures) return@pointerInput
-                                detectTapGestures(onTap = { HapticFeedback.tick(context) })
-                            }
-                        ) {
-                            Text(
-                                text = "HDR",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = Color.White,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-
-                    if (photo.isLivePhoto) {
-                        LiquidGlassSurface(
-                            backdrop = activeBadgeBackdrop,
-                            isDark = true,
-                            cornerRadius = 11.dp,
-                            blurRadius = 12.dp,
-                            refractionStrengthDp = 8.dp,
-                            tintColor = if (isPlayingLive) Color(0x991E824C) else if (activeBadgeBackdrop != null) Color(0x520E1016) else Color(0x88101218),
-                            elevation = 4.dp,
-                            pressBounce = false,
-                            staticBackdropCache = !isPlayingLive,
-                            backdropCacheKey = photo.id to badgeImageReady,
-                            modifier = Modifier.pointerInput(photo.id, enableBadgeGestures, photo.motionVideoLength) {
-                                if (!enableBadgeGestures || photo.motionVideoLength <= 0) return@pointerInput
-                                detectTapGestures(
-                                    onTap = {
-                                        HapticFeedback.click(context)
-                                        isLivePlaying = !isLivePlaying
-                                    },
-                                    onLongPress = {
-                                        if (!isLivePlaying) {
-                                            HapticFeedback.tick(context)
-                                            isLivePressingLocal = true
-                                        }
-                                    },
-                                    onPress = {
-                                        try {
-                                            tryAwaitRelease()
-                                        } finally {
-                                            isLivePressingLocal = false
-                                        }
-                                    }
-                                )
-                            }
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                            ) {
-                                Text(
-                                    text = if (isPlayingLive) "▶ 播放中" else "LIVE",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (isFront && showFileSize) {
-                val sizeLabel = remember(photo.size) { formatFileSize(photo.size) }
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(16.dp)
-                        .drawWithCache {
-                            val r = 11.dp.toPx()
-                            val corner = CornerRadius(r, r)
-                            val bodyBrush = Brush.linearGradient(
-                                colors = listOf(Color(0xBC181B24), Color(0xCC0D0F15)),
-                                start = Offset.Zero,
-                                end = Offset(size.width, size.height)
-                            )
-                            val rimBrush = Brush.linearGradient(
-                                colors = listOf(
-                                    Color.White.copy(alpha = 0.44f),
-                                    Color.White.copy(alpha = 0.16f),
-                                    Color.White.copy(alpha = 0.08f),
-                                    Color.White.copy(alpha = 0.26f)
-                                ),
-                                start = Offset.Zero,
-                                end = Offset(size.width, size.height)
-                            )
-                            val rimStroke = Stroke(width = 0.8.dp.toPx())
-                            onDrawWithContent {
-                                drawRoundRect(brush = bodyBrush, cornerRadius = corner)
-                                drawContent()
-                                drawRoundRect(brush = rimBrush, cornerRadius = corner, style = rimStroke)
-                            }
-                        }
-                ) {
-                    Text(
-                        text = sizeLabel,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
-                }
-            }
-
-            // API 28~30 降级遮罩：仅在 Android 12 以下渲染，通过动态 alpha 降低对比度，不拦截事件
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            alpha = depthScrimAlpha().coerceIn(0f, 1f)
-                        }
-                        .background(scrimColor)
-                )
+        ) { measurables, constraints ->
+            val outerW = constraints.maxWidth.coerceAtLeast(1)
+            val outerH = constraints.maxHeight.coerceAtLeast(1)
+            val insetPx = (activeGeomSlot.geometry?.insetPx ?: (DEFAULT_PAPER_INSET_DP * density.density).roundToInt())
+                .coerceIn(0, ((minOf(outerW, outerH) - 1) / 2).coerceAtLeast(0))
+            val innerW = (outerW - insetPx * 2).coerceAtLeast(1)
+            val innerH = (outerH - insetPx * 2).coerceAtLeast(1)
+            val child = measurables.first().measure(Constraints.fixed(innerW, innerH))
+            layout(outerW, outerH) {
+                child.place(insetPx, insetPx)
             }
         }
     }
 
     Surface(
-        shape = PhotoShape,
-        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = dynamicOuterShape,
+        color = Color.Transparent,
         modifier = cardFrameModifier
     ) {
         cardInnerContent()

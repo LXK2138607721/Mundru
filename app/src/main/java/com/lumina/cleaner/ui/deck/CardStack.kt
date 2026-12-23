@@ -19,6 +19,7 @@ import androidx.compose.runtime.MutableFloatState
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -37,12 +38,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
-import com.lumina.cleaner.core.model.PhotoDisplayAspectCache
 import com.lumina.cleaner.core.model.PhotoItem
 import com.lumina.cleaner.core.util.HapticFeedback
 import com.lumina.cleaner.core.util.MundruPerfTrace
 import com.lumina.cleaner.ui.glass.LiquidBackdropState
-import com.lumina.cleaner.ui.viewer.PhotoTransform
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -74,9 +73,9 @@ fun CardStack(
     onSwipeLeft: (PhotoItem) -> Unit,
     onSwipeRight: () -> Unit,
     onSwipeUp: (PhotoItem) -> Unit,
-    onClickPhoto: (PhotoItem, Rect?) -> Unit = { _, _ -> },
+    onClickPhoto: (PhotoItem, DeckViewerSource?) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
-    onDoubleClickPhoto: (PhotoItem, Offset, Rect?) -> Unit = { photo, _, bounds -> onClickPhoto(photo, bounds) },
+    onDoubleClickPhoto: (PhotoItem, Offset, DeckViewerSource?) -> Unit = { photo, _, source -> onClickPhoto(photo, source) },
     showFileSize: Boolean = false,
     trashTargetInRootProvider: () -> Offset? = { null },
     trashPullState: MutableFloatState? = null,
@@ -92,7 +91,10 @@ fun CardStack(
     startupPlaceholderIds: Set<Long> = emptySet(),
     onPhotoLoad: ((photoId: Long, succeeded: Boolean) -> Unit)? = null,
     onInteractiveDraw: ((photoId: Long) -> Unit)? = null,
-    batchGeneration: Int = 0
+    batchGeneration: Int = 0,
+    viewingPhotoId: Long? = null,
+    viewerHasSourceBounds: Boolean = false,
+    viewerProgressProvider: () -> Float = { 0f }
 ) {
     if (photos.isEmpty() || currentIndex >= photos.size) {
         return
@@ -132,7 +134,8 @@ fun CardStack(
     val motion = remember(currentPhoto.id) { motionController.motionFor(currentPhoto.id) }
 
     val stageLayoutRef = remember { arrayOfNulls<LayoutCoordinates>(1) }
-    val frontRestingBoundsRef = remember(currentPhoto.id) { arrayOfNulls<Rect>(1) }
+    val frontRestingBoundsRef = remember(currentPhoto.id, batchGeneration) { arrayOfNulls<DeckFrontCardBounds>(1) }
+    val isPointerDraggingState = remember { mutableStateOf(false) }
 
     // 生产环境手势协同器：持有真实生命周期，管理双动画协调、照片身份守卫、无缝打断与景深连续过渡
     val coordinator = remember(frameRate) { DeckGestureCoordinator(coroutineScope, frameRate) }
@@ -140,6 +143,7 @@ fun CardStack(
     // 通过 rememberUpdatedState 提供最新状态给永不重启的 pointerInput(Unit)
     val latestPhotos by rememberUpdatedState(photos)
     val latestIndex by rememberUpdatedState(currentIndex)
+    val latestBatchGeneration by rememberUpdatedState(batchGeneration)
     val latestMotion by rememberUpdatedState(motion)
     val latestFrontBoundsRef by rememberUpdatedState(frontRestingBoundsRef)
     val latestTrashTargetProvider by rememberUpdatedState(trashTargetInRootProvider)
@@ -251,12 +255,14 @@ fun CardStack(
                     val idxNow = latestIndex
                     if (photosNow.isEmpty() || idxNow >= photosNow.size) return@awaitEachGesture
 
+                    val activeBatchGen = latestBatchGeneration
                     var activePhoto: PhotoItem
                     var activeMotion: DeckCardMotionState
                     var activeHasPrev: Boolean
                     var wasFlushed = false
 
                     if (coordinator.isCommittingSwipe) {
+                        latestFrontBoundsRef[0] = null
                         val oldId = coordinator.currentPhotoId
                         val oldMotion = motionController.motionPool[oldId]
                         val oldOffsetX = oldMotion?.currentOffsetX ?: 0f
@@ -417,6 +423,7 @@ fun CardStack(
                                         }
 
                                         isDragActive = true
+                                        isPointerDraggingState.value = true
                                         velocityTracker.resetTracking()
                                         velocityTracker.addPosition(downTimeMs, downPos)
                                         velocityTracker.addPosition(change.uptimeMillis, change.position)
@@ -521,6 +528,7 @@ fun CardStack(
                     } finally {
                         refreshRate?.releaseHighRefreshRate(down)
                         isPointerPressed = false
+                        isPointerDraggingState.value = false
                         longPressJob?.cancel()
                         if (longPressed) {
                             motionController.livePressingPhotoId = null
@@ -667,7 +675,10 @@ fun CardStack(
                                     latestPhotos, activePhoto.id, ReleaseAction.COMMIT_UP
                                 )
 
-                                val cardCenter = latestFrontBoundsRef[0]?.center
+                                val validBounds = latestFrontBoundsRef[0]?.takeIf {
+                                    it.photoId == activePhoto.id && it.batchGeneration == activeBatchGen
+                                }
+                                val cardCenter = validBounds?.outerInRoot?.center
                                     ?: Offset(latestScreenW * 0.5f, latestScreenH * 0.5f)
                                 val targetCenter = latestTrashTargetProvider()
                                     ?: Offset(latestScreenW * 0.88f, latestScreenH * 0.08f)
@@ -738,9 +749,15 @@ fun CardStack(
 
                     val layout = stageLayoutRef[0]
                     val rootTap = layout?.localToRoot(lastChangePos)
-                    val cardBounds = if (wasFlushed) null else latestFrontBoundsRef[0]
+                    val cardBounds = if (wasFlushed) {
+                        null
+                    } else {
+                        latestFrontBoundsRef[0]?.takeIf {
+                            it.photoId == activePhoto.id && it.batchGeneration == activeBatchGen
+                        }
+                    }
                     val hitCard = when {
-                        cardBounds != null && rootTap != null -> cardBounds.inflate(16f).contains(rootTap)
+                        cardBounds != null && rootTap != null -> cardBounds.outerInRoot.inflate(16f).contains(rootTap)
                         else -> true // 刚抢先落定新图时允许直接打开，不因旧图 bounds 误拦截
                     }
                     if (!hitCard) return@awaitEachGesture
@@ -755,18 +772,26 @@ fun CardStack(
                         pendingTapJob = null
                         lastTapPhotoId = -1L
 
-                        val focus = if (cardBounds != null && rootTap != null && cardBounds.width > 1f && cardBounds.height > 1f) {
-                            val localX = (rootTap.x - cardBounds.left).coerceIn(0f, cardBounds.width)
-                            val localY = (rootTap.y - cardBounds.top).coerceIn(0f, cardBounds.height)
-                            val f = PhotoTransform.imageFocusFromCrop(
-                                localX, localY, PhotoDisplayAspectCache.resolve(activePhoto),
-                                cardBounds.width.toInt(), cardBounds.height.toInt()
+                        val focus = if (cardBounds != null && rootTap != null &&
+                            cardBounds.innerInRoot.width > 1f && cardBounds.innerInRoot.height > 1f
+                        ) {
+                            val inner = cardBounds.innerInRoot
+                            val f = mapInnerPointToImageFocus(
+                                localX = rootTap.x - inner.left,
+                                localY = rootTap.y - inner.top,
+                                sourceAspectRatio = cardBounds.imageRatio,
+                                innerWidth = inner.width,
+                                innerHeight = inner.height
                             )
                             Offset(f.x, f.y)
                         } else {
                             Offset(0.5f, 0.5f)
                         }
-                        latestOnDoubleClickPhoto(activePhoto, focus, cardBounds)
+                        if (latestBatchGeneration == activeBatchGen &&
+                            latestPhotos.getOrNull(latestIndex)?.id == activePhoto.id
+                        ) {
+                            latestOnDoubleClickPhoto(activePhoto, focus, cardBounds?.toViewerSource())
+                        }
                     } else {
                         pendingTapJob?.cancel()
                         lastTapPhotoId = activePhoto.id
@@ -784,9 +809,13 @@ fun CardStack(
                                 latestGesturesEnabled &&
                                 !coordinator.isDragging &&
                                 !coordinator.isCommittingSwipe &&
+                                latestBatchGeneration == activeBatchGen &&
                                 latestPhotos.getOrNull(latestIndex)?.id == tappedPhoto.id
                             ) {
-                                latestOnClickPhoto(tappedPhoto, tappedBounds ?: latestFrontBoundsRef[0])
+                                val resolvedBounds = (tappedBounds ?: latestFrontBoundsRef[0])?.takeIf {
+                                    it.photoId == tappedPhoto.id && it.batchGeneration == activeBatchGen
+                                }
+                                latestOnClickPhoto(tappedPhoto, resolvedBounds?.toViewerSource())
                             }
                         }
                     }
@@ -898,7 +927,23 @@ fun CardStack(
             }
             val isExitingLeft = motionController.exitingLeftPhotoId == photo.id
             val isSettlingReturn = motionController.settlingReturnPhotoId == photo.id
-            Box(Modifier.fillMaxWidth().zIndex(role.ordinal.toFloat()).then(layerModifier)) {
+            val cardGeometrySlot = remember(photo.id) { DeckCardGeometrySlot() }
+            val isViewingThisCard = isFront && viewingPhotoId == photo.id && viewerHasSourceBounds
+            val cardPaperAlphaProvider: () -> Float = if (isViewingThisCard) {
+                { stagePaperAlphaForViewerProgress(viewerProgressProvider()) }
+            } else {
+                { 1f }
+            }
+            val lockCardGeometry = isFront && (
+                isPointerDraggingState.value ||
+                    activeFrontMotion.returnStart != null ||
+                    activeFrontMotion.trashArcStart != null ||
+                    isViewingThisCard
+                )
+            Box(
+                modifier = Modifier.fillMaxWidth().zIndex(role.ordinal.toFloat()).then(layerModifier),
+                contentAlignment = Alignment.Center
+            ) {
                 DeckCard(
                     photo = photo,
                     showFileSize = showFileSize,
@@ -910,9 +955,13 @@ fun CardStack(
                     cacheFixedBlur = !isSimpleMode && (visualSlot == 2 || (visualSlot == 3 && !isVortexActive)) && photo.canReuseDeckBitmap(),
                     cacheVortexBlur = !isSimpleMode && visualSlot == 1 && isVortexActive && photo.canReuseDeckBitmap(),
                     depthLayer = if (Build.VERSION.SDK_INT >= 31) groupedCard?.depth(visualSlot >= 2) else null,
-                    cacheMovingCard = !isSimpleMode && ((isFront && motion.returnStart == null && motion.trashArcStart == null) || isExitingLeft),
+                    cacheMovingCard = !isSimpleMode && !isViewingThisCard &&
+                        ((isFront && motion.returnStart == null && motion.trashArcStart == null) || isExitingLeft),
                     deferImage = role == DeckRole.FOURTH && promotedRoleOffset == 0 && (isVortexActive || !gesturesEnabled),
                     showLoadingSurface = photo.id in startupPlaceholderIds,
+                    lockGeometry = lockCardGeometry,
+                    paperFrameAlphaProvider = cardPaperAlphaProvider,
+                    geometrySlot = cardGeometrySlot,
                     onImageLoaded = onPhotoLoadedCallback,
                     onInteractiveDraw = onInteractiveDrawCallback?.takeIf {
                         isFront && gesturesEnabled && !isVortexActive && photo.id !in startupPlaceholderIds
@@ -920,10 +969,14 @@ fun CardStack(
                     modifier = deckVisualFrontCardModifier(
                         isVisualFront = isVisualFront,
                         isFront = isFront,
+                        photoId = photo.id,
+                        batchGeneration = batchGeneration,
+                        isVortexActive = isVortexActive,
                         activeFrontMotion = activeFrontMotion,
                         activeFrontHasPrev = activeFrontHasPrev,
                         horizontalThreshold = horizontalThreshold,
                         verticalThreshold = verticalThreshold,
+                        geometrySlot = cardGeometrySlot,
                         frontRestingBoundsRef = frontRestingBoundsRef
                     ),
                     // 卡片主体单击/双击/长按已由外层稳定统一手势层零延迟接管；徽标继续独立隔离交互

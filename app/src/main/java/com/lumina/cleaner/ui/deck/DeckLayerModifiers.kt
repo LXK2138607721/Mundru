@@ -368,23 +368,51 @@ internal fun GraphicsLayerScope.applyRearDepthTransform(
 internal fun deckVisualFrontCardModifier(
     isVisualFront: Boolean,
     isFront: Boolean,
+    photoId: Long,
+    batchGeneration: Int,
+    isVortexActive: Boolean,
     activeFrontMotion: DeckCardMotionState,
     activeFrontHasPrev: Boolean,
     horizontalThreshold: Float,
     verticalThreshold: Float,
-    frontRestingBoundsRef: Array<Rect?>
+    geometrySlot: DeckCardGeometrySlot,
+    frontRestingBoundsRef: Array<DeckFrontCardBounds?>
 ): Modifier {
     if (!isVisualFront) return Modifier
     return Modifier
         .then(
             if (isFront) {
                 Modifier.onGloballyPositioned { coords ->
-                    if (activeFrontMotion.returnStart == null &&
+                    if (!isVortexActive &&
+                        activeFrontMotion.returnStart == null &&
                         activeFrontMotion.trashArcStart == null &&
                         abs(activeFrontMotion.currentOffsetX) < 0.5f &&
                         abs(activeFrontMotion.currentOffsetY) < 0.5f
                     ) {
-                        frontRestingBoundsRef[0] = coords.boundsInRoot()
+                        val outer = coords.boundsInRoot()
+                        val geom = geometrySlot.geometry
+                        if (outer.width > 1f && outer.height > 1f && geom != null) {
+                            val sx = outer.width / geom.outerWidthPx.toFloat().coerceAtLeast(1f)
+                            val sy = outer.height / geom.outerHeightPx.toFloat().coerceAtLeast(1f)
+                            val insetX = geom.insetPx * sx
+                            val insetY = geom.insetPx * sy
+                            val inner = Rect(
+                                left = outer.left + insetX,
+                                top = outer.top + insetY,
+                                right = (outer.right - insetX).coerceAtLeast(outer.left + insetX + 1f),
+                                bottom = (outer.bottom - insetY).coerceAtLeast(outer.top + insetY + 1f)
+                            )
+                            val scaledInnerRadius = geom.innerRadiusPx * minOf(sx, sy)
+                            frontRestingBoundsRef[0] = DeckFrontCardBounds(
+                                photoId = photoId,
+                                batchGeneration = batchGeneration,
+                                outerInRoot = outer,
+                                innerInRoot = inner,
+                                innerRadiusPx = scaledInnerRadius,
+                                imageRatio = geometrySlot.imageRatio,
+                                previewKey = geometrySlot.previewKey
+                            )
+                        }
                     }
                 }
             } else Modifier

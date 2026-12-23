@@ -64,6 +64,7 @@ import com.lumina.cleaner.ui.deck.DeckEnrichmentController
 import com.lumina.cleaner.ui.deck.DeckFastThumbCache
 import com.lumina.cleaner.ui.deck.DeckIdleWorkPolicy
 import com.lumina.cleaner.ui.deck.DeckSessionState
+import com.lumina.cleaner.ui.deck.DeckViewerSource
 import com.lumina.cleaner.ui.deck.MainDeckStage
 import com.lumina.cleaner.ui.deck.deckCardMemoryCacheKey
 import com.lumina.cleaner.ui.deck.deckCardTargetWidthPx
@@ -222,7 +223,8 @@ internal fun MainScreenHost(
     // 沉浸大图共享几何源坐标与缩放焦点
     var viewingPhoto by remember { mutableStateOf<PhotoItem?>(null) }
     var viewingZoomFocus by remember { mutableStateOf<Offset?>(null) }
-    var viewingSourceBounds by remember { mutableStateOf<Rect?>(null) }
+    var viewingSource by remember { mutableStateOf<DeckViewerSource?>(null) }
+    val viewerTransitionProgress = remember { mutableFloatStateOf(0f) }
     var reloadBatchJob by remember { mutableStateOf<Job?>(null) }
     var backgroundLibrarySyncJob by remember { mutableStateOf<Job?>(null) }
 
@@ -692,9 +694,13 @@ internal fun MainScreenHost(
                 trashImpactTrigger = trashImpactTrigger,
                 onTrashArcImpact = { trashImpactTrigger++ },
                 isViewingPhoto = viewingPhoto != null,
-                onOpenViewer = { photo, focus, bounds ->
-                    viewingSourceBounds = bounds
+                viewingPhotoId = viewingPhoto?.id,
+                viewerHasSourceBounds = viewingSource != null,
+                viewerProgressProvider = { viewerTransitionProgress.floatValue },
+                onOpenViewer = { photo, focus, source ->
+                    viewingSource = source
                     viewingZoomFocus = focus
+                    viewerTransitionProgress.floatValue = 0f
                     viewingPhoto = photo
                 },
                 onRequestRequiredPermissions = onRequestRequiredPermissions,
@@ -892,10 +898,12 @@ internal fun MainScreenHost(
         PhotoViewerOverlay(
             photo = photo,
             initialZoomFocus = viewingZoomFocus,
-            sourceBounds = viewingSourceBounds,
+            viewerSource = viewingSource,
+            onTransitionProgress = { viewerTransitionProgress.floatValue = it },
             onDismiss = {
                 viewingPhoto = null
-                viewingSourceBounds = null
+                viewingSource = null
+                viewerTransitionProgress.floatValue = 0f
             }
         )
     }

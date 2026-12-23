@@ -124,7 +124,10 @@ internal fun MainDeckStage(
     trashImpactTrigger: Int,
     onTrashArcImpact: () -> Unit,
     isViewingPhoto: Boolean,
-    onOpenViewer: (photo: PhotoItem, focus: Offset?, bounds: Rect?) -> Unit,
+    viewingPhotoId: Long? = null,
+    viewerHasSourceBounds: Boolean = false,
+    viewerProgressProvider: () -> Float = { 0f },
+    onOpenViewer: (photo: PhotoItem, focus: Offset?, source: DeckViewerSource?) -> Unit,
     onRequestRequiredPermissions: () -> Unit,
     onReloadBatch: (mode: SamplingMode, refreshLibrary: Boolean, useVortex: Boolean) -> Unit,
     onManualRefreshTap: () -> Unit,
@@ -360,8 +363,10 @@ internal fun MainDeckStage(
                     contentAlignment = Alignment.Center
                 ) {
                     val vortexLayer = if (MundruPerfTrace.tightenVortexLayer) {
+                        val densityPx = LocalDensity.current.density
+                        val paperInsetPx = (DEFAULT_PAPER_INSET_DP * densityPx).toInt()
                         val cardHeight = sessionState.visibleDeck.take(3).maxOfOrNull { photo ->
-                            (deckImageWidthPx / deckCardAspectRatio(photo.aspectRatio)).toInt()
+                            (deckImageWidthPx / deckCardAspectRatio(photo.aspectRatio)).toInt() + paperInsetPx * 2
                         }
                         Modifier.liquidVortexEffect(vortexState).layout { measurable, constraints ->
                             if (!constraints.hasBoundedWidth || !constraints.hasBoundedHeight) {
@@ -453,6 +458,9 @@ internal fun MainDeckStage(
                                         remember(vortexState) { vortexState::measureInteractiveFrame }
                                     } else null,
                                     batchGeneration = sessionState.batchGeneration,
+                                    viewingPhotoId = viewingPhotoId,
+                                    viewerHasSourceBounds = viewerHasSourceBounds,
+                                    viewerProgressProvider = viewerProgressProvider,
                                     showFileSize = currentMode == SamplingMode.LARGE_PHOTO_CLEANUP,
                                     trashTargetInRootProvider = { trashTargetRef[0] },
                                     trashPullState = trashPullState,
@@ -479,22 +487,22 @@ internal fun MainDeckStage(
                                             contentModifier = contentBlurModifier
                                         )
                                     },
-                                    onClickPhoto = { photo, bounds ->
+                                    onClickPhoto = { photo, source ->
                                         if (activeScreen == ActiveScreen.MAIN && !vortexState.isActive && !showModeSelector &&
                                             photo.id !in startupLoad?.placeholderIds.orEmpty()
                                         ) {
                                             onMarkDeckInteraction()
                                             HapticFeedback.click(context)
-                                            onOpenViewer(photo, null, bounds)
+                                            onOpenViewer(photo, null, source)
                                         }
                                     },
-                                    onDoubleClickPhoto = { photo, focus, bounds ->
+                                    onDoubleClickPhoto = { photo, focus, source ->
                                         if (activeScreen == ActiveScreen.MAIN && !vortexState.isActive && !showModeSelector &&
                                             photo.id !in startupLoad?.placeholderIds.orEmpty()
                                         ) {
                                             onMarkDeckInteraction()
                                             HapticFeedback.click(context)
-                                            onOpenViewer(photo, focus, bounds)
+                                            onOpenViewer(photo, focus, source)
                                         }
                                     },
                                     onSwipeLeft = onSwipeLeft,

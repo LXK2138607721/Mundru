@@ -44,6 +44,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,7 +65,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -89,6 +92,8 @@ import com.lumina.cleaner.core.model.PhotoItem
 import com.lumina.cleaner.core.util.HapticFeedback
 import com.lumina.cleaner.core.util.MundruPerfTrace
 import com.lumina.cleaner.core.util.profileImageSource
+import com.lumina.cleaner.ui.deck.DEFAULT_PAPER_INNER_RADIUS_DP
+import com.lumina.cleaner.ui.deck.DeckViewerSource
 import com.lumina.cleaner.ui.deck.deckCardMemoryCacheKey
 import com.lumina.cleaner.ui.deck.deckCardTargetWidthPx
 import com.lumina.cleaner.ui.deck.detectSnappyTapAndLivePress
@@ -155,13 +160,17 @@ fun PhotoViewerOverlay(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     initialZoomFocus: Offset? = null,
-    sourceBounds: Rect? = null
+    sourceBounds: Rect? = null,
+    viewerSource: DeckViewerSource? = null,
+    onTransitionProgress: ((Float) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val frameRate = LocalDeckFrameRateController.current
     val view = LocalView.current
     val coroutineScope = rememberCoroutineScope()
     val viewerBackdrop = rememberLiquidBackdropState()
+    val latestOnTransitionProgress by rememberUpdatedState(onTransitionProgress)
+    var viewerOriginInRoot by remember { mutableStateOf(Offset.Zero) }
 
     // 沉浸式隐藏顶部系统状态栏（延后 2~3 帧错开展开弹簧首帧 UI 线程窗口 IPC 尖峰，退出时精准恢复原外观且底层零布局跳动）
     val originalBarState = remember(view) {
@@ -188,6 +197,7 @@ fun PhotoViewerOverlay(
     DisposableEffect(view, viewerBackdrop) {
         onDispose {
             MundruPerfTrace.section("Mundru:viewer-dispose") {
+                latestOnTransitionProgress?.invoke(0f)
                 restoreSystemBars()
                 viewerBackdrop.releaseOffscreenCache()
             }
@@ -248,7 +258,8 @@ fun PhotoViewerOverlay(
             if (removed) MundruPerfTrace.section("Mundru:viewer-fit-evicted") { }
         }
     }
-    val rawPreviewKey = deckCardMemoryCacheKey(photo, deckWidth)
+    val rawPreviewKey = viewerSource?.previewKey?.takeIf { it.isNotEmpty() }
+        ?: deckCardMemoryCacheKey(photo, deckWidth)
     val previewCacheKey = remember(rawPreviewKey) { MemoryCache.Key(rawPreviewKey) }
     val previewBitmap = remember(context, previewCacheKey, isGif) {
         if (!isGif) {
@@ -268,7 +279,13 @@ fun PhotoViewerOverlay(
         }
         mutableStateOf(initial)
     }
-    val effectiveAspectRatio = decodedAspectRatio ?: photo.aspectRatio
+    val effectiveAspectRatio = decodedAspectRatio ?: viewerSource?.imageRatio ?: photo.aspectRatio
+
+    LaunchedEffect(photo.id) {
+        snapshotFlow { animProgress.value.coerceIn(0f, 1f) }.collect { progress ->
+            latestOnTransitionProgress?.invoke(progress)
+        }
+    }
 
     LaunchedEffect(photo.id) {
         frameRate.withHighRefreshRate {
@@ -354,7 +371,8 @@ fun PhotoViewerOverlay(
     }
 
     fun computeStartGeometry(): PhotoViewerStartGeometry {
-        val bounds = sourceBounds
+        val bounds = viewerSource?.innerInRoot?.translate(-viewerOriginInRoot.x, -viewerOriginInRoot.y)
+            ?: sourceBounds?.translate(-viewerOriginInRoot.x, -viewerOriginInRoot.y)
         return PhotoViewerTransitionGeometry.compute(
             viewportWidth = viewportSize.width.toFloat(),
             viewportHeight = viewportSize.height.toFloat(),
@@ -443,6 +461,7 @@ fun PhotoViewerOverlay(
     Box(
         modifier = modifier
             .fillMaxSize()
+            .onGloballyPositioned { viewerOriginInRoot = it.positionInRoot() }
             .onSizeChanged { viewportSize = it }
             .pointerInput(photo.id, effectiveAspectRatio) {
                 val touchSlop = viewConfiguration.touchSlop
@@ -641,12 +660,14 @@ fun PhotoViewerOverlay(
                         }
                         val inTransition = isDismissing || isPulling || clampedP < 0.995f
                         if (inTransition && viewportSize.width > 0 && viewportSize.height > 0) {
+                            val sourceCornerPx = viewerSource?.radiusPx
+                                ?: with(density) { DEFAULT_PAPER_INNER_RADIUS_DP.dp.toPx() }
                             val (clipW, clipH, localCornerPx) = PhotoViewerTransitionGeometry.localClipFrame(
                                 geometry = geom,
                                 clampedProgress = clampedP,
                                 cornerProgress = cornerProgress,
                                 currentScale = contentScale,
-                                cardCornerRadiusPx = 24.dp.toPx()
+                                cardCornerRadiusPx = sourceCornerPx
                             )
                             val needsClip = localCornerPx > 0.35f ||
                                 abs(clipW - geom.fitWidth) > 0.5f ||

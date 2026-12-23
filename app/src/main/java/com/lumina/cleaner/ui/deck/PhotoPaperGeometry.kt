@@ -71,7 +71,7 @@ internal data class CropMapping(
 )
 
 @Immutable
-internal data class DeckViewerSource(
+data class DeckViewerSource(
     val photoId: Long,
     val batchGeneration: Int,
     val innerInRoot: Rect,

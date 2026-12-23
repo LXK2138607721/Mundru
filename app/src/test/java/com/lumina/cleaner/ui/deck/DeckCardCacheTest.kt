@@ -13,6 +13,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.Mockito.mock
+import kotlin.math.roundToInt
 
 class DeckCardCacheTest {
     private val photo = PhotoItem(
@@ -120,5 +121,26 @@ class DeckCardCacheTest {
         assertEquals(listOf(6), probes)
         assertTrue(unmountedLookaheadIndices(15, 2) { true }.isEmpty())
         assertTrue(unmountedLookaheadIndices(15, 11) { error("All cards mounted") }.isEmpty())
+    }
+
+    @Test
+    fun `target decode width deducts paper borders and shares stable key`() {
+        // 参考屏宽 377dp @ 3.25x: 外宽约 1069px，两侧 8dp 纸边各 26px -> 内图目标宽 1017px
+        val targetW = deckCardTargetWidthPx(screenWidthDp = 377, density = 3.25f)
+        assertEquals(1017, targetW)
+        val tinyW = deckCardTargetWidthPx(screenWidthDp = 240, density = 1.0f)
+        assertEquals(360, tinyW)
+
+        val wide17 = photo.copy(width = 1700, height = 900)
+        val specWide = deckCardImageSpec(wide17, targetW)
+        assertEquals(targetW, specWide.width)
+        assertEquals((targetW / (16f / 9f)).roundToInt(), specWide.height)
+        assertEquals(specWide.cacheKey, deckCardMemoryCacheKey(wide17, targetW))
+
+        val tall17 = photo.copy(width = 900, height = 1700)
+        val specTall = deckCardImageSpec(tall17, targetW)
+        assertEquals(targetW, specTall.width)
+        assertEquals((targetW / (9f / 16f)).roundToInt(), specTall.height)
+        assertEquals(specTall.cacheKey, deckCardMemoryCacheKey(tall17, targetW))
     }
 }

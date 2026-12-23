@@ -2,6 +2,7 @@ package com.lumina.cleaner.ui.viewer
 
 import com.lumina.cleaner.core.model.resolveDisplayDimensions
 import com.lumina.cleaner.ui.deck.deckCardAspectRatio
+import com.lumina.cleaner.ui.deck.measurePaper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -28,13 +29,15 @@ class LandscapeCardAndViewerGeometryTest {
     }
 
     @Test
-    fun deckCardAspectRatio_preservesWideLandscapeAndNormalPortraitWithoutCropping() {
-        // 约 2.1:1 横向长图（如 2280x1080 游戏截图）必须原比例展示，不再强行截断成 16:9
-        val wide21 = 2280f / 1080f
-        assertEquals(wide21, deckCardAspectRatio(wide21), 0.0001f)
-        assertEquals(2.1f, deckCardAspectRatio(2.1f), 0.0001f)
-        assertEquals(20f / 9f, deckCardAspectRatio(20f / 9f), 0.0001f)
-        assertEquals(21f / 9f, deckCardAspectRatio(21f / 9f), 0.0001f)
+    fun deckCardAspectRatio_clampsInnerPhotoTo9By16And16By9WhilePreservingNormalRatios() {
+        // 超过 16:9 的宽图统一约束至 16:9，居中裁切以适配统一相片纸外框
+        assertEquals(16f / 9f, deckCardAspectRatio(2280f / 1080f), 0.0001f)
+        assertEquals(16f / 9f, deckCardAspectRatio(17f / 9f), 0.0001f)
+        assertEquals(16f / 9f, deckCardAspectRatio(2.1f), 0.0001f)
+        assertEquals(16f / 9f, deckCardAspectRatio(20f / 9f), 0.0001f)
+        assertEquals(16f / 9f, deckCardAspectRatio(21f / 9f), 0.0001f)
+        assertEquals(16f / 9f, deckCardAspectRatio(32f / 9f), 0.0001f)
+        assertEquals(16f / 9f, deckCardAspectRatio(5.0f), 0.0001f)
 
         // 常规横/方/纵图保持精确比例
         assertEquals(16f / 9f, deckCardAspectRatio(16f / 9f), 0.0001f)
@@ -43,9 +46,10 @@ class LandscapeCardAndViewerGeometryTest {
         assertEquals(3f / 4f, deckCardAspectRatio(3f / 4f), 0.0001f)
         assertEquals(9f / 16f, deckCardAspectRatio(9f / 16f), 0.0001f)
 
-        // 极端超长竖图与超宽全景条受安全上下限约束
+        // 极端超长竖图约束至 9:16
+        assertEquals(9f / 16f, deckCardAspectRatio(9f / 17f), 0.0001f)
         assertEquals(9f / 16f, deckCardAspectRatio(9f / 20f), 0.0001f)
-        assertEquals(3.2f, deckCardAspectRatio(5.0f), 0.0001f)
+        assertEquals(9f / 16f, deckCardAspectRatio(9f / 32f), 0.0001f)
 
         // 异常比例回退至 3:4
         assertEquals(3f / 4f, deckCardAspectRatio(0f), 0.0001f)
@@ -55,15 +59,66 @@ class LandscapeCardAndViewerGeometryTest {
     }
 
     @Test
+    fun viewerTransitionGeometry_extremeRatiosShrinkContinuouslyIntoInnerPaperRectAndFitEnd() {
+        val vw = 1224f
+        val vh = 2664f
+        val density = 3.25f
+
+        for (ratio in listOf(9f / 32f, 9f / 17f, 17f / 9f, 32f / 9f)) {
+            val paper = measurePaper(maxWidthPx = 1068, maxHeightPx = 2100, ratio = ratio, density = density)
+            val innerW = paper.photo.width
+            val innerH = paper.photo.height
+            val innerLeft = (vw - innerW) * 0.5f
+            val innerTop = 800f
+
+            val geom = PhotoViewerTransitionGeometry.compute(
+                viewportWidth = vw,
+                viewportHeight = vh,
+                imageAspectRatio = ratio,
+                sourceLeft = innerLeft,
+                sourceTop = innerTop,
+                sourceWidth = innerW,
+                sourceHeight = innerH,
+                hasSourceBounds = true
+            )
+
+            assertTrue(geom.hasSourceBounds)
+            // 退场终点 p=0：视觉裁切框精确重合内图矩形且视觉圆角还原 16dp（52px @ 3.25x）
+            val (clipW0, clipH0, corner0) = PhotoViewerTransitionGeometry.localClipFrame(
+                geometry = geom,
+                clampedProgress = 0f,
+                cornerProgress = 1f,
+                currentScale = geom.startScale,
+                cardCornerRadiusPx = paper.innerRadiusPx
+            )
+            assertEquals(innerW, clipW0 * geom.startScale, 1.0f)
+            assertEquals(innerH, clipH0 * geom.startScale, 1.0f)
+            assertEquals(paper.innerRadiusPx, corner0 * geom.startScale, 0.5f)
+
+            // 展开终点 p=1：完整无裁切 Fit 原图且零圆角
+            val (clipW1, clipH1, corner1) = PhotoViewerTransitionGeometry.localClipFrame(
+                geometry = geom,
+                clampedProgress = 1f,
+                cornerProgress = 0f,
+                currentScale = 1f,
+                cardCornerRadiusPx = paper.innerRadiusPx
+            )
+            assertEquals(geom.fitWidth, clipW1, 0.01f)
+            assertEquals(geom.fitHeight, clipH1, 0.01f)
+            assertEquals(0f, corner1, 0.01f)
+        }
+    }
+
+    @Test
     fun viewerTransitionGeometry_wideLandscapeShrinksContinuouslyIntoExactCardBounds() {
         val vw = 1224f
         val vh = 2664f
-        val wideRatio = 2280f / 1080f
-        val cardW = 1080f
+        val wideRatio = 16f / 9f
+        val cardW = 1016f
         val cardH = cardW / deckCardAspectRatio(wideRatio)
         val cardLeft = (vw - cardW) * 0.5f
         val cardTop = 1220f
-        val cardCornerPx = 72f // 24dp @ 3x
+        val cardCornerPx = 52f // 16dp @ 3.25x
 
         val geom = PhotoViewerTransitionGeometry.compute(
             viewportWidth = vw,
@@ -83,7 +138,7 @@ class LandscapeCardAndViewerGeometryTest {
         assertEquals(0f, geom.startX, 0.01f)
         assertEquals((cardTop + cardH * 0.5f) - vh * 0.5f, geom.startY, 0.01f)
 
-        // 退场终点 p=0：视觉缩放后裁切矩形与源卡宽高像素级重合，视觉圆角精确还原 24dp
+        // 退场终点 p=0：视觉缩放后裁切矩形与源内图宽高像素级重合，视觉圆角精确还原 16dp
         val (clipW0, clipH0, corner0) = PhotoViewerTransitionGeometry.localClipFrame(
             geometry = geom,
             clampedProgress = 0f,
@@ -126,23 +181,23 @@ class LandscapeCardAndViewerGeometryTest {
         val vw = 1224f
         val vh = 2664f
 
-        // 1. EXIF 旋转后为横图的 JPEG（原始 1080x2280, orientation=90°）
+        // 1. EXIF 旋转后为超宽横图的 JPEG（原始 1080x2280, orientation=90° -> 2.11:1，内图夹至 16:9）
         val (rotW, rotH) = resolveDisplayDimensions(1080, 2280, 90)
         val rotRatio = rotW.toFloat() / rotH.toFloat()
         val rotCardRatio = deckCardAspectRatio(rotRatio)
-        assertEquals(rotRatio, rotCardRatio, 0.0001f)
+        assertEquals(16f / 9f, rotCardRatio, 0.0001f)
         val rotGeom = PhotoViewerTransitionGeometry.compute(
             viewportWidth = vw,
             viewportHeight = vh,
             imageAspectRatio = rotRatio,
-            sourceLeft = 72f,
+            sourceLeft = 104f,
             sourceTop = 1200f,
-            sourceWidth = 1080f,
-            sourceHeight = 1080f / rotCardRatio,
+            sourceWidth = 1016f,
+            sourceHeight = 1016f / rotCardRatio,
             hasSourceBounds = true
         )
-        assertEquals(1080f, rotGeom.startLocalClipWidth * rotGeom.startScale, 0.5f)
-        assertEquals(1080f / rotCardRatio, rotGeom.startLocalClipHeight * rotGeom.startScale, 0.5f)
+        assertEquals(1016f, rotGeom.startLocalClipWidth * rotGeom.startScale, 0.5f)
+        assertEquals(1016f / rotCardRatio, rotGeom.startLocalClipHeight * rotGeom.startScale, 0.5f)
 
         // 2. 普通 3:4 纵图：保留原有无裁切缩回行为
         val portraitRatio = 3f / 4f

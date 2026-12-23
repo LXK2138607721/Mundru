@@ -24,18 +24,34 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.RenderEffect as ComposeRenderEffect
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import com.lumina.cleaner.ui.deck.PaperGeometry
+import com.lumina.cleaner.ui.deck.deckPhotoPaperColors
+import com.lumina.cleaner.ui.deck.measurePaper
 import com.lumina.cleaner.ui.glass.LocalDeckRenderPolicy
+import com.lumina.cleaner.ui.glass.MotionStyle
 import androidx.compose.ui.unit.sp
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -257,159 +273,251 @@ internal fun DemoArtCardView(
     frameStateProvider: () -> DemoCardFrameState,
     modifier: Modifier = Modifier
 ) {
-    val allowBlur = LocalDeckRenderPolicy.current.allowDepthBlur
+    val renderPolicy = LocalDeckRenderPolicy.current
+    val isSimpleMode = renderPolicy.style == MotionStyle.SIMPLE
+    val allowBlur = renderPolicy.allowDepthBlur
     val density = LocalDensity.current
-    val shape = remember { RoundedCornerShape(22.dp) }
-    val trashRed = MaterialTheme.colorScheme.error
-    val normalRimStroke = remember(density) { Stroke(width = with(density) { 0.75.dp.toPx() }) }
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val paperColors = remember(isDark) { deckPhotoPaperColors(isDark) }
+    val geomRef = remember { arrayOfNulls<PaperGeometry>(1) }
+    val fallbackOuterR = with(density) { 22.dp.toPx() }
+    val outerShape = remember(geomRef, fallbackOuterR) {
+        object : Shape {
+            override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
+                val r = (geomRef[0]?.outerRadiusPx ?: fallbackOuterR).coerceIn(0f, size.minDimension * 0.5f)
+                return Outline.Rounded(RoundRect(Rect(Offset.Zero, size), CornerRadius(r, r)))
+            }
+        }
+    }
+    val innerShape = remember(geomRef, fallbackOuterR) {
+        object : Shape {
+            override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
+                val r = (geomRef[0]?.innerRadiusPx ?: (fallbackOuterR * 0.65f)).coerceIn(0f, size.minDimension * 0.5f)
+                return Outline.Rounded(RoundRect(Rect(Offset.Zero, size), CornerRadius(r, r)))
+            }
+        }
+    }
+    val normalRimStroke = remember(density, isSimpleMode) {
+        Stroke(width = with(density) { (if (isSimpleMode) 1.dp else 0.75.dp).toPx() })
+    }
+    val matStroke = remember(density) {
+        Stroke(width = maxOf(with(density) { 0.5.dp.toPx() }, 1f))
+    }
     val glowRimStroke = remember(density) { Stroke(width = with(density) { 2.dp.toPx() }) }
 
     Box(
         modifier = modifier
             .aspectRatio(0.76f)
-            .shadow(
-                elevation = 12.dp,
-                shape = shape,
-                clip = false,
-                ambientColor = Color.Black.copy(alpha = 0.09f),
-                spotColor = Color.Black.copy(alpha = 0.14f)
-            )
-            .clip(shape)
-    ) {
-        // 底层风景画布：采用默认 CompositingStrategy.Auto + drawWithCache，彻底消除 Offscreen 层切换时的 RenderNode 闪烁
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    renderEffect = if (allowBlur) blurCache.effectForDp(frameStateProvider().blurDp) else null
-                }
-                .drawWithCache {
-                    val bgBrush = Brush.verticalGradient(card.palette)
-                    val sunCenter = when (card.style) {
-                        0 -> Offset(size.width * 0.68f, size.height * 0.30f)
-                        1 -> Offset(size.width * 0.34f, size.height * 0.26f)
-                        else -> Offset(size.width * 0.50f, size.height * 0.36f)
-                    }
-                    val glowRadius = size.width * 0.56f
-                    val glowBrush = Brush.radialGradient(
-                        colors = listOf(
-                            card.accentGlow.copy(alpha = 0.74f),
-                            card.accentGlow.copy(alpha = 0.16f),
-                            Color.Transparent
-                        ),
-                        center = sunCenter,
-                        radius = glowRadius
+            .then(
+                if (isSimpleMode) {
+                    Modifier
+                } else {
+                    Modifier.shadow(
+                        elevation = 12.dp,
+                        shape = outerShape,
+                        clip = false,
+                        ambientColor = Color.Black.copy(alpha = 0.09f),
+                        spotColor = Color.Black.copy(alpha = 0.14f)
                     )
-                    val ridge = Path().apply {
-                        when (card.style) {
-                            0 -> {
-                                moveTo(0f, size.height * 0.72f)
-                                quadraticTo(size.width * 0.38f, size.height * 0.52f, size.width * 0.76f, size.height * 0.66f)
-                                lineTo(size.width, size.height * 0.60f)
-                                lineTo(size.width, size.height)
-                                lineTo(0f, size.height)
-                                close()
+                }
+            )
+            .clip(outerShape)
+            .background(paperColors.surface)
+    ) {
+        Layout(
+            modifier = Modifier.fillMaxSize(),
+            content = {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(innerShape)
+                ) {
+                    // 底层风景画布：采用默认 CompositingStrategy.Auto + drawWithCache，彻底消除 Offscreen 层切换时的 RenderNode 闪烁
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                renderEffect = if (allowBlur) blurCache.effectForDp(frameStateProvider().blurDp) else null
                             }
-                            1 -> {
-                                moveTo(0f, size.height * 0.65f)
-                                quadraticTo(size.width * 0.50f, size.height * 0.50f, size.width, size.height * 0.74f)
-                                lineTo(size.width, size.height)
-                                lineTo(0f, size.height)
-                                close()
+                            .drawWithCache {
+                                val bgBrush = Brush.verticalGradient(card.palette)
+                                val sunCenter = when (card.style) {
+                                    0 -> Offset(size.width * 0.68f, size.height * 0.30f)
+                                    1 -> Offset(size.width * 0.34f, size.height * 0.26f)
+                                    else -> Offset(size.width * 0.50f, size.height * 0.36f)
+                                }
+                                val glowRadius = size.width * 0.56f
+                                val glowBrush = Brush.radialGradient(
+                                    colors = listOf(
+                                        card.accentGlow.copy(alpha = 0.74f),
+                                        card.accentGlow.copy(alpha = 0.16f),
+                                        Color.Transparent
+                                    ),
+                                    center = sunCenter,
+                                    radius = glowRadius
+                                )
+                                val ridge = Path().apply {
+                                    when (card.style) {
+                                        0 -> {
+                                            moveTo(0f, size.height * 0.72f)
+                                            quadraticTo(size.width * 0.38f, size.height * 0.52f, size.width * 0.76f, size.height * 0.66f)
+                                            lineTo(size.width, size.height * 0.60f)
+                                            lineTo(size.width, size.height)
+                                            lineTo(0f, size.height)
+                                            close()
+                                        }
+                                        1 -> {
+                                            moveTo(0f, size.height * 0.65f)
+                                            quadraticTo(size.width * 0.50f, size.height * 0.50f, size.width, size.height * 0.74f)
+                                            lineTo(size.width, size.height)
+                                            lineTo(0f, size.height)
+                                            close()
+                                        }
+                                        else -> {
+                                            moveTo(size.width * 0.18f, size.height)
+                                            lineTo(size.width * 0.44f, size.height * 0.50f)
+                                            lineTo(size.width, size.height * 0.76f)
+                                            lineTo(size.width, size.height)
+                                            close()
+                                        }
+                                    }
+                                }
+                                val vignetteBrush = Brush.verticalGradient(
+                                    colorStops = arrayOf(
+                                        0.0f to Color.Transparent,
+                                        0.58f to Color.Transparent,
+                                        1.0f to Color.Black.copy(alpha = 0.58f)
+                                    )
+                                )
+                                val ridgeColor = Color.Black.copy(alpha = 0.32f)
+
+                                onDrawBehind {
+                                    drawRect(brush = bgBrush)
+                                    drawCircle(brush = glowBrush, radius = glowRadius, center = sunCenter)
+                                    drawPath(path = ridge, color = ridgeColor)
+                                    drawRect(brush = vignetteBrush)
+                                }
                             }
-                            else -> {
-                                moveTo(size.width * 0.18f, size.height)
-                                lineTo(size.width * 0.44f, size.height * 0.50f)
-                                lineTo(size.width, size.height * 0.76f)
-                                lineTo(size.width, size.height)
-                                close()
-                            }
+                    )
+
+                    // HDR / LIVE 角标脱离模糊层并随主卡显露进度平滑控制 alpha，彻底杜绝背后探头闪现或模糊开关跳闪
+                    if (card.badge != null) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(8.dp)
+                                .graphicsLayer {
+                                    alpha = frameStateProvider().badgeAlpha
+                                }
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (isSimpleMode) Color(0xFF0E1016) else Color(0x660E1016))
+                                .border(0.5.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 7.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = card.badge,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.5.sp,
+                                color = Color.White.copy(alpha = 0.92f)
+                            )
                         }
                     }
-                    val vignetteBrush = Brush.verticalGradient(
-                        colorStops = arrayOf(
-                            0.0f to Color.Transparent,
-                            0.58f to Color.Transparent,
-                            1.0f to Color.Black.copy(alpha = 0.58f)
-                        )
-                    )
-                    val ridgeColor = Color.Black.copy(alpha = 0.32f)
 
-                    onDrawBehind {
-                        drawRect(brush = bgBrush)
-                        drawCircle(brush = glowBrush, radius = glowRadius, center = sunCenter)
-                        drawPath(path = ridge, color = ridgeColor)
-                        drawRect(brush = vignetteBrush)
+                    // 底部标题与参数随主卡清晰呈现，后台卡片轻柔隐去避免叠字穿帮
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(horizontal = 10.dp, vertical = 9.dp)
+                            .graphicsLayer {
+                                alpha = frameStateProvider().badgeAlpha
+                            }
+                    ) {
+                        Text(
+                            text = card.title,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White.copy(alpha = 0.94f)
+                        )
+                        Text(
+                            text = card.spec,
+                            style = TextStyle(fontFeatureSettings = "tnum"),
+                            fontSize = 10.sp,
+                            color = Color.White.copy(alpha = 0.62f)
+                        )
                     }
                 }
-        )
-
-        // HDR / LIVE 角标脱离模糊层并随主卡显露进度平滑控制 alpha，彻底杜绝背后探头闪现或模糊开关跳闪
-        if (card.badge != null) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(10.dp)
-                    .graphicsLayer {
-                        alpha = frameStateProvider().badgeAlpha
-                    }
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Color(0x660E1016))
-                    .border(0.5.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(8.dp))
-                    .padding(horizontal = 7.dp, vertical = 3.dp)
-            ) {
-                Text(
-                    text = card.badge,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.5.sp,
-                    color = Color.White.copy(alpha = 0.92f)
-                )
+            }
+        ) { measurables, constraints ->
+            val maxW = constraints.maxWidth.coerceAtLeast(1)
+            val maxH = constraints.maxHeight.coerceAtLeast(1)
+            val geom = measurePaper(maxW, maxH, 0.76f, density.density)
+            geomRef[0] = geom
+            val inset = geom.insetPx
+            val innerW = (maxW - inset * 2).coerceAtLeast(1)
+            val innerH = (maxH - inset * 2).coerceAtLeast(1)
+            val child = measurables.first().measure(Constraints.fixed(innerW, innerH))
+            layout(maxW, maxH) {
+                child.place(inset, inset)
             }
         }
 
-        // 底部标题与参数随主卡清晰呈现，后台卡片轻柔隐去避免叠字穿帮
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(horizontal = 13.dp, vertical = 12.dp)
-                .graphicsLayer {
-                    alpha = frameStateProvider().badgeAlpha
-                }
-        ) {
-            Text(
-                text = card.title,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = Color.White.copy(alpha = 0.94f)
-            )
-            Text(
-                text = card.spec,
-                style = TextStyle(fontFeatureSettings = "tnum"),
-                fontSize = 10.sp,
-                color = Color.White.copy(alpha = 0.62f)
-            )
-        }
-
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .drawBehind {
-                    val glow = frameStateProvider().trashGlow.coerceIn(0f, 1f)
-                    val r = 22.dp.toPx()
-                    if (glow > 0.02f) {
-                        drawRect(trashRed.copy(alpha = glow * 0.14f))
+                .drawWithCache {
+                    val w = size.width.coerceAtLeast(1f)
+                    val h = size.height.coerceAtLeast(1f)
+                    val geom = geomRef[0]
+                    val inset = (geom?.insetPx ?: 0).toFloat()
+                    val outerR = geom?.outerRadiusPx ?: fallbackOuterR
+                    val innerR = geom?.innerRadiusPx ?: (outerR - inset).coerceAtLeast(0f)
+                    val innerW = (w - inset * 2f).coerceAtLeast(1f)
+                    val innerH = (h - inset * 2f).coerceAtLeast(1f)
+                    val outerCorner = CornerRadius(outerR, outerR)
+                    val innerCorner = CornerRadius(innerR, innerR)
+                    val borderW = normalRimStroke.width
+                    val borderInset = borderW * 0.5f
+                    val borderCorner = CornerRadius((outerR - borderInset).coerceAtLeast(0f))
+                    val glowW = glowRimStroke.width
+                    val glowInset = glowW * 0.5f
+                    val glowCorner = CornerRadius((outerR - glowInset).coerceAtLeast(0f))
+                    val ringPath = Path().apply {
+                        fillType = PathFillType.EvenOdd
+                        addRoundRect(RoundRect(0f, 0f, w, h, outerCorner))
+                        addRoundRect(RoundRect(inset, inset, inset + innerW, inset + innerH, innerCorner))
+                    }
+                    onDrawBehind {
+                        val glow = frameStateProvider().trashGlow.coerceIn(0f, 1f)
                         drawRoundRect(
-                            color = trashRed.copy(alpha = glow * 0.90f),
-                            cornerRadius = CornerRadius(r, r),
-                            style = glowRimStroke
+                            color = paperColors.innerMatBorder,
+                            topLeft = Offset(inset, inset),
+                            size = Size(innerW, innerH),
+                            cornerRadius = innerCorner,
+                            style = matStroke
                         )
-                    } else {
-                        drawRoundRect(
-                            color = Color.White.copy(alpha = 0.18f),
-                            cornerRadius = CornerRadius(r, r),
-                            style = normalRimStroke
-                        )
+                        if (glow > 0.02f) {
+                            if (!isSimpleMode) {
+                                clipPath(ringPath) {
+                                    drawRect(paperColors.trashHighlight.copy(alpha = glow * 0.24f))
+                                }
+                            }
+                            drawRoundRect(
+                                color = paperColors.trashHighlight.copy(alpha = glow * 0.92f),
+                                topLeft = Offset(glowInset, glowInset),
+                                size = Size((w - glowInset * 2f).coerceAtLeast(1f), (h - glowInset * 2f).coerceAtLeast(1f)),
+                                cornerRadius = glowCorner,
+                                style = glowRimStroke
+                            )
+                        } else {
+                            drawRoundRect(
+                                color = paperColors.outerBorder,
+                                topLeft = Offset(borderInset, borderInset),
+                                size = Size((w - borderInset * 2f).coerceAtLeast(1f), (h - borderInset * 2f).coerceAtLeast(1f)),
+                                cornerRadius = borderCorner,
+                                style = normalRimStroke
+                            )
+                        }
                     }
                 }
         )
