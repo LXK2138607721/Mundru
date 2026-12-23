@@ -43,6 +43,10 @@ internal class DeckGlassGraph {
     private val recorder = CanvasDrawScope()
     private var needsRepack = false
 
+    fun invalidate() {
+        needsRepack = true
+    }
+
     private data class Input(val strip: GraphicsLayer, val region: GlassRegion)
 
     // Each composable retains its own stable reference even when a sibling is

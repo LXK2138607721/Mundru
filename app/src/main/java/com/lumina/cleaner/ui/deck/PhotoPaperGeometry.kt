@@ -12,30 +12,50 @@ import kotlin.math.roundToInt
 internal const val MIN_PAPER_PHOTO_RATIO = 9f / 16f
 internal const val MAX_PAPER_PHOTO_RATIO = 16f / 9f
 internal const val DEFAULT_PAPER_PHOTO_RATIO = 3f / 4f
-internal const val DEFAULT_PAPER_INSET_DP = 8f
-internal const val DEFAULT_PAPER_OUTER_RADIUS_DP = 24f
-internal const val DEFAULT_PAPER_INNER_RADIUS_DP = 16f
-internal const val MAX_PAPER_INSET_FRACTION = 0.04f
+internal const val DEFAULT_PAPER_SIDE_INSET_DP = 10f
+internal const val DEFAULT_PAPER_TOP_INSET_DP = DEFAULT_PAPER_SIDE_INSET_DP
+internal const val DEFAULT_PAPER_BOTTOM_INSET_DP = 36f
+internal const val DEFAULT_PAPER_INSET_DP = DEFAULT_PAPER_SIDE_INSET_DP
+internal const val DEFAULT_PAPER_OUTER_RADIUS_DP = 0f
+internal const val DEFAULT_PAPER_INNER_RADIUS_DP = 0f
+internal const val MAX_PAPER_INSET_FRACTION = 0.045f
+internal const val MAX_PAPER_BOTTOM_INSET_FRACTION = 0.16f
 
 @Immutable
 internal data class PhotoPaperColors(
     val surface: Color,
+    val surfaceTop: Color,
+    val surfaceBottom: Color,
     val outerBorder: Color,
+    val edgeHighlight: Color,
+    val edgeShadow: Color,
     val innerMatBorder: Color,
+    val innerRecessShadow: Color,
     val trashHighlight: Color
 )
 
 private val LightPhotoPaperColors = PhotoPaperColors(
     surface = Color(0xFFFCFBF8),
-    outerBorder = Color(0x240F1720),
-    innerMatBorder = Color(0x290F1720),
+    surfaceTop = Color(0xFFFFFFFF),
+    surfaceBottom = Color(0xFFF5F3EC),
+    outerBorder = Color(0x2B0F1720),
+    edgeHighlight = Color(0xCCFFFFFF),
+    edgeShadow = Color(0x1E0F1720),
+    innerMatBorder = Color(0x2E0F1720),
+    innerRecessShadow = Color(0x24000000),
     trashHighlight = Color(0xFFEA4335)
 )
 
+// 深色模式下采用低眩光暖白相纸色（类似暗房桌面上平放的实体白边照片），避免冷灰塑料框质感
 private val DarkPhotoPaperColors = PhotoPaperColors(
-    surface = Color(0xFF303236),
-    outerBorder = Color(0x36FFFFFF),
-    innerMatBorder = Color(0x4D0B0C0F),
+    surface = Color(0xFFE6E4DC),
+    surfaceTop = Color(0xFFEBE9E2),
+    surfaceBottom = Color(0xFFDDDBD2),
+    outerBorder = Color(0x45FFFFFF),
+    edgeHighlight = Color(0x78FFFFFF),
+    edgeShadow = Color(0x36000000),
+    innerMatBorder = Color(0x420B0C0F),
+    innerRecessShadow = Color(0x30000000),
     trashHighlight = Color(0xFFEA4335)
 )
 
@@ -43,10 +63,10 @@ internal fun deckPhotoPaperColors(isDark: Boolean): PhotoPaperColors =
     if (isDark) DarkPhotoPaperColors else LightPhotoPaperColors
 
 /**
- * 单张相片纸的完整像素几何（同一坐标系内的 px）：
- * - [outer]：包含四边等宽相片纸留白的外纸框矩形；
- * - [photo]：被夹紧至 `[9/16, 16/9]` 后居中放置的内照片区矩形；
- * - [outerRadiusPx] / [innerRadiusPx]：内外圆角半径，恒满足 `outerRadiusPx - innerRadiusPx == insetPx`。
+ * 单张实体相片纸（拍立得/印相纸比例，四边直角 0dp）的完整像素几何（同一坐标系内的 px）：
+ * - [outer]：包含上/左/右等宽窄白边与底部加宽下巴的直角外纸框矩形；
+ * - [photo]：被夹紧至 `[9/16, 16/9]` 后置入窗口的直角内照片区矩形；
+ * - [outerRadiusPx] / [innerRadiusPx]：恒为 `0f`（四边直角，无圆角）。
  */
 @Immutable
 internal data class PaperGeometry(
@@ -54,8 +74,11 @@ internal data class PaperGeometry(
     val photo: Rect,
     val outerRadiusPx: Float,
     val innerRadiusPx: Float,
-    val insetPx: Int
+    val insetSidePx: Int,
+    val insetTopPx: Int,
+    val insetBottomPx: Int
 ) {
+    val insetPx: Int get() = insetSidePx
     val outerWidthPx: Int get() = outer.width.roundToInt().coerceAtLeast(1)
     val outerHeightPx: Int get() = outer.height.roundToInt().coerceAtLeast(1)
     val photoWidthPx: Int get() = photo.width.roundToInt().coerceAtLeast(1)
@@ -109,8 +132,8 @@ internal fun clampedPaperPhotoRatio(aspectRatio: Float): Float {
 }
 
 /**
- * 根据舞台实际可用约束一次性计算相片纸外框与内照片区几何。
- * 空间受限时先压缩留白至短边 4% 以内并等比缩小半径，再整体收窄照片，杜绝负尺寸与硬拉伸。
+ * 根据舞台实际可用约束一次性计算直角实体相片纸外框与内照片区几何。
+ * 空间受限时按短边比例同步压缩上/左/右白边与底部下巴，再整体收窄照片，杜绝负尺寸与硬拉伸。
  */
 internal fun measurePaper(
     maxWidthPx: Int,
@@ -124,25 +147,31 @@ internal fun measurePaper(
     val clampedRatio = clampedPaperPhotoRatio(ratio)
 
     val minSide = minOf(safeW, safeH)
-    val defaultInsetPx = (DEFAULT_PAPER_INSET_DP * safeD).roundToInt().coerceAtLeast(0)
-    val maxInsetByShortSide = floor(minSide * MAX_PAPER_INSET_FRACTION).toInt().coerceAtLeast(0)
-    val maxSafeInset = ((minSide - 1) / 2).coerceAtLeast(0)
-    val insetPx = minOf(defaultInsetPx, maxInsetByShortSide, maxSafeInset).coerceAtLeast(0)
+    val defaultSidePx = (DEFAULT_PAPER_SIDE_INSET_DP * safeD).roundToInt().coerceAtLeast(0)
+    val maxSideByShort = floor(minSide * MAX_PAPER_INSET_FRACTION).toInt().coerceAtLeast(0)
+    val maxSafeSide = ((safeW - 1) / 2).coerceAtLeast(0)
+    val insetSidePx = minOf(defaultSidePx, maxSideByShort, maxSafeSide).coerceAtLeast(0)
+    val insetTopPx = insetSidePx.coerceAtMost(((safeH - 1) / 2).coerceAtLeast(0))
 
-    val radiusScale = if (defaultInsetPx > 0) {
-        (insetPx.toFloat() / defaultInsetPx.toFloat()).coerceIn(0f, 1f)
+    val insetScale = if (defaultSidePx > 0) {
+        (insetSidePx.toFloat() / defaultSidePx.toFloat()).coerceIn(0f, 1f)
     } else {
         1f
     }
+    val defaultBottomPx = (DEFAULT_PAPER_BOTTOM_INSET_DP * safeD * insetScale).roundToInt().coerceAtLeast(0)
+    val maxBottomByShort = floor(minSide * MAX_PAPER_BOTTOM_INSET_FRACTION).toInt().coerceAtLeast(insetTopPx)
+    val maxSafeBottom = (safeH - insetTopPx - 1).coerceAtLeast(0)
+    val insetBottomPx = minOf(defaultBottomPx, maxBottomByShort, maxSafeBottom)
+        .coerceAtLeast(insetTopPx.coerceAtMost(maxSafeBottom))
 
-    val availInnerW = (safeW - 2 * insetPx).coerceAtLeast(1)
-    val availInnerH = (safeH - 2 * insetPx).coerceAtLeast(1)
+    val availInnerW = (safeW - insetSidePx * 2).coerceAtLeast(1)
+    val availInnerH = (safeH - insetTopPx - insetBottomPx).coerceAtLeast(1)
     val idealW = minOf(availInnerW.toFloat(), availInnerH.toFloat() * clampedRatio)
     val idealH = idealW / clampedRatio
     val photoW = idealW.roundToInt().coerceIn(1, availInnerW)
     val photoH = idealH.roundToInt().coerceIn(1, availInnerH)
-    val outerW = photoW + 2 * insetPx
-    val outerH = photoH + 2 * insetPx
+    val outerW = photoW + insetSidePx * 2
+    val outerH = photoH + insetTopPx + insetBottomPx
 
     val outerLeft = ((safeW - outerW) / 2).toFloat()
     val outerTop = ((safeH - outerH) / 2).toFloat()
@@ -153,23 +182,20 @@ internal fun measurePaper(
         bottom = outerTop + outerH
     )
     val photo = Rect(
-        left = outerLeft + insetPx,
-        top = outerTop + insetPx,
-        right = outerLeft + insetPx + photoW,
-        bottom = outerTop + insetPx + photoH
+        left = outerLeft + insetSidePx,
+        top = outerTop + insetTopPx,
+        right = outerLeft + insetSidePx + photoW,
+        bottom = outerTop + insetTopPx + photoH
     )
-
-    val maxOuterRadiusPx = minOf(outerW, outerH) * 0.5f
-    val outerRadiusPx = (DEFAULT_PAPER_OUTER_RADIUS_DP * safeD * radiusScale)
-        .coerceIn(insetPx.toFloat(), maxOuterRadiusPx)
-    val innerRadiusPx = (outerRadiusPx - insetPx.toFloat()).coerceAtLeast(0f)
 
     return PaperGeometry(
         outer = outer,
         photo = photo,
-        outerRadiusPx = outerRadiusPx,
-        innerRadiusPx = innerRadiusPx,
-        insetPx = insetPx
+        outerRadiusPx = 0f,
+        innerRadiusPx = 0f,
+        insetSidePx = insetSidePx,
+        insetTopPx = insetTopPx,
+        insetBottomPx = insetBottomPx
     )
 }
 

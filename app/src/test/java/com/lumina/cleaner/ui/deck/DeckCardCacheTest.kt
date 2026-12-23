@@ -125,9 +125,9 @@ class DeckCardCacheTest {
 
     @Test
     fun `target decode width deducts paper borders and shares stable key`() {
-        // 参考屏宽 377dp @ 3.25x: 外宽约 1069px，两侧 8dp 纸边各 26px -> 内图目标宽 1017px
+        // 参考屏宽 377dp @ 3.25x: 外宽约 1069px，两侧 10dp 相纸白边各 33px -> 内图目标宽 1003px
         val targetW = deckCardTargetWidthPx(screenWidthDp = 377, density = 3.25f)
-        assertEquals(1017, targetW)
+        assertEquals(1003, targetW)
         val tinyW = deckCardTargetWidthPx(screenWidthDp = 240, density = 1.0f)
         assertEquals(360, tinyW)
 

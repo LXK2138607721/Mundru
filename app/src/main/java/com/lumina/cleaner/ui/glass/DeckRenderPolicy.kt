@@ -17,7 +17,6 @@ data class DeckRenderPolicy(
     val allowDepthBlur: Boolean,
     val allowAmbient: Boolean,
     val allowVortexShader: Boolean,
-    val allowCurl: Boolean,
     val warmCardCount: Int
 )
 
@@ -34,7 +33,6 @@ fun resolveDeckRenderPolicy(
             allowDepthBlur = false,
             allowAmbient = false,
             allowVortexShader = false,
-            allowCurl = false,
             warmCardCount = 2
         )
     }
@@ -45,7 +43,6 @@ fun resolveDeckRenderPolicy(
         allowDepthBlur = sdk >= Build.VERSION_CODES.S,
         allowAmbient = true,
         allowVortexShader = sdk >= Build.VERSION_CODES.TIRAMISU && tier != DevicePerformanceTier.LOW,
-        allowCurl = true,
         warmCardCount = 3
     )
 }

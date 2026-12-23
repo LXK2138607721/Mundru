@@ -15,6 +15,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.GraphicsLayerScope
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.boundsInRoot
@@ -27,8 +28,8 @@ import com.lumina.cleaner.ui.glass.LocalDeckRenderPolicy
 import com.lumina.cleaner.ui.glass.MotionStyle
 import kotlin.math.abs
 
-// 稳定对象复用（避免在每帧 graphicsLayer 中重复分配 Shape）
-internal val CardCornerShape = RoundedCornerShape(24.dp)
+// 稳定对象复用（四边直角实体相片纸投影形状）
+internal val CardCornerShape = RectangleShape
 
 internal fun nextLayerMetricsFor(
     targetMotion: DeckCardMotionState,
@@ -58,7 +59,8 @@ internal fun GraphicsLayerScope.applyFrontMotionTransform(
     verticalThreshold: Float,
     vortexBloomProgress: () -> Float,
     simpleMode: Boolean = false,
-    downThresholdPx: Float = 0f
+    downThresholdPx: Float = 0f,
+    scatter: DeckScatterPose? = null
 ) {
     val returning = targetMotion.returnStart
     val trashing = targetMotion.trashArcStart
@@ -67,7 +69,12 @@ internal fun GraphicsLayerScope.applyFrontMotionTransform(
     } else 0f
     when {
         returning != null -> {
-            val frame = DeckReturnModel.currentCard(targetMotion.returnProgress.value, returning, densityPx)
+            val frame = DeckReturnModel.currentCard(
+                progress = targetMotion.returnProgress.value,
+                start = returning,
+                density = densityPx,
+                targetScatter = if (simpleMode) null else scatter
+            )
             scaleX = if (simpleMode) 1f else frame.scale
             scaleY = if (simpleMode) 1f else frame.scale
             translationX = frame.x + incomingExtraX
@@ -236,7 +243,8 @@ internal fun Modifier.deckRoleLayerTransform(
     flattenVortexCards: Boolean,
     latestVortexActiveProvider: () -> Boolean,
     simpleMode: Boolean = false,
-    downThresholdPx: Float = 0f
+    downThresholdPx: Float = 0f,
+    scatter: DeckScatterPose? = null
 ): Modifier = graphicsLayer {
     val bloom = vortexBloomProgress().coerceIn(0f, 1f)
     when {
@@ -251,7 +259,8 @@ internal fun Modifier.deckRoleLayerTransform(
                     verticalThreshold = verticalThreshold,
                     vortexBloomProgress = vortexBloomProgress,
                     simpleMode = simpleMode,
-                    downThresholdPx = downThresholdPx
+                    downThresholdPx = downThresholdPx,
+                    scatter = scatter
                 )
             }
         }
@@ -263,17 +272,11 @@ internal fun Modifier.deckRoleLayerTransform(
                 activeFrontMotion.currentOffsetX <= 0f
             ) {
                 val exX = if (controller.exitingLeftSnappedRef[0]) controller.exitingLeftOffsetX.value else controller.exitingLeftFallbackXRef[0]
-                val rel = controller.exitingLeftRelease
-                val fracRem = if (rel != null) 1f - PaperCurlModel.exitProgress(exX, rel) else 1f
                 scaleX = 1f
                 scaleY = 1f
                 translationX = exX
-                translationY = if (simpleMode) 0f else controller.exitingLeftStartY * fracRem
-                rotationZ = if (simpleMode) 0f else if (rel != null) {
-                    rel.startRotationZ * fracRem + (exX * 0.035f) * (1f - fracRem)
-                } else {
-                    exX * 0.035f
-                }
+                translationY = 0f
+                rotationZ = if (simpleMode) 0f else exX * 0.035f
                 alpha = 1f
                 shadowElevation = 0f
             } else if ((role == DeckRole.PREVIOUS && promotedRoleOffset == 0) ||
@@ -312,7 +315,9 @@ internal fun Modifier.deckRoleLayerTransform(
             rotationX = 0f
             rotationY = 0f
             applyRearDepthTransform(
-                visualSlot, photo.id, promotedRoleOffset, currentPhotoId, activeFrontMotion, controller, density, bloom
+                visualSlot, photo.id, promotedRoleOffset, currentPhotoId, activeFrontMotion, controller, density, bloom,
+                scatter = scatter,
+                simpleMode = simpleMode
             )
         }
     }
@@ -333,12 +338,28 @@ internal fun GraphicsLayerScope.applyRearDepthTransform(
     activeFrontMotion: DeckCardMotionState,
     controller: DeckStageMotionController,
     density: Density,
-    bloom: Float
+    bloom: Float,
+    scatter: DeckScatterPose? = null,
+    simpleMode: Boolean = false
 ) {
+    val activeScatter = if (simpleMode) null else scatter
+    val d = density.density
     when {
         visualSlot == 1 -> {
             val keepSettled = controller.flushedPhotoId == currentPhotoId && promotedRoleOffset == 0
             val metrics = nextLayerMetricsFor(activeFrontMotion, keepSettled)
+            val scatterWeight = when {
+                activeScatter == null || keepSettled -> 0f
+                activeFrontMotion.returnStart != null ->
+                    DeckReturnModel.nextLayerScatterWeight(
+                        activeFrontMotion.returnProgress.value,
+                        activeFrontMotion.returnStart!!.depth
+                    )
+                else -> DeckDepthModel.secondLayerScatterWeight(activeFrontMotion.currentDepthProgress)
+            }
+            val scX = (activeScatter?.offsetXDp ?: 0f) * scatterWeight
+            val scY = (activeScatter?.offsetYDp ?: 0f) * scatterWeight
+            val scRot = (activeScatter?.rotationZ ?: 0f) * scatterWeight
             val settleStart = if (controller.settlingReturnPhotoId == photoId) controller.settlingReturnStart else null
             if (bloom < 1f) {
                 val localP = ((bloom - 0.08f) / 0.92f).coerceIn(0f, 1f)
@@ -346,40 +367,53 @@ internal fun GraphicsLayerScope.applyRearDepthTransform(
                 val waveScale = metrics.scale * (0.86f + 0.14f * eased)
                 scaleX = waveScale
                 scaleY = waveScale
-                translationY = with(density) { (metrics.offsetYDp * (0.45f + 0.55f * eased)).dp.toPx() }
+                translationX = scX * eased * d
+                translationY = ((metrics.offsetYDp + scY) * (0.45f + 0.55f * eased)) * d
+                rotationZ = scRot * eased
                 alpha = (localP / 0.35f).coerceIn(0f, 1f)
             } else if (settleStart != null) {
                 val t = controller.settlingReturnProgress.value.coerceIn(0f, 1f)
-                val targetY = with(density) { metrics.offsetYDp.dp.toPx() }
+                val targetX = scX * d
+                val targetY = (metrics.offsetYDp + scY) * d
                 val blendedScale = settleStart.scale + (metrics.scale - settleStart.scale) * t
                 scaleX = blendedScale
                 scaleY = blendedScale
-                translationX = settleStart.x * (1f - t)
+                translationX = settleStart.x + (targetX - settleStart.x) * t
                 translationY = settleStart.y + (targetY - settleStart.y) * t
-                rotationZ = settleStart.rotation * (1f - t)
+                rotationZ = settleStart.rotation + (scRot - settleStart.rotation) * t
                 alpha = 1f
             } else {
                 scaleX = metrics.scale
                 scaleY = metrics.scale
-                translationY = with(density) { metrics.offsetYDp.dp.toPx() }
+                translationX = scX * d
+                translationY = (metrics.offsetYDp + scY) * d
+                rotationZ = scRot
                 alpha = 1f
             }
         }
         visualSlot == 2 -> {
             val p = if (controller.flushedPhotoId == currentPhotoId && promotedRoleOffset == 0) 1f else activeFrontMotion.currentDepthProgress
             val metrics = DeckDepthModel.interpolateThirdLayer(p)
+            val scatterWeight = if (activeScatter == null) 0f else DeckDepthModel.thirdLayerScatterWeight(p)
+            val scX = (activeScatter?.offsetXDp ?: 0f) * scatterWeight
+            val scY = (activeScatter?.offsetYDp ?: 0f) * scatterWeight
+            val scRot = (activeScatter?.rotationZ ?: 0f) * scatterWeight
             if (bloom < 1f) {
                 val localP = ((bloom - 0.16f) / 0.84f).coerceIn(0f, 1f)
                 val eased = 1f - (1f - localP) * (1f - localP)
                 val waveScale = metrics.scale * (0.88f + 0.12f * eased)
                 scaleX = waveScale
                 scaleY = waveScale
-                translationY = with(density) { (metrics.offsetYDp * (0.45f + 0.55f * eased)).dp.toPx() }
+                translationX = scX * eased * d
+                translationY = ((metrics.offsetYDp + scY) * (0.45f + 0.55f * eased)) * d
+                rotationZ = scRot * eased
                 alpha = (localP / 0.40f).coerceIn(0f, 1f)
             } else {
                 scaleX = metrics.scale
                 scaleY = metrics.scale
-                translationY = with(density) { metrics.offsetYDp.dp.toPx() }
+                translationX = scX * d
+                translationY = (metrics.offsetYDp + scY) * d
+                rotationZ = scRot
                 alpha = if (activeFrontMotion.returnStart != null) DeckReturnModel.thirdAlpha(activeFrontMotion.returnProgress.value) else 1f
             }
         }
@@ -389,9 +423,12 @@ internal fun GraphicsLayerScope.applyRearDepthTransform(
             } else {
                 val p = if (controller.flushedPhotoId == currentPhotoId && promotedRoleOffset == 0) 1f else activeFrontMotion.currentDepthProgress
                 val metrics = DeckDepthModel.interpolateFourthLayer(p)
+                val scatterWeight = if (activeScatter == null) 0f else DeckDepthModel.fourthLayerScatterWeight(p)
                 scaleX = metrics.scale
                 scaleY = metrics.scale
-                translationY = with(density) { metrics.offsetYDp.dp.toPx() }
+                translationX = (activeScatter?.offsetXDp ?: 0f) * scatterWeight * d
+                translationY = (metrics.offsetYDp + (activeScatter?.offsetYDp ?: 0f) * scatterWeight) * d
+                rotationZ = (activeScatter?.rotationZ ?: 0f) * scatterWeight
                 alpha = metrics.alpha
             }
         }
@@ -428,13 +465,14 @@ internal fun deckVisualFrontCardModifier(
                         if (outer.width > 1f && outer.height > 1f && geom != null) {
                             val sx = outer.width / geom.outerWidthPx.toFloat().coerceAtLeast(1f)
                             val sy = outer.height / geom.outerHeightPx.toFloat().coerceAtLeast(1f)
-                            val insetX = geom.insetPx * sx
-                            val insetY = geom.insetPx * sy
+                            val insetSide = geom.insetSidePx * sx
+                            val insetTop = geom.insetTopPx * sy
+                            val insetBottom = geom.insetBottomPx * sy
                             val inner = Rect(
-                                left = outer.left + insetX,
-                                top = outer.top + insetY,
-                                right = (outer.right - insetX).coerceAtLeast(outer.left + insetX + 1f),
-                                bottom = (outer.bottom - insetY).coerceAtLeast(outer.top + insetY + 1f)
+                                left = outer.left + insetSide,
+                                top = outer.top + insetTop,
+                                right = (outer.right - insetSide).coerceAtLeast(outer.left + insetSide + 1f),
+                                bottom = (outer.bottom - insetBottom).coerceAtLeast(outer.top + insetTop + 1f)
                             )
                             val scaledInnerRadius = geom.innerRadiusPx * minOf(sx, sy)
                             frontRestingBoundsRef[0] = DeckFrontCardBounds(

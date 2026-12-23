@@ -23,7 +23,6 @@ class DeckRenderPolicyTest {
                 assertFalse(p.allowDepthBlur)
                 assertFalse(p.allowAmbient)
                 assertFalse(p.allowVortexShader)
-                assertFalse(p.allowCurl)
                 assertEquals(2, p.warmCardCount)
             }
         }
@@ -38,7 +37,6 @@ class DeckRenderPolicyTest {
         assertFalse(low28.allowDepthBlur)
         assertTrue(low28.allowAmbient)
         assertFalse(low28.allowVortexShader)
-        assertTrue(low28.allowCurl)
         assertEquals(3, low28.warmCardCount)
 
         val low35 = resolveDeckRenderPolicy(false, DevicePerformanceTier.LOW, 35)
@@ -55,7 +53,6 @@ class DeckRenderPolicyTest {
         assertTrue(high35.allowDepthBlur)
         assertTrue(high35.allowAmbient)
         assertTrue(high35.allowVortexShader)
-        assertTrue(high35.allowCurl)
         assertEquals(3, high35.warmCardCount)
     }
 

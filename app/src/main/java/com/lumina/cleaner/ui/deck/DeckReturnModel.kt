@@ -56,18 +56,26 @@ internal object DeckReturnModel {
         return mix(PEAK_SCALE, secondRest.scale, smooth((p - PEAK_AT) / (1f - PEAK_AT)))
     }
 
-    fun currentCard(progress: Float, start: DeckReturnStart, density: Float): DeckReturnCardMetrics {
+    fun currentCard(
+        progress: Float,
+        start: DeckReturnStart,
+        density: Float,
+        targetScatter: DeckScatterPose? = null
+    ): DeckReturnCardMetrics {
         val p = progress.coerceIn(0f, 1f)
         val travel = smooth(p)
         val scale = returnScale(p, start)
         // Hermite 初速度项仅在起步时起作用，终点位置与速度均不受影响。
         val carry = p * (1f - p) * (1f - p)
         val limit = 128f * density
+        val targetX = (targetScatter?.offsetXDp ?: 0f) * density
+        val targetY = (secondRest.offsetYDp + (targetScatter?.offsetYDp ?: 0f)) * density
+        val targetRot = targetScatter?.rotationZ ?: 0f
         return DeckReturnCardMetrics(
             scale = scale,
-            x = mix(start.x, 0f, travel) + tangent(start.vx, limit) * carry,
-            y = mix(start.y, secondRest.offsetYDp * density, travel) + tangent(start.vy, limit) * carry,
-            rotation = mix(if (start.x < 0f) start.x * 0.035f else start.x * 0.012f, 0f, travel),
+            x = mix(start.x, targetX, travel) + tangent(start.vx, limit) * carry,
+            y = mix(start.y, targetY, travel) + tangent(start.vy, limit) * carry,
+            rotation = mix(if (start.x < 0f) start.x * 0.035f else start.x * 0.012f, targetRot, travel),
             blurDp = secondRest.blurDp * travel,
             scrimAlpha = secondRest.scrimAlpha * travel
         )
@@ -109,6 +117,11 @@ internal object DeckReturnModel {
             blurDp = mix(start.blurDp, thirdRest.blurDp, retreat),
             scrimAlpha = mix(start.scrimAlpha, thirdRest.scrimAlpha, retreat)
         )
+    }
+
+    fun nextLayerScatterWeight(progress: Float, startDepth: Float): Float {
+        val startW = DeckDepthModel.secondLayerScatterWeight(startDepth)
+        return mix(startW, DeckDepthModel.THIRD_LAYER_SCATTER_WEIGHT, smooth(progress))
     }
 
     // 原第三张将移到可见堆栈之外，先淡出，避免索引交接时突然消失。

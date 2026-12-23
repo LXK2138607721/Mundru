@@ -37,6 +37,17 @@ data class DeckDepthMetrics(
 )
 
 /**
+ * 后排实体相片纸的确定性凌乱散排姿态（基于每张照片身份 + 批次内固定奇偶位生成）：
+ * - 相邻后卡保证左右反向偏转，形成自然随手堆叠、上下左右错落露角的桌面照片堆视觉；
+ * - 随晋升进度连续归零至 `(0, 0, 0°)`，切卡、回看与抢滑全程像素级零跳变。
+ */
+internal data class DeckScatterPose(
+    val offsetXDp: Float,
+    val offsetYDp: Float,
+    val rotationZ: Float
+)
+
+/**
  * 第四层地平线预备卡片（即将进入第三层）的几何、模糊与透明度参数。
  * 用于在大图/高竖图位于第 4 张时，随第 1 张拖拽进度 1:1 丝滑显露或隐退，彻底消除切图瞬间的 1 帧突兀弹出。
  */
@@ -79,6 +90,49 @@ object DeckDepthModel {
 
     const val HORIZONTAL_DIRECTION_RATIO = 0.6f
     const val VERTICAL_UP_DIRECTION_RATIO = 0.65f
+
+    internal const val SECOND_LAYER_SCATTER_WEIGHT = 1.0f
+    internal const val THIRD_LAYER_SCATTER_WEIGHT = 1.45f
+    internal const val FOURTH_LAYER_SCATTER_WEIGHT = 1.80f
+
+    private fun mixHash(value: Long): Long {
+        var z = value + -7046029254386353131L
+        z = (z xor (z ushr 30)) * -4658895280553007687L
+        z = (z xor (z ushr 27)) * -7723592293110705685L
+        return z xor (z ushr 31)
+    }
+
+    /**
+     * 为每张照片生成固定的第二层静息凌乱姿态：
+     * - [batchRank] 为批次起始时的稳定序号，保证相邻两张卡严格左右反向倾斜（奇数右倾、偶数左倾），
+     *   类似图二中第二张向右微倾、第三张向左大幅探头露出的实体照片堆层次；
+     * - 角度与位移幅度由 [photoId] 确定性哈希驱动，每张照片各自保持独特凌乱角度，跨层晋升零跳变。
+     */
+    internal fun scatterPoseFor(photoId: Long, batchRank: Int): DeckScatterPose {
+        val h = mixHash(photoId)
+        val uRot = ((h and 0xFFFFL).toFloat() / 65535f)
+        val uX = (((h ushr 16) and 0xFFFFL).toFloat() / 65535f)
+        val uY = (((h ushr 32) and 0xFFFFL).toFloat() / 65535f)
+        val side = if ((batchRank and 1) == 1) 1f else -1f
+        return DeckScatterPose(
+            offsetXDp = side * (8.5f + 6.5f * uX),
+            offsetYDp = -26f + 16f * uY,
+            rotationZ = side * (2.8f + 1.8f * uRot)
+        )
+    }
+
+    internal fun secondLayerScatterWeight(progress: Float): Float =
+        SECOND_LAYER_SCATTER_WEIGHT * (1f - progress.coerceIn(0f, 1f))
+
+    internal fun thirdLayerScatterWeight(progress: Float): Float {
+        val p = progress.coerceIn(0f, 1f)
+        return THIRD_LAYER_SCATTER_WEIGHT + (SECOND_LAYER_SCATTER_WEIGHT - THIRD_LAYER_SCATTER_WEIGHT) * p
+    }
+
+    internal fun fourthLayerScatterWeight(progress: Float): Float {
+        val p = progress.coerceIn(0f, 1f)
+        return FOURTH_LAYER_SCATTER_WEIGHT + (THIRD_LAYER_SCATTER_WEIGHT - FOURTH_LAYER_SCATTER_WEIGHT) * p
+    }
 
     /**
      * 根据拖拽位移推导当前意图方向（对齐操作阈值与松手决策优先级）

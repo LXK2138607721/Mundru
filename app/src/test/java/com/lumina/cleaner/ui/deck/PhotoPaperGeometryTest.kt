@@ -3,6 +3,7 @@ package com.lumina.cleaner.ui.deck
 import androidx.compose.ui.graphics.Color
 import com.lumina.cleaner.ui.viewer.PhotoTransform
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
@@ -28,52 +29,58 @@ class PhotoPaperGeometryTest {
     }
 
     @Test
-    fun measurePaper_matchesReferenceDeviceDimensionsAndRadii() {
+    fun measurePaper_matchesSquareCornerPolaroidDimensions() {
         val density = 3.25f
         val ratios = listOf(9f / 32f, 9f / 17f, 9f / 16f, 3f / 4f, 1f, 4f / 3f, 16f / 9f, 17f / 9f, 32f / 9f)
         for (ratio in ratios) {
             val g = measurePaper(maxWidthPx = 1068, maxHeightPx = 2100, ratio = ratio, density = density)
-            assertEquals(26, g.insetPx)
+            assertEquals(33, g.insetSidePx)
+            assertEquals(33, g.insetTopPx)
+            assertEquals(117, g.insetBottomPx)
             assertEquals(1068, g.outerWidthPx)
-            assertEquals(1016, g.photoWidthPx)
-            assertEquals(78f, g.outerRadiusPx, 0.01f)
-            assertEquals(52f, g.innerRadiusPx, 0.01f)
-            assertEquals(g.insetPx.toFloat(), g.outerRadiusPx - g.innerRadiusPx, 0.01f)
+            assertEquals(1002, g.photoWidthPx)
+            // 四边直角（0dp 圆角）
+            assertEquals(0f, g.outerRadiusPx, 0.0001f)
+            assertEquals(0f, g.innerRadiusPx, 0.0001f)
             assertTrue(g.outer.left >= 0f && g.outer.top >= 0f)
             assertTrue(g.outer.right <= 1068f && g.outer.bottom <= 2100f)
+            // 水平居中，底部相纸下巴明显宽于顶部
             assertEquals(g.outer.center.x, g.photo.center.x, 0.01f)
-            assertEquals(g.outer.center.y, g.photo.center.y, 0.01f)
+            assertEquals(g.insetTopPx.toFloat(), g.photo.top - g.outer.top, 0.01f)
+            assertEquals(g.insetBottomPx.toFloat(), g.outer.bottom - g.photo.bottom, 0.01f)
+            assertTrue(g.insetBottomPx > g.insetTopPx * 3)
         }
 
         val tall = measurePaper(1068, 2100, 9f / 16f, density)
-        assertEquals(1806f, tall.photoHeightPx.toFloat(), 1f)
+        assertEquals(1781f, tall.photoHeightPx.toFloat(), 1f)
         val wide = measurePaper(1068, 2100, 16f / 9f, density)
-        assertEquals(572f, wide.photoHeightPx.toFloat(), 1f)
+        assertEquals(564f, wide.photoHeightPx.toFloat(), 1f)
     }
 
     @Test
-    fun measurePaper_shrinksInsetAndRadiiSafelyInCompactAndConstrainedContainers() {
-        // 高度受限的竖图：自动收窄整体尺寸保持比例，仍居中且不越界
+    fun measurePaper_shrinksInsetsSafelyInCompactAndConstrainedContainers() {
         val heightLimited = measurePaper(1068, 1200, 9f / 16f, 3.25f)
         assertTrue(heightLimited.outerHeightPx <= 1200)
         assertTrue(heightLimited.outerWidthPx < 1068)
-        assertEquals(heightLimited.insetPx.toFloat(), heightLimited.outerRadiusPx - heightLimited.innerRadiusPx, 0.01f)
+        assertEquals(0f, heightLimited.outerRadiusPx, 0.0001f)
+        assertEquals(0f, heightLimited.innerRadiusPx, 0.0001f)
         assertEquals(9f / 16f, heightLimited.photoWidthPx.toFloat() / heightLimited.photoHeightPx.toFloat(), 0.01f)
 
-        // 紧凑练习卡：默认 8dp = 24px > 180*0.04=7.2px，应压缩至 <= 7px 并等比缩放圆角
+        // 紧凑练习卡：短边按 4.5% 压缩侧边、按 16% 压缩底部下巴并维持直角
         val compact = measurePaper(180, 236, 3f / 4f, 3f)
-        assertTrue(compact.insetPx in 1..7)
-        assertEquals(compact.insetPx.toFloat(), compact.outerRadiusPx - compact.innerRadiusPx, 0.01f)
-        assertTrue(compact.outerRadiusPx < 72f)
+        assertTrue(compact.insetSidePx in 1..8)
+        assertTrue(compact.insetBottomPx > compact.insetSidePx)
+        assertEquals(0f, compact.outerRadiusPx, 0.0001f)
+        assertEquals(0f, compact.innerRadiusPx, 0.0001f)
 
-        // 极小窗口无负尺寸、无崩溃
         for ((w, h) in listOf(20 to 20, 4 to 4, 1 to 1, 0 to -10)) {
             val tiny = measurePaper(w, h, 32f / 9f, 3f)
             assertTrue(tiny.photoWidthPx >= 1)
             assertTrue(tiny.photoHeightPx >= 1)
             assertTrue(tiny.outerWidthPx >= tiny.photoWidthPx)
             assertTrue(tiny.outerHeightPx >= tiny.photoHeightPx)
-            assertEquals(tiny.insetPx.toFloat(), tiny.outerRadiusPx - tiny.innerRadiusPx, 0.01f)
+            assertEquals(0f, tiny.outerRadiusPx, 0.0001f)
+            assertEquals(0f, tiny.innerRadiusPx, 0.0001f)
         }
     }
 
@@ -104,13 +111,11 @@ class PhotoPaperGeometryTest {
                 val localY = fy * geom.photo.height
                 val focus = mapInnerPointToImageFocus(localX, localY, ratio, geom.photo.width, geom.photo.height)
 
-                // 与居中 Crop 数学公式对齐检查（误差 <= 1px）
                 val srcX = (localX - crop.offsetX) / crop.scale
                 val srcY = (localY - crop.offsetY) / crop.scale
                 assertEquals(srcX, focus.x * sw, 1f)
                 assertEquals(srcY, focus.y * sh, 1f)
 
-                // 在全屏 Fit 查看器放大 2.5x 时对应像素保持不动
                 val target = PhotoTransform.zoomedAtImageFocus(focus.x, focus.y, ratio, vw, vh)
                 val pixelX = (vw - fitW) * 0.5f + focus.x * fitW
                 val pixelY = (vh - fitH) * 0.5f + focus.y * fitH
@@ -118,14 +123,14 @@ class PhotoPaperGeometryTest {
                 assertTrue(abs(((pixelY - vh * 0.5f) * target.scale + target.y + vh * 0.5f) - pixelY) <= 1f)
             }
 
-            // 双击外纸边（负值或超过内框）必须夹紧至内图边缘点
+            // 双击外纸边（含加宽底部拍立得下巴）必须夹紧至内图边缘点
             val clampedNeg = mapInnerPointToImageFocus(-20f, -15f, ratio, geom.photo.width, geom.photo.height)
             val edgeTL = mapInnerPointToImageFocus(0f, 0f, ratio, geom.photo.width, geom.photo.height)
             assertEquals(edgeTL.x, clampedNeg.x, 1e-5f)
             assertEquals(edgeTL.y, clampedNeg.y, 1e-5f)
             val clampedPos = mapInnerPointToImageFocus(
                 geom.photo.width + 20f,
-                geom.photo.height + 15f,
+                geom.photo.height + 100f,
                 ratio,
                 geom.photo.width,
                 geom.photo.height
@@ -143,22 +148,57 @@ class PhotoPaperGeometryTest {
     }
 
     @Test
-    fun colorsAndViewerPaperFade_matchPlanTokens() {
+    fun colorsAndViewerPaperFade_reflectPhysicalPhotoPaperTokens() {
         val light = deckPhotoPaperColors(isDark = false)
         assertEquals(Color(0xFFFCFBF8), light.surface)
-        assertEquals(Color(0x240F1720), light.outerBorder)
-        assertEquals(Color(0x290F1720), light.innerMatBorder)
         assertEquals(Color(0xFFEA4335), light.trashHighlight)
 
         val dark = deckPhotoPaperColors(isDark = true)
-        assertEquals(Color(0xFF303236), dark.surface)
-        assertEquals(Color(0x36FFFFFF), dark.outerBorder)
-        assertEquals(Color(0x4D0B0C0F), dark.innerMatBorder)
+        assertEquals(Color(0xFFE6E4DC), dark.surface)
         assertEquals(Color(0xFFEA4335), dark.trashHighlight)
 
         assertEquals(1f, stagePaperAlphaForViewerProgress(0f), 1e-5f)
         assertEquals(0.5f, stagePaperAlphaForViewerProgress(0.125f), 1e-5f)
         assertEquals(0f, stagePaperAlphaForViewerProgress(0.25f), 1e-5f)
         assertEquals(0f, stagePaperAlphaForViewerProgress(1f), 1e-5f)
+    }
+
+    @Test
+    fun scatterPose_alternatesSidesAndHandsOffWithZeroJump() {
+        val p1 = DeckDepthModel.scatterPoseFor(photoId = 1001L, batchRank = 1)
+        val p2 = DeckDepthModel.scatterPoseFor(photoId = 1002L, batchRank = 2)
+        val p3 = DeckDepthModel.scatterPoseFor(photoId = 1003L, batchRank = 3)
+
+        // 奇数位向右偏转、偶数位向左偏转，确保后排两张卡左右错开探头
+        assertTrue(p1.rotationZ > 0f && p1.offsetXDp > 0f)
+        assertTrue(p2.rotationZ < 0f && p2.offsetXDp < 0f)
+        assertTrue(p3.rotationZ > 0f && p3.offsetXDp > 0f)
+        assertNotEquals(p1.rotationZ, p3.rotationZ)
+
+        // 层级权重交接严格零跳变
+        assertEquals(0f, DeckDepthModel.secondLayerScatterWeight(1f), 1e-5f)
+        assertEquals(
+            DeckDepthModel.secondLayerScatterWeight(0f),
+            DeckDepthModel.thirdLayerScatterWeight(1f),
+            1e-5f
+        )
+        assertEquals(
+            DeckDepthModel.thirdLayerScatterWeight(0f),
+            DeckDepthModel.fourthLayerScatterWeight(1f),
+            1e-5f
+        )
+
+        // 右滑回看落点与第二层散排姿态严格重合
+        val start = DeckReturnModel.capture(120f, 10f, 0f, 300f, 0f, 150f)
+        val landed = DeckReturnModel.currentCard(1f, start, density = 3f, targetScatter = p1)
+        val secondRest = DeckDepthModel.interpolateSecondLayer(0f)
+        assertEquals(p1.offsetXDp * 3f, landed.x, 1e-3f)
+        assertEquals((secondRest.offsetYDp + p1.offsetYDp) * 3f, landed.y, 1e-3f)
+        assertEquals(p1.rotationZ, landed.rotation, 1e-4f)
+        assertEquals(
+            DeckDepthModel.THIRD_LAYER_SCATTER_WEIGHT,
+            DeckReturnModel.nextLayerScatterWeight(1f, 0.3f),
+            1e-5f
+        )
     }
 }

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import com.lumina.cleaner.BuildConfig
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -24,8 +25,13 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
@@ -88,7 +94,8 @@ class LiquidBackdropState internal constructor(
     // should wake them. Observing every source recording would keep cached surfaces redrawing.
     internal var recordGeneration: Int = 0
     internal var hasRecordedStaticTop: Boolean = false
-    internal var resumeRefreshPending: Boolean = false
+    internal var lastBackdropResumeEpoch: Int = 0
+    internal var lastStaticTopResumeEpoch: Int = 0
     internal var resumeEpoch: Int by mutableIntStateOf(0)
         private set
     private var lastPublishedStaticStrips: Boolean = false
@@ -96,8 +103,8 @@ class LiquidBackdropState internal constructor(
         private set
 
     internal fun markNeedsResumeRefresh() {
-        resumeRefreshPending = true
         resumeEpoch += 1
+        glassGraph?.invalidate()
     }
 
     internal fun setUseStaticBakedStrips(value: Boolean) {
@@ -125,8 +132,10 @@ class LiquidBackdropState internal constructor(
         if (hasRecorded || hasRecordedStaticTop) {
             hasRecorded = false
             hasRecordedStaticTop = false
-            resumeRefreshPending = false
+            lastBackdropResumeEpoch = -1
+            lastStaticTopResumeEpoch = -1
             invalidationToken = null
+            glassGraph?.invalidate()
             setUseStaticBakedStrips(false)
             for (cachedLayer in listOfNotNull(
                 layer,
@@ -157,7 +166,7 @@ fun rememberLiquidBackdropState(shareTopBlur: Boolean = false): LiquidBackdropSt
     val staticTop = if (useStrips) rememberGraphicsLayer() else null
     val staticTopBlur = if (useStrips) rememberGraphicsLayer() else null
     val staticProgressBlur = if (useStrips) rememberGraphicsLayer() else null
-    return remember(
+    val state = remember(
         graphicsLayer, topStrip, progressStrip,
         staticTop, staticTopBlur, staticProgressBlur,
         allowGlass
@@ -168,6 +177,55 @@ fun rememberLiquidBackdropState(shareTopBlur: Boolean = false): LiquidBackdropSt
             glassEnabled = allowGlass
         )
     }
+    if (allowGlass) {
+        val lifecycleOwner = LocalLifecycleOwner.current
+        val windowInfo = LocalWindowInfo.current
+        val lifecycleResumeTick = remember(state) { mutableIntStateOf(0) }
+        DisposableEffect(lifecycleOwner, state) {
+            var wasPausedOrStopped = false
+            val observer = LifecycleEventObserver { _, event ->
+                when (event) {
+                    Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                        wasPausedOrStopped = true
+                    }
+                    Lifecycle.Event.ON_START -> {
+                        if (wasPausedOrStopped) {
+                            state.markNeedsResumeRefresh()
+                        }
+                    }
+                    Lifecycle.Event.ON_RESUME -> {
+                        if (wasPausedOrStopped) {
+                            wasPausedOrStopped = false
+                            state.markNeedsResumeRefresh()
+                            lifecycleResumeTick.intValue += 1
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
+        // 锁屏/后台恢复次帧兜底：部分系统重建 HWUI Window Surface 略晚于 ON_RESUME，隔 1 帧再重录一次确保离屏纹理 100% 非空，静置期零开销。
+        LaunchedEffect(lifecycleResumeTick.intValue, state) {
+            if (lifecycleResumeTick.intValue > 0) {
+                withFrameNanos { }
+                state.markNeedsResumeRefresh()
+            }
+        }
+        val lostFocusRef = remember(state) { booleanArrayOf(false) }
+        LaunchedEffect(windowInfo.isWindowFocused, state) {
+            if (!windowInfo.isWindowFocused) {
+                lostFocusRef[0] = true
+            } else if (lostFocusRef[0]) {
+                lostFocusRef[0] = false
+                state.markNeedsResumeRefresh()
+                withFrameNanos { }
+                state.markNeedsResumeRefresh()
+            }
+        }
+    }
+    return state
 }
 
 // Keep 84dp for the pill plus four blur radii of real backdrop on either side.
@@ -200,7 +258,7 @@ private fun DrawScope.recordBlurredTopStrip(
     val position = IntOffset(margin, top)
     // The recorded RenderNode reference follows the source's display list updates.
     if (!forceRecord && strip.size == layerSize && strip.topLeft == position && strip.renderEffect != null) return
-    if (strip.size != layerSize || strip.renderEffect == null) {
+    if (forceRecord || strip.size != layerSize || strip.renderEffect == null) {
         strip.renderEffect = RenderEffect.createBlurEffect(blurPx, blurPx, Shader.TileMode.CLAMP)
             .asComposeRenderEffect()
         strip.clip = true
@@ -222,6 +280,7 @@ internal fun Modifier.liquidStaticTopBackdropSource(
 ): Modifier = this.drawWithContent {
     @Suppress("UNUSED_VARIABLE")
     val keyRead = invalidationKey
+    val resumeEpoch = state.resumeEpoch
     val active = enabled && state.glassEnabled && state.staticTopLayer != null && shouldRecord()
     if (active) {
         val targetSize = IntSize(
@@ -233,6 +292,7 @@ internal fun Modifier.liquidStaticTopBackdropSource(
             this@drawWithContent.drawContent()
         }
         state.hasRecordedStaticTop = true
+        state.lastStaticTopResumeEpoch = resumeEpoch
         drawLayer(state.staticTopLayer)
     } else {
         state.hasRecordedStaticTop = false
@@ -269,7 +329,8 @@ fun Modifier.liquidBackdropSource(
     }
     .drawWithContent {
         if (enabled && state.glassEnabled) {
-            val resumeRefresh = state.resumeRefreshPending
+            val resumeEpoch = state.resumeEpoch
+            val resumeRefresh = state.lastBackdropResumeEpoch != resumeEpoch
             val wantStatic = preferStaticBlurStrips?.invoke() == true &&
                 state.staticTopLayer != null &&
                 state.staticTopBlurLayer != null &&
@@ -277,7 +338,9 @@ fun Modifier.liquidBackdropSource(
             if (wantStatic) {
                 // Draw children first so AmbientAuraLayer records the current staticTopLayer before blur strips capture it.
                 drawContent()
-                if (state.hasRecordedStaticTop) {
+                val staticTopReady = state.hasRecordedStaticTop &&
+                    (!resumeRefresh || state.lastStaticTopResumeEpoch == resumeEpoch)
+                if (staticTopReady) {
                     val progressRowTop = topStripStatusBarHeight + 60.dp
                     recordBlurredTopStrip(
                         state.staticTopBlurLayer!!, state.staticTopLayer!!, 16.dp, 0.dp, progressRowTop,
@@ -291,9 +354,7 @@ fun Modifier.liquidBackdropSource(
                     )
                     state.setUseStaticBakedStrips(true)
                     state.hasRecorded = true
-                    if (resumeRefresh) {
-                        state.resumeRefreshPending = false
-                    }
+                    state.lastBackdropResumeEpoch = resumeEpoch
                     return@drawWithContent
                 }
                 state.setUseStaticBakedStrips(false)
@@ -318,9 +379,7 @@ fun Modifier.liquidBackdropSource(
                         forceRecord = resumeRefresh
                     )
                 }
-                if (resumeRefresh) {
-                    state.resumeRefreshPending = false
-                }
+                state.lastBackdropResumeEpoch = resumeEpoch
                 return@drawWithContent
             }
             state.setUseStaticBakedStrips(false)
@@ -348,9 +407,7 @@ fun Modifier.liquidBackdropSource(
                         forceRecord = resumeRefresh
                     )
                 }
-                if (resumeRefresh) {
-                    state.resumeRefreshPending = false
-                }
+                state.lastBackdropResumeEpoch = resumeEpoch
                 drawLayer(state.layer)
             } else {
                 drawContent()
@@ -399,9 +456,14 @@ internal const val GLASS_OPTICS = """
         float2 uvG = clamp(fragCoord + shift, float2(0.5), resolution - float2(0.5));
         float2 uvB = clamp(fragCoord + shift * (1.0 - dispersion), float2(0.5), resolution - float2(0.5));
 
-        half rCh = content.eval(origin + uvR).r;
-        half gCh = content.eval(origin + uvG).g;
-        half bCh = content.eval(origin + uvB).b;
+        half4 sR = content.eval(origin + uvR);
+        half4 sG = content.eval(origin + uvG);
+        half4 sB = content.eval(origin + uvB);
+        // 兜底混合：若离屏纹理在息屏/重建瞬间返回透明空样本 (a=0)，按当前浅/深主题底色做 premultiplied SRC_OVER，杜绝白天模式发黑。
+        half3 fallbackBg = isDark > 0.5 ? half3(0.047, 0.051, 0.063) : half3(0.969, 0.969, 0.961);
+        half rCh = sR.r + fallbackBg.r * (half(1.0) - clamp(sR.a, half(0.0), half(1.0)));
+        half gCh = sG.g + fallbackBg.g * (half(1.0) - clamp(sG.a, half(0.0), half(1.0)));
+        half bCh = sB.b + fallbackBg.b * (half(1.0) - clamp(sB.a, half(0.0), half(1.0)));
         half3 glassRgb = half3(rCh, gCh, bCh);
 
         // 玻璃折射率导致的极轻饱和度增强，使透出的照片色彩如水晶般润泽
@@ -723,8 +785,11 @@ fun LiquidGlassSurface(
                                     ) return@drawWithContent
                                     lens.detach()
                                 }
+                                val resumeEpoch = backdrop.resumeEpoch
+                                val resumeChanged = bakedCacheState.keyResumeEpoch != resumeEpoch
                                 val shared = strip != null
                                 val effectChanged = effectCache.effect == null ||
+                                    resumeChanged ||
                                     effectCache.usesSharedBlur != shared ||
                                     effectCache.keyW != iw ||
                                     effectCache.keyH != ih ||
@@ -758,7 +823,6 @@ fun LiquidGlassSurface(
                                     effectCache.keyDark = isDark
                                 }
 
-                                val resumeEpoch = backdrop.resumeEpoch
                                 val sharedOffset = Offset(dx, dy)
                                 val sharedSize = Size(w, h)
                                 val sourceChanged = if (shared) {
@@ -767,14 +831,14 @@ fun LiquidGlassSurface(
                                     bakedCacheState.sharedStrip !== strip ||
                                         bakedCacheState.sharedOffset != sharedOffset ||
                                         bakedCacheState.sharedSize != sharedSize ||
-                                        bakedCacheState.keyResumeEpoch != resumeEpoch
+                                        resumeChanged
                                 } else {
                                     liveUpdate ||
                                         bakedCacheState.keyOriginX != ox ||
                                         bakedCacheState.keyOriginY != oy ||
                                         bakedCacheState.keyToken != backdropCacheKey ||
                                         bakedCacheState.keyRecordGen != backdrop.recordGeneration ||
-                                        bakedCacheState.keyResumeEpoch != resumeEpoch
+                                        resumeChanged
                                 }
                                 val needsBake = !bakedCacheState.baked ||
                                     effectChanged ||

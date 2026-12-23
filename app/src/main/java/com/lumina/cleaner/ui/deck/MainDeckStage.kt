@@ -372,9 +372,9 @@ internal fun MainDeckStage(
                 ) {
                     val vortexLayer = if (MundruPerfTrace.tightenVortexLayer) {
                         val densityPx = LocalDensity.current.density
-                        val paperInsetPx = (DEFAULT_PAPER_INSET_DP * densityPx).toInt()
+                        val paperVerticalExtraPx = ((DEFAULT_PAPER_TOP_INSET_DP + DEFAULT_PAPER_BOTTOM_INSET_DP + 20f) * densityPx).toInt()
                         val cardHeight = sessionState.visibleDeck.take(3).maxOfOrNull { photo ->
-                            (deckImageWidthPx / deckCardAspectRatio(photo.aspectRatio)).toInt() + paperInsetPx * 2
+                            (deckImageWidthPx / deckCardAspectRatio(photo.aspectRatio)).toInt() + paperVerticalExtraPx
                         }
                         Modifier.liquidVortexEffect(vortexState).layout { measurable, constraints ->
                             if (!constraints.hasBoundedWidth || !constraints.hasBoundedHeight) {

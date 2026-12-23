@@ -185,14 +185,43 @@ class OnboardingArtworkTest {
     }
 
     @Test
-    fun leftDrag_appliesPaperCurlWhileRightAndUpStayFlat() {
-        val left = frame(delta = 0, offsetX = -160f * density, offsetY = 0f, depthProgress = 0.7f)
-        assertTrue("Expected positive curl on left drag, got ${left.curlAmount}", left.curlAmount > 0.25f)
+    fun scatteredRearCards_atomicHandoffHasZeroJumpAcrossAllDirections() {
+        fun frameWithSerial(
+            delta: Int,
+            serial: Int,
+            offsetX: Float = 0f,
+            depthProgress: Float = 0f,
+            trashFlyProgress: Float = 0f
+        ) = OnboardingDeckMotionModel.computeFrameState(
+            delta = delta,
+            offsetX = offsetX,
+            offsetY = 0f,
+            depthProgress = depthProgress,
+            trashFlyProgress = trashFlyProgress,
+            density = density,
+            vThresholdPx = vThresholdPx,
+            pullFromLeftStartX = pullFromLeftStartX,
+            absPullDist = absPullDist,
+            trashTargetXPx = trashTargetXPx,
+            trashTargetYPx = trashTargetYPx,
+            cardSerial = serial
+        )
 
-        val right = frame(delta = 0, offsetX = 160f * density, offsetY = 0f, depthProgress = 0f)
-        assertEquals(0f, right.curlAmount, 0.0001f)
+        // 相邻后卡严格左右反向倾斜
+        val restNext = frameWithSerial(delta = 1, serial = 1)
+        val restThird = frameWithSerial(delta = 2, serial = 2)
+        assertTrue(restNext.rotationZ > 0f && restNext.translationX > 0f)
+        assertTrue(restThird.rotationZ < 0f && restThird.translationX < 0f)
 
-        val up = frame(delta = 0, offsetX = 0f, offsetY = -120f * density, depthProgress = 0.6f, allowPullRight = false)
-        assertEquals(0f, up.curlAmount, 0.0001f)
+        // 左滑/上滑提交末帧 -> 同一 serial 晋升一层，位置与旋转严格 0 跳变
+        val leftFlyX = -(204f + 112.8f) * density
+        assertStateMatches(frameWithSerial(delta = 1, serial = 1, offsetX = leftFlyX, depthProgress = 1f), frameWithSerial(delta = 0, serial = 1))
+        assertStateMatches(frameWithSerial(delta = 2, serial = 2, offsetX = leftFlyX, depthProgress = 1f), frameWithSerial(delta = 1, serial = 2))
+        assertStateMatches(frameWithSerial(delta = 3, serial = 3, offsetX = leftFlyX, depthProgress = 1f), frameWithSerial(delta = 2, serial = 3))
+
+        // 右滑拉满末帧 -> 同一 serial 退后一层，位置与旋转严格 0 跳变
+        assertStateMatches(frameWithSerial(delta = 0, serial = 0, offsetX = absPullDist), frameWithSerial(delta = 1, serial = 0))
+        assertStateMatches(frameWithSerial(delta = 1, serial = 1, offsetX = absPullDist), frameWithSerial(delta = 2, serial = 1))
+        assertStateMatches(frameWithSerial(delta = 2, serial = 2, offsetX = absPullDist), frameWithSerial(delta = 3, serial = 2))
     }
 }

@@ -19,22 +19,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.RenderEffect as ComposeRenderEffect
-import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.asComposePath
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
@@ -45,19 +39,18 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Constraints
-import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.lumina.cleaner.ui.deck.DeckDepthModel
+import com.lumina.cleaner.ui.deck.DeckScatterPose
 import com.lumina.cleaner.ui.deck.DeckTrashArcModel
 import com.lumina.cleaner.ui.deck.DownSlingGestureModel
-import com.lumina.cleaner.ui.deck.PaperCurlModel
 import com.lumina.cleaner.ui.deck.PaperGeometry
 import com.lumina.cleaner.ui.deck.TrashLaunchMode
 import com.lumina.cleaner.ui.deck.deckPhotoPaperColors
 import com.lumina.cleaner.ui.deck.measurePaper
 import com.lumina.cleaner.ui.glass.LocalDeckRenderPolicy
 import com.lumina.cleaner.ui.glass.MotionStyle
-import androidx.compose.ui.unit.sp
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -87,17 +80,29 @@ internal data class DemoCardFrameState(
     val rotationX: Float = 0f,
     val rotationY: Float = 0f,
     val scaleX: Float = scale,
-    val scaleY: Float = scale,
-    val curlAmount: Float = 0f
+    val scaleY: Float = scale
 )
 
 internal object OnboardingDeckMotionModel {
+    private const val SCATTER_W1 = 1.0f
+    private const val SCATTER_W2 = 1.42f
+    private const val SCATTER_W3 = 1.78f
+
+    internal fun scatterPoseForSerial(serial: Int): DeckScatterPose {
+        val side = if ((serial and 1) == 1) 1f else -1f
+        val bucket = ((serial * 37) xor (serial ushr 2)) and 3
+        val rot = side * (3.0f + bucket * 0.45f)
+        val dx = side * (7.0f + (((serial * 19) and 3) * 1.4f))
+        val dy = -2.5f + (((serial * 13) and 3) * 1.4f)
+        return DeckScatterPose(offsetXDp = dx, offsetYDp = dy, rotationZ = rot)
+    }
+
     /**
      * 基于 Snapshot 内原子同步的 `delta = cardSerial - virtualCursor` 计算卡片当帧渲染参数：
      * - delta == -1 -> PREV（左侧待回看卡）
      * - delta == 0  -> FRONT（当前主卡）
-     * - delta == 1  -> NEXT（第二层景深卡）
-     * - delta == 2  -> THIRD（第三层景深卡）
+     * - delta == 1  -> NEXT（第二层景深卡，带自然凌乱偏转）
+     * - delta == 2  -> THIRD（第三层景深卡，反向偏转探头）
      * - delta == 3  -> FOURTH（第四层地平线预备卡）
      * - 其余 delta（提交瞬间尚未移出组合树的过期节点）严格输出 alpha = 0f，杜绝 1 帧诈尸闪现。
      */
@@ -116,7 +121,9 @@ internal object OnboardingDeckMotionModel {
         allowPullRight: Boolean = true,
         downPull: Float = 0f,
         downThresholdPx: Float = 54f * density,
-        trashLaunchMode: TrashLaunchMode = TrashLaunchMode.UP_FLICK
+        trashLaunchMode: TrashLaunchMode = TrashLaunchMode.UP_FLICK,
+        cardSerial: Int? = null,
+        simpleMode: Boolean = false
     ): DemoCardFrameState {
         val p = depthProgress.coerceIn(0f, 1f)
         val flyP = trashFlyProgress.coerceIn(0f, 1f)
@@ -126,41 +133,63 @@ internal object OnboardingDeckMotionModel {
         val pullingRight = allowPullRight && !isUpDominant && offsetX > 1f && flyP <= 0.001f
         val rightFrac = if (pullingRight) (offsetX / safePullDist).coerceIn(0f, 1f) else 0f
         val effectiveP = if (pullingRight) 0f else p
+        val scatter = if (!simpleMode && cardSerial != null) scatterPoseForSerial(cardSerial) else null
+
+        fun scX(weight: Float): Float = (scatter?.offsetXDp ?: 0f) * weight * density
+        fun scY(weight: Float): Float = (scatter?.offsetYDp ?: 0f) * weight * density
+        fun scRot(weight: Float): Float = (scatter?.rotationZ ?: 0f) * weight
 
         return when (delta) {
-            3 -> DemoCardFrameState(
-                scale = 0.82f + 0.06f * effectiveP,
-                translationX = 0f,
-                translationY = (-34f + 10f * effectiveP) * density,
-                rotationZ = 0f,
-                alpha = 0.72f * effectiveP * (1f - rightFrac),
-                blurDp = 6f,
-                badgeAlpha = 0f,
-                trashGlow = 0f
-            )
+            3 -> {
+                val w = SCATTER_W3 + (SCATTER_W2 - SCATTER_W3) * effectiveP
+                DemoCardFrameState(
+                    scale = 0.82f + 0.06f * effectiveP,
+                    translationX = scX(w),
+                    translationY = (-34f + 10f * effectiveP) * density + scY(w),
+                    rotationZ = scRot(w),
+                    alpha = 0.72f * effectiveP * (1f - rightFrac),
+                    blurDp = 6f,
+                    badgeAlpha = 0f,
+                    trashGlow = 0f
+                )
+            }
 
-            2 -> DemoCardFrameState(
-                scale = 0.88f + 0.06f * effectiveP - 0.06f * rightFrac,
-                translationX = 0f,
-                translationY = (-24f + 11f * effectiveP - 10f * rightFrac) * density,
-                rotationZ = 0f,
-                alpha = (0.72f + 0.16f * effectiveP) * (1f - rightFrac),
-                blurDp = 6f - 3f * effectiveP,
-                badgeAlpha = 0f,
-                trashGlow = 0f
-            )
+            2 -> {
+                val w = if (pullingRight) {
+                    SCATTER_W2 + (SCATTER_W3 - SCATTER_W2) * rightFrac
+                } else {
+                    SCATTER_W2 + (SCATTER_W1 - SCATTER_W2) * effectiveP
+                }
+                DemoCardFrameState(
+                    scale = 0.88f + 0.06f * effectiveP - 0.06f * rightFrac,
+                    translationX = scX(w),
+                    translationY = (-24f + 11f * effectiveP - 10f * rightFrac) * density + scY(w),
+                    rotationZ = scRot(w),
+                    alpha = (0.72f + 0.16f * effectiveP) * (1f - rightFrac),
+                    blurDp = 6f - 3f * effectiveP,
+                    badgeAlpha = 0f,
+                    trashGlow = 0f
+                )
+            }
 
-            1 -> DemoCardFrameState(
-                scale = 0.94f + 0.06f * effectiveP - 0.06f * rightFrac,
-                translationX = 0f,
-                translationY = (-13f + 13f * effectiveP - 11f * rightFrac) * density,
-                rotationZ = 0f,
-                alpha = 0.88f + 0.12f * effectiveP - 0.16f * rightFrac,
-                blurDp = (3f * (1f - effectiveP)) + 3f * rightFrac,
-                // 次卡静息时不探头露角标；随左滑/上滑揭露平滑淡入至 1f，交接成主卡时 0 跳变
-                badgeAlpha = if (pullingRight) 0f else ((effectiveP - 0.25f) / 0.75f).coerceIn(0f, 1f),
-                trashGlow = 0f
-            )
+            1 -> {
+                val w = if (pullingRight) {
+                    SCATTER_W1 + (SCATTER_W2 - SCATTER_W1) * rightFrac
+                } else {
+                    SCATTER_W1 * (1f - effectiveP)
+                }
+                DemoCardFrameState(
+                    scale = 0.94f + 0.06f * effectiveP - 0.06f * rightFrac,
+                    translationX = scX(w),
+                    translationY = (-13f + 13f * effectiveP - 11f * rightFrac) * density + scY(w),
+                    rotationZ = scRot(w),
+                    alpha = 0.88f + 0.12f * effectiveP - 0.16f * rightFrac,
+                    blurDp = (3f * (1f - effectiveP)) + 3f * rightFrac,
+                    // 次卡静息时不探头露角标；随左滑/上滑揭露平滑淡入至 1f，交接成主卡时 0 跳变
+                    badgeAlpha = if (pullingRight) 0f else ((effectiveP - 0.25f) / 0.75f).coerceIn(0f, 1f),
+                    trashGlow = 0f
+                )
+            }
 
             0 -> {
                 if (flyP > 0.001f) {
@@ -212,11 +241,12 @@ internal object OnboardingDeckMotionModel {
                         )
                     }
                 } else if (pullingRight) {
+                    val w = SCATTER_W1 * rightFrac
                     DemoCardFrameState(
                         scale = 1f - 0.06f * rightFrac,
-                        translationX = 0f,
-                        translationY = -13f * rightFrac * density,
-                        rotationZ = 0f,
+                        translationX = scX(w),
+                        translationY = -13f * rightFrac * density + scY(w),
+                        rotationZ = scRot(w),
                         alpha = 1f - 0.12f * rightFrac,
                         blurDp = 3f * rightFrac,
                         // 右滑被推入后排时角标柔和退隐，到 rightFrac = 1 时与新 NEXT (0f) 无缝对齐
@@ -250,10 +280,6 @@ internal object OnboardingDeckMotionModel {
                     val a = if (offsetX < -fadeStart) {
                         (1f - ((-offsetX - fadeStart) / fadeRange)).coerceIn(0f, 1f)
                     } else 1f
-                    val curlAmt = if (!isUpPull && offsetX < 0f) {
-                        val dw = PaperCurlModel.dragDirectionWeight(offsetX, offsetY, upPull)
-                        PaperCurlModel.dragCurl(-offsetX, 188f * density, dw)
-                    } else 0f
                     DemoCardFrameState(
                         scale = s,
                         translationX = offsetX,
@@ -262,8 +288,7 @@ internal object OnboardingDeckMotionModel {
                         alpha = a,
                         blurDp = 0f,
                         badgeAlpha = 1f,
-                        trashGlow = upPull,
-                        curlAmount = curlAmt
+                        trashGlow = upPull
                     )
                 }
             }
@@ -351,62 +376,11 @@ internal fun DemoArtCardView(
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val paperColors = remember(isDark) { deckPhotoPaperColors(isDark) }
     val geomRef = remember { arrayOfNulls<PaperGeometry>(1) }
-    val fallbackOuterR = with(density) { 22.dp.toPx() }
-    val outerPts = remember { FloatArray(256) }
-    val innerPts = remember { FloatArray(256) }
-    val outerShape = remember(geomRef, fallbackOuterR, isSimpleMode, density.density) {
-        object : Shape {
-            override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
-                val r = (geomRef[0]?.outerRadiusPx ?: fallbackOuterR).coerceIn(0f, size.minDimension * 0.5f)
-                val curl = if (isSimpleMode) 0f else frameStateProvider().curlAmount
-                if (curl <= PaperCurlModel.ACTIVE_EPSILON) {
-                    return Outline.Rounded(RoundRect(Rect(Offset.Zero, size), CornerRadius(r, r)))
-                }
-                val n = PaperCurlModel.fillDeformedRoundRectPoints(
-                    0f, 0f, size.width, size.height, r, size.width, size.height,
-                    curl, density.density, outerPts
-                )
-                val p = android.graphics.Path()
-                if (n > 0) {
-                    p.moveTo(outerPts[0], outerPts[1])
-                    for (i in 1 until n) p.lineTo(outerPts[i * 2], outerPts[i * 2 + 1])
-                    p.close()
-                }
-                return Outline.Generic(p.asComposePath())
-            }
-        }
-    }
-    val innerShape = remember(geomRef, fallbackOuterR, isSimpleMode, density.density) {
-        object : Shape {
-            override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
-                val geom = geomRef[0]
-                val r = (geom?.innerRadiusPx ?: (fallbackOuterR * 0.65f)).coerceIn(0f, size.minDimension * 0.5f)
-                val curl = if (isSimpleMode) 0f else frameStateProvider().curlAmount
-                if (curl <= PaperCurlModel.ACTIVE_EPSILON || geom == null) {
-                    return Outline.Rounded(RoundRect(Rect(Offset.Zero, size), CornerRadius(r, r)))
-                }
-                val inset = geom.insetPx.toFloat()
-                val ow = geom.outer.width.coerceAtLeast(1f)
-                val oh = geom.outer.height.coerceAtLeast(1f)
-                val n = PaperCurlModel.fillDeformedRoundRectPoints(
-                    inset, inset, ow - inset, oh - inset, r, ow, oh,
-                    curl, density.density, innerPts
-                )
-                val p = android.graphics.Path()
-                if (n > 0) {
-                    p.moveTo(innerPts[0] - inset, innerPts[1] - inset)
-                    for (i in 1 until n) p.lineTo(innerPts[i * 2] - inset, innerPts[i * 2 + 1] - inset)
-                    p.close()
-                }
-                return Outline.Generic(p.asComposePath())
-            }
-        }
-    }
     val normalRimStroke = remember(density, isSimpleMode) {
         Stroke(width = with(density) { (if (isSimpleMode) 1.dp else 0.75.dp).toPx() })
     }
     val matStroke = remember(density) {
-        Stroke(width = maxOf(with(density) { 0.5.dp.toPx() }, 1f))
+        Stroke(width = maxOf(with(density) { 0.6.dp.toPx() }, 1f))
     }
     val glowRimStroke = remember(density) { Stroke(width = with(density) { 2.dp.toPx() }) }
 
@@ -414,13 +388,11 @@ internal fun DemoArtCardView(
         modifier = modifier
             .aspectRatio(0.76f)
             .graphicsLayer {
-                val curl = if (isSimpleMode) 0f else frameStateProvider().curlAmount
-                val activeShadow = !isSimpleMode && curl <= PaperCurlModel.ACTIVE_EPSILON
-                shadowElevation = if (activeShadow) 12.dp.toPx() else 0f
-                shape = outerShape
+                shadowElevation = if (isSimpleMode) 0f else 12.dp.toPx()
+                shape = RectangleShape
                 clip = true
-                ambientShadowColor = Color.Black.copy(alpha = 0.09f)
-                spotShadowColor = Color.Black.copy(alpha = 0.14f)
+                ambientShadowColor = Color.Black.copy(alpha = if (isDark) 0.28f else 0.09f)
+                spotShadowColor = Color.Black.copy(alpha = if (isDark) 0.42f else 0.16f)
             }
             .background(paperColors.surface)
     ) {
@@ -430,14 +402,16 @@ internal fun DemoArtCardView(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .clip(innerShape)
+                        .clip(RectangleShape)
                 ) {
-                    // 底层风景画布：采用默认 CompositingStrategy.Auto + drawWithCache，彻底消除 Offscreen 层切换时的 RenderNode 闪烁
+                    // 底层风景画布：严格在内照片直角窗内执行景深模糊，杜绝溢出至白边
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
                                 renderEffect = if (allowBlur) blurCache?.effectForDp(frameStateProvider().blurDp) else null
+                                clip = true
+                                shape = RectangleShape
                             }
                             .drawWithCache {
                                 val bgBrush = Brush.verticalGradient(card.palette)
@@ -500,7 +474,7 @@ internal fun DemoArtCardView(
                             }
                     )
 
-                    // HDR / LIVE 角标脱离模糊层并随主卡显露进度平滑控制 alpha，彻底杜绝背后探头闪现或模糊开关跳闪
+                    // HDR / LIVE 角标脱离模糊层并随主卡显露进度平滑控制 alpha
                     if (card.badge != null) {
                         Box(
                             modifier = Modifier
@@ -553,12 +527,14 @@ internal fun DemoArtCardView(
             val maxH = constraints.maxHeight.coerceAtLeast(1)
             val geom = measurePaper(maxW, maxH, 0.76f, density.density)
             geomRef[0] = geom
-            val inset = geom.insetPx
-            val innerW = (maxW - inset * 2).coerceAtLeast(1)
-            val innerH = (maxH - inset * 2).coerceAtLeast(1)
+            val side = geom.insetSidePx
+            val top = geom.insetTopPx
+            val bottom = geom.insetBottomPx
+            val innerW = (maxW - side * 2).coerceAtLeast(1)
+            val innerH = (maxH - top - bottom).coerceAtLeast(1)
             val child = measurables.first().measure(Constraints.fixed(innerW, innerH))
             layout(maxW, maxH) {
-                child.place(inset, inset)
+                child.place(side, top)
             }
         }
 
@@ -569,65 +545,27 @@ internal fun DemoArtCardView(
                     val w = size.width.coerceAtLeast(1f)
                     val h = size.height.coerceAtLeast(1f)
                     val geom = geomRef[0]
-                    val inset = (geom?.insetPx ?: 0).toFloat()
-                    val outerR = geom?.outerRadiusPx ?: fallbackOuterR
-                    val innerR = geom?.innerRadiusPx ?: (outerR - inset).coerceAtLeast(0f)
-                    val innerW = (w - inset * 2f).coerceAtLeast(1f)
-                    val innerH = (h - inset * 2f).coerceAtLeast(1f)
-                    val outerCorner = CornerRadius(outerR, outerR)
-                    val innerCorner = CornerRadius(innerR, innerR)
+                    val side = (geom?.insetSidePx ?: 0).toFloat()
+                    val top = (geom?.insetTopPx ?: 0).toFloat()
+                    val bottom = (geom?.insetBottomPx ?: 0).toFloat()
+                    val innerW = (w - side * 2f).coerceAtLeast(1f)
+                    val innerH = (h - top - bottom).coerceAtLeast(1f)
                     val borderW = normalRimStroke.width
                     val borderInset = borderW * 0.5f
-                    val borderCorner = CornerRadius((outerR - borderInset).coerceAtLeast(0f))
                     val glowW = glowRimStroke.width
                     val glowInset = glowW * 0.5f
-                    val glowCorner = CornerRadius((outerR - glowInset).coerceAtLeast(0f))
                     val ringPath = Path().apply {
                         fillType = PathFillType.EvenOdd
-                        addRoundRect(RoundRect(0f, 0f, w, h, outerCorner))
-                        addRoundRect(RoundRect(inset, inset, inset + innerW, inset + innerH, innerCorner))
+                        addRect(Rect(0f, 0f, w, h))
+                        addRect(Rect(side, top, side + innerW, top + innerH))
                     }
-                    val borderStroke = normalRimStroke
-                    val innerMatPath = Path()
-                    val outerBorderPath = Path()
-                    val borderPtsLocal = FloatArray(256)
-                    val innerPtsLocal = FloatArray(256)
                     onDrawBehind {
                         val fs = frameStateProvider()
                         val glow = fs.trashGlow.coerceIn(0f, 1f)
-                        val curl = if (isSimpleMode) 0f else fs.curlAmount
-                        if (curl > PaperCurlModel.ACTIVE_EPSILON) {
-                            val inCount = PaperCurlModel.fillDeformedRoundRectPoints(
-                                inset, inset, inset + innerW, inset + innerH, innerR, w, h,
-                                curl, density.density, innerPtsLocal
-                            )
-                            innerMatPath.rewind()
-                            if (inCount > 0) {
-                                innerMatPath.moveTo(innerPtsLocal[0], innerPtsLocal[1])
-                                for (i in 1 until inCount) innerMatPath.lineTo(innerPtsLocal[i * 2], innerPtsLocal[i * 2 + 1])
-                                innerMatPath.close()
-                            }
-                            drawPath(innerMatPath, color = paperColors.innerMatBorder, style = matStroke)
-
-                            val outCount = PaperCurlModel.fillDeformedRoundRectPoints(
-                                borderInset, borderInset, w - borderInset, h - borderInset,
-                                (outerR - borderInset).coerceAtLeast(0f), w, h,
-                                curl, density.density, borderPtsLocal
-                            )
-                            outerBorderPath.rewind()
-                            if (outCount > 0) {
-                                outerBorderPath.moveTo(borderPtsLocal[0], borderPtsLocal[1])
-                                for (i in 1 until outCount) outerBorderPath.lineTo(borderPtsLocal[i * 2], borderPtsLocal[i * 2 + 1])
-                                outerBorderPath.close()
-                            }
-                            drawPath(outerBorderPath, color = paperColors.outerBorder, style = borderStroke)
-                            return@onDrawBehind
-                        }
-                        drawRoundRect(
+                        drawRect(
                             color = paperColors.innerMatBorder,
-                            topLeft = Offset(inset, inset),
+                            topLeft = Offset(side, top),
                             size = Size(innerW, innerH),
-                            cornerRadius = innerCorner,
                             style = matStroke
                         )
                         if (glow > 0.02f) {
@@ -636,19 +574,17 @@ internal fun DemoArtCardView(
                                     drawRect(paperColors.trashHighlight.copy(alpha = glow * 0.24f))
                                 }
                             }
-                            drawRoundRect(
+                            drawRect(
                                 color = paperColors.trashHighlight.copy(alpha = glow * 0.92f),
                                 topLeft = Offset(glowInset, glowInset),
                                 size = Size((w - glowInset * 2f).coerceAtLeast(1f), (h - glowInset * 2f).coerceAtLeast(1f)),
-                                cornerRadius = glowCorner,
                                 style = glowRimStroke
                             )
                         } else {
-                            drawRoundRect(
+                            drawRect(
                                 color = paperColors.outerBorder,
                                 topLeft = Offset(borderInset, borderInset),
                                 size = Size((w - borderInset * 2f).coerceAtLeast(1f), (h - borderInset * 2f).coerceAtLeast(1f)),
-                                cornerRadius = borderCorner,
                                 style = normalRimStroke
                             )
                         }

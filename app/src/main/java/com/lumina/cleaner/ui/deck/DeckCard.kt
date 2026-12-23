@@ -2,7 +2,6 @@ package com.lumina.cleaner.ui.deck
 
 import android.content.Context
 import android.graphics.drawable.Animatable
-import android.graphics.drawable.BitmapDrawable
 import android.os.Build
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -15,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -29,23 +29,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
-import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
-import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -62,8 +58,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Constraints
-import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.offset
 import androidx.compose.ui.unit.sp
@@ -71,16 +65,16 @@ import coil.Coil
 import coil.compose.AsyncImage
 import coil.memory.MemoryCache
 import coil.request.ImageRequest
-import com.lumina.cleaner.core.util.profileImageSource
 import coil.size.Precision
 import coil.size.Scale
+import com.lumina.cleaner.BuildConfig
 import com.lumina.cleaner.MundruApp
 import com.lumina.cleaner.core.model.PhotoDisplayAspectCache
-import com.lumina.cleaner.BuildConfig
 import com.lumina.cleaner.core.model.PhotoItem
 import com.lumina.cleaner.core.util.HapticFeedback
 import com.lumina.cleaner.core.util.MundruPerfTrace
 import com.lumina.cleaner.core.util.formatFileSize
+import com.lumina.cleaner.core.util.profileImageSource
 import com.lumina.cleaner.ui.glass.LiquidGlassSurface
 import com.lumina.cleaner.ui.glass.LocalDeckRenderPolicy
 import com.lumina.cleaner.ui.glass.MotionStyle
@@ -88,26 +82,14 @@ import com.lumina.cleaner.ui.glass.liquidBackdropSource
 import com.lumina.cleaner.ui.glass.rememberLiquidBackdropState
 import com.lumina.cleaner.ui.motion.MotionPhotoPlayer
 import com.lumina.cleaner.ui.motion.MotionScaleType
-import com.lumina.cleaner.ui.viewer.PhotoTransform
 import kotlin.math.abs
+import kotlin.math.floor
 import kotlin.math.roundToInt
-
-private val PhotoCornerRadius = DEFAULT_PAPER_OUTER_RADIUS_DP.dp
-private val PhotoShape = RoundedCornerShape(PhotoCornerRadius)
 
 class DeckCardGeometrySlot {
     internal var geometry: PaperGeometry? = null
     internal var imageRatio: Float = DEFAULT_PAPER_PHOTO_RATIO
     internal var previewKey: String = ""
-}
-
-private class DynamicCornerShape(
-    private val radiusProvider: () -> Float
-) : Shape {
-    override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
-        val r = radiusProvider().coerceIn(0f, size.minDimension * 0.5f)
-        return Outline.Rounded(RoundRect(Rect(Offset.Zero, size), CornerRadius(r, r)))
-    }
 }
 
 /**
@@ -118,14 +100,14 @@ private class DynamicCornerShape(
 internal fun deckCardAspectRatio(aspectRatio: Float): Float = clampedPaperPhotoRatio(aspectRatio)
 
 /**
- * 统一的主舞台内照片区目标解码宽度（扣除舞台左右 48dp 与两侧 8dp 相纸边）。
+ * 统一的主舞台内照片区目标解码宽度（扣除舞台左右 48dp 与两侧实体相纸白边）。
  * 四处调用方（冷启动预热、主屏、卡片渲染、查看器首帧）共享同一稳定键。
  */
 internal fun deckCardTargetWidthPx(screenWidthDp: Int, density: Float): Int {
     val safeD = if (density.isFinite() && density > 0f) density else 1f
     val outerWidthPx = ((screenWidthDp - 48).coerceAtLeast(240) * safeD).roundToInt().coerceIn(360, 1280)
-    val defaultInsetPx = (DEFAULT_PAPER_INSET_DP * safeD).roundToInt().coerceAtLeast(0)
-    val maxInsetByShortSide = (outerWidthPx * MAX_PAPER_INSET_FRACTION).toInt().coerceAtLeast(0)
+    val defaultInsetPx = (DEFAULT_PAPER_SIDE_INSET_DP * safeD).roundToInt().coerceAtLeast(0)
+    val maxInsetByShortSide = floor(outerWidthPx * MAX_PAPER_INSET_FRACTION).toInt().coerceAtLeast(0)
     val insetPx = minOf(defaultInsetPx, maxInsetByShortSide, ((outerWidthPx - 1) / 2).coerceAtLeast(0))
     return (outerWidthPx - insetPx * 2).coerceIn(360, 1280)
 }
@@ -199,14 +181,12 @@ internal fun buildDeckCardImageRequest(
 }
 
 // Cache the moving face *and its shadow* in local coordinates. The two opposite insets
-// leave the measured size and hit box unchanged and give the shadow room in the texture and right-edge curl.
-private fun movingCardLayer(bypassOffscreen: () -> Boolean): Modifier = Modifier.layout { measurable, constraints ->
+// leave the measured size and hit box unchanged and give the shadow room in the texture.
+private val MovingCardLayer: Modifier = Modifier.layout { measurable, constraints ->
     val gutter = 48.dp.roundToPx()
     val layer = measurable.measure(constraints.offset(gutter * 2, gutter * 2))
     layout(layer.width - gutter * 2, layer.height - gutter * 2) { layer.place(-gutter, -gutter) }
-}.graphicsLayer {
-    compositingStrategy = if (bypassOffscreen()) CompositingStrategy.Auto else CompositingStrategy.Offscreen
-}
+}.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
     .then(
         if (BuildConfig.TRACE_DECK_RENDERING) {
             Modifier.drawWithContent {
@@ -216,72 +196,42 @@ private fun movingCardLayer(bypassOffscreen: () -> Boolean): Modifier = Modifier
     )
     .padding(48.dp)
 
-/** 先在相片纸外框本地坐标中生成透明边缘，再对整个轮廓旋转、缩放和平移。折角激活时跳过平面裁剪。 */
-private fun Modifier.smoothPhotoOutlineMask(
-    skipMask: () -> Boolean = { false },
-    outerRadiusProvider: () -> Float
-): Modifier =
-    drawWithCache {
-        val inset = minOf(1.25f, size.minDimension / 2f)
-        val initialRadius = outerRadiusProvider()
-        val clearPaint = if (Build.VERSION.SDK_INT >= 29) {
-            android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                blendMode = android.graphics.BlendMode.CLEAR
-            }
-        } else null
-        val outerRectF = android.graphics.RectF(-1f, -1f, size.width + 1f, size.height + 1f)
-        val innerRectF = android.graphics.RectF(inset, inset, size.width - inset, size.height - inset)
-        var cachedRadius = initialRadius
-        var cachedInnerRadius = (initialRadius - inset).coerceAtLeast(0f)
-        var cachedPath = if (Build.VERSION.SDK_INT < 29) {
-            Path().apply {
-                fillType = PathFillType.EvenOdd
-                addRect(Rect(-1f, -1f, size.width + 1f, size.height + 1f))
-                addRoundRect(
-                    RoundRect(
-                        Rect(inset, inset, size.width - inset, size.height - inset),
-                        CornerRadius(cachedInnerRadius)
-                    )
-                )
-            }
-        } else null
+/** 先在直角相片纸本地坐标中生成 1.25px 透明抗锯齿边缘，旋转与倾斜时保持丝滑锐利无阶梯锯齿。 */
+private val SmoothPhotoOutlineMask: Modifier = Modifier.drawWithCache {
+    val inset = minOf(1.25f, size.minDimension / 2f)
+    val clearPaint = if (Build.VERSION.SDK_INT >= 29) {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            blendMode = android.graphics.BlendMode.CLEAR
+        }
+    } else null
+    val outerRectF = android.graphics.RectF(-1f, -1f, size.width + 1f, size.height + 1f)
+    val innerRectF = android.graphics.RectF(inset, inset, size.width - inset, size.height - inset)
+    val fallbackPath = if (Build.VERSION.SDK_INT < 29) {
+        Path().apply {
+            fillType = PathFillType.EvenOdd
+            addRect(Rect(-1f, -1f, size.width + 1f, size.height + 1f))
+            addRect(Rect(inset, inset, size.width - inset, size.height - inset))
+        }
+    } else null
 
-        onDrawWithContent {
-            val currentRadius = outerRadiusProvider()
-            if (abs(currentRadius - cachedRadius) > 0.25f) {
-                cachedRadius = currentRadius
-                cachedInnerRadius = (currentRadius - inset).coerceAtLeast(0f)
-                if (Build.VERSION.SDK_INT < 29) {
-                    cachedPath = Path().apply {
-                        fillType = PathFillType.EvenOdd
-                        addRect(Rect(-1f, -1f, size.width + 1f, size.height + 1f))
-                        addRoundRect(
-                            RoundRect(
-                                Rect(inset, inset, size.width - inset, size.height - inset),
-                                CornerRadius(cachedInnerRadius)
-                            )
-                        )
-                    }
-                }
-            }
-            drawContent()
-            if (skipMask()) return@onDrawWithContent
-            MundruPerfTrace.deckRenderSection("card-outline-mask", size.width, size.height) {
-                if (Build.VERSION.SDK_INT >= 29 && clearPaint != null) {
-                    drawContext.canvas.nativeCanvas.drawDoubleRoundRect(
-                        outerRectF, 0f, 0f, innerRectF, cachedInnerRadius, cachedInnerRadius, clearPaint
-                    )
-                } else {
-                    cachedPath?.let { drawPath(it, Color.Black, blendMode = BlendMode.Clear) }
-                }
+    onDrawWithContent {
+        drawContent()
+        MundruPerfTrace.deckRenderSection("card-outline-mask", size.width, size.height) {
+            if (Build.VERSION.SDK_INT >= 29 && clearPaint != null) {
+                drawContext.canvas.nativeCanvas.drawDoubleRoundRect(
+                    outerRectF, 0f, 0f, innerRectF, 0f, 0f, clearPaint
+                )
+            } else {
+                fallbackPath?.let { drawPath(it, Color.Black, blendMode = BlendMode.Clear) }
             }
         }
     }
+}
 
 /**
  * Mundru 核心相册卡片组件 (DeckCard)
  * 品牌释义：Mundru 源自格陵兰语（Greenlandic），意为「擦掉 / 擦除」。
- * 单体设计：高保真原图呈现、LIVE / HDR / GIF / 体积 真·液态玻璃折射徽标、平滑连续圆角与实时微光张力。
+ * 单体设计：四边直角实体印相纸（拍立得比例）、内凹照片窗口、LIVE / HDR / GIF / 体积真·液态玻璃徽标与高保真景深。
  */
 @Composable
 fun DeckCard(
@@ -309,18 +259,11 @@ fun DeckCard(
     lockGeometry: Boolean = false,
     paperFrameAlphaProvider: () -> Float = { 1f },
     geometrySlot: DeckCardGeometrySlot? = null,
-    curlEnabled: Boolean = false,
-    curlAmountProvider: () -> Float = { 0f },
-    curlInvalidStateProvider: () -> Boolean = { false },
-    onCurlDrawDiagnostic: ((eligible: Boolean, active: Boolean, reasonName: String) -> Unit)? = null,
     onImageLoaded: ((succeeded: Boolean) -> Unit)? = null,
     onInteractiveDraw: (() -> Unit)? = null
 ) {
     val interactiveDraw by rememberUpdatedState(onInteractiveDraw)
     val latestPaperFrameAlpha by rememberUpdatedState(paperFrameAlphaProvider)
-    val latestCurlAmount by rememberUpdatedState(curlAmountProvider)
-    val latestCurlInvalidState by rememberUpdatedState(curlInvalidStateProvider)
-    val latestOnCurlDiagnostic by rememberUpdatedState(onCurlDrawDiagnostic)
     val renderPolicy = LocalDeckRenderPolicy.current
     val isSimpleMode = renderPolicy.style == MotionStyle.SIMPLE
     val allowDepthBlur = renderPolicy.allowDepthBlur
@@ -341,37 +284,8 @@ fun DeckCard(
     val scrimColor = MaterialTheme.colorScheme.surfaceVariant
     val isDarkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val paperColors = remember(isDarkTheme) { deckPhotoPaperColors(isDarkTheme) }
-    val defaultOuterRadiusPx = with(density) { PhotoCornerRadius.toPx() }
     val localGeomSlot = remember(photo.id) { DeckCardGeometrySlot() }
     val activeGeomSlot = geometrySlot ?: localGeomSlot
-    val dynamicOuterShape = remember(activeGeomSlot, defaultOuterRadiusPx) {
-        DynamicCornerShape { activeGeomSlot.geometry?.outerRadiusPx ?: defaultOuterRadiusPx }
-    }
-    val dynamicInnerShape = remember(activeGeomSlot, density.density) {
-        DynamicCornerShape {
-            activeGeomSlot.geometry?.innerRadiusPx
-                ?: (DEFAULT_PAPER_INNER_RADIUS_DP * density.density)
-        }
-    }
-    val glassRimColors = remember(isDarkTheme) {
-        if (isDarkTheme) {
-            listOf(
-                Color.White.copy(alpha = 0.24f),
-                Color.White.copy(alpha = 0.10f),
-                Color.White.copy(alpha = 0.04f),
-                Color.White.copy(alpha = 0.07f),
-                Color.White.copy(alpha = 0.16f)
-            )
-        } else {
-            listOf(
-                Color.White.copy(alpha = 0.62f),
-                Color.White.copy(alpha = 0.28f),
-                Color.White.copy(alpha = 0.08f),
-                Color.White.copy(alpha = 0.16f),
-                Color.White.copy(alpha = 0.40f)
-            )
-        }
-    }
     val blurCache = if (allowDepthBlur && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) remember {
         DeckBlurCache { px ->
             android.graphics.RenderEffect.createBlurEffect(
@@ -383,7 +297,6 @@ fun DeckCard(
     val currentOnDoubleClick by rememberUpdatedState(onDoubleClick)
 
     // An animated drawable redraws every frame; keep it and live/HDR content on their original path.
-    // showFileSize 采用自绘烟熏微光斜角玻璃胶囊，不挂载嵌套 cardBackdrop，确保「大图专清」100% 保留 MovingCardLayer 120fps 缓存！
     var animatedFace by remember(photo.uri) { mutableStateOf(false) }
     var animatableDrawable by remember(photo.uri) { mutableStateOf<Animatable?>(null) }
     val shouldPlayAnim = isFront && !isVortexActive
@@ -417,52 +330,6 @@ fun DeckCard(
         }
     }
     val ready = remember(readyBitmap) { readyBitmap?.asImageBitmap() }
-    val bitmapSlot = remember(photo.id, cardCacheKey) { DeckCardBitmapSlot() }
-    if (readyBitmap != null && bitmapSlot.bitmap !== readyBitmap) {
-        bitmapSlot.update(readyBitmap, cardCacheKey, isAnimated = false)
-    }
-    DisposableEffect(bitmapSlot) {
-        onDispose { bitmapSlot.clear() }
-    }
-    val curlRenderer = if (curlEnabled && !isSimpleMode && renderPolicy.allowCurl) {
-        remember(photo.id) { PaperCurlRenderer() }
-    } else null
-    DisposableEffect(curlRenderer) {
-        onDispose { curlRenderer?.release() }
-    }
-    val lastCurlDiagRef = remember(photo.id) { arrayOfNulls<CurlFallbackReason>(1) }
-    val lastCurlActiveRef = remember(photo.id) { booleanArrayOf(false) }
-
-    fun evaluateCurlReason(canvasHardwareAccelerated: Boolean): CurlFallbackReason {
-        if (!curlEnabled || curlRenderer == null) return CurlFallbackReason.LOW_POWER_POLICY
-        val bmp = bitmapSlot.bitmap
-        val isHdrGainmap = if (bmp != null && Build.VERSION.SDK_INT >= 34 && !bmp.isRecycled) {
-            bmp.hasGainmap()
-        } else false
-        val input = CurlInput(
-            hasBitmap = bmp != null,
-            bitmapWidth = bmp?.width ?: 0,
-            bitmapHeight = bmp?.height ?: 0,
-            isBitmapRecycled = bmp?.isRecycled ?: true,
-            isAnimatedDrawable = animatedFace || bitmapSlot.isAnimated,
-            isCanvasHardwareAccelerated = canvasHardwareAccelerated,
-            isHardwareBitmap = bmp?.config == android.graphics.Bitmap.Config.HARDWARE,
-            isHardwareMeshAllowed = true,
-            bitmapMatchesCacheKey = bitmapSlot.cacheKey == cardCacheKey,
-            isHdrBitmap = isHdrGainmap,
-            isViewing = false,
-            isVortexActive = isVortexActive,
-            isTrashArcActive = false,
-            isReturning = false,
-            isUpOrDownActive = latestCurlInvalidState()
-        )
-        return PaperCurlModel.curlFallbackReason(photo, input, renderPolicy)
-    }
-
-    fun isCurlVisualActive(): Boolean {
-        if (curlRenderer == null || latestCurlAmount() <= PaperCurlModel.ACTIVE_EPSILON) return false
-        return evaluateCurlReason(canvasHardwareAccelerated = true) == CurlFallbackReason.NONE
-    }
 
     // 点击播放单次标志
     var badgeImageReady by remember(photo.id, cardImageRequest) { mutableStateOf(false) }
@@ -511,8 +378,8 @@ fun DeckCard(
                         val g = activeGeomSlot.geometry
                         val focus = if (g != null) {
                             mapInnerPointToImageFocus(
-                                localX = position.x - g.insetPx,
-                                localY = position.y - g.insetPx,
+                                localX = position.x - g.insetSidePx,
+                                localY = position.y - g.insetTopPx,
                                 sourceAspectRatio = appliedAspectRatio,
                                 innerWidth = g.photo.width,
                                 innerHeight = g.photo.height
@@ -558,47 +425,38 @@ fun DeckCard(
         val w = size.width.coerceAtLeast(1f)
         val h = size.height.coerceAtLeast(1f)
         val geom = activeGeomSlot.geometry
-        val insetPx = (geom?.insetPx ?: (DEFAULT_PAPER_INSET_DP * density.density).roundToInt()).toFloat()
-            .coerceIn(0f, minOf(w, h) * 0.45f)
-        val cornerPx = (geom?.outerRadiusPx ?: PhotoCornerRadius.toPx()).coerceIn(0f, minOf(w, h) * 0.5f)
-        val innerW = (w - insetPx * 2f).coerceAtLeast(1f)
-        val innerH = (h - insetPx * 2f).coerceAtLeast(1f)
-        val innerCornerPx = (geom?.innerRadiusPx ?: (cornerPx - insetPx)).coerceIn(0f, minOf(innerW, innerH) * 0.5f)
-        val outerCorner = CornerRadius(cornerPx, cornerPx)
-        val innerCorner = CornerRadius(innerCornerPx, innerCornerPx)
+        val sidePx = (geom?.insetSidePx ?: (DEFAULT_PAPER_SIDE_INSET_DP * density.density).roundToInt()).toFloat()
+            .coerceIn(0f, w * 0.45f)
+        val topPx = (geom?.insetTopPx ?: sidePx.roundToInt()).toFloat()
+            .coerceIn(0f, h * 0.45f)
+        val bottomPx = (geom?.insetBottomPx ?: (DEFAULT_PAPER_BOTTOM_INSET_DP * density.density).roundToInt()).toFloat()
+            .coerceIn(0f, (h - topPx - 1f).coerceAtLeast(0f))
+        val innerW = (w - sidePx * 2f).coerceAtLeast(1f)
+        val innerH = (h - topPx - bottomPx).coerceAtLeast(1f)
 
         val trashStrokeWidth = 2.6.dp.toPx()
         val trashInset = trashStrokeWidth * 0.5f
-        val trashCorner = CornerRadius((cornerPx - trashInset).coerceAtLeast(0f))
         val trashTopLeft = Offset(trashInset, trashInset)
         val trashSize = Size((w - trashInset * 2f).coerceAtLeast(1f), (h - trashInset * 2f).coerceAtLeast(1f))
         val trashStroke = Stroke(width = trashStrokeWidth)
         val trashWashBrush = Brush.verticalGradient(
             colors = listOf(
-                paperColors.trashHighlight.copy(alpha = 0.28f),
+                paperColors.trashHighlight.copy(alpha = 0.26f),
                 Color.Transparent
             ),
             startY = 0f,
-            endY = h * 0.36f
+            endY = h * 0.38f
         )
         val trashRimBrush = Brush.verticalGradient(
             colors = listOf(
                 paperColors.trashHighlight.copy(alpha = 0.92f),
-                paperColors.trashHighlight.copy(alpha = 0.42f)
+                paperColors.trashHighlight.copy(alpha = 0.46f)
             )
         )
         val paperRingPath = Path().apply {
             fillType = PathFillType.EvenOdd
-            addRoundRect(RoundRect(0f, 0f, w, h, outerCorner))
-            addRoundRect(
-                RoundRect(
-                    left = insetPx,
-                    top = insetPx,
-                    right = insetPx + innerW,
-                    bottom = insetPx + innerH,
-                    cornerRadius = innerCorner
-                )
-            )
+            addRect(Rect(0f, 0f, w, h))
+            addRect(Rect(sidePx, topPx, sidePx + innerW, topPx + innerH))
         }
 
         onDrawWithContent {
@@ -608,11 +466,10 @@ fun DeckCard(
             val frameAlpha = latestPaperFrameAlpha().coerceIn(0f, 1f)
             if (frameAlpha <= 0.01f) return@onDrawWithContent
             if (isSimpleMode) {
-                drawRoundRect(
+                drawRect(
                     color = paperColors.trashHighlight,
                     topLeft = trashTopLeft,
                     size = trashSize,
-                    cornerRadius = trashCorner,
                     alpha = glow * frameAlpha,
                     style = trashStroke
                 )
@@ -623,11 +480,10 @@ fun DeckCard(
                         alpha = glow * frameAlpha
                     )
                 }
-                drawRoundRect(
+                drawRect(
                     brush = trashRimBrush,
                     topLeft = trashTopLeft,
                     size = trashSize,
-                    cornerRadius = trashCorner,
                     alpha = glow * frameAlpha,
                     style = trashStroke
                 )
@@ -638,56 +494,42 @@ fun DeckCard(
     val cardFrameModifier = modifier
         .then(paperLayoutModifier)
         .then(trashGlowOverlayModifier)
-        .then(if (reuseMovingLayer && !isSimpleMode) movingCardLayer { isCurlVisualActive() } else Modifier)
+        .then(if (reuseMovingLayer && !isSimpleMode) MovingCardLayer else Modifier)
         .then(
             if (isSimpleMode) {
                 Modifier
-            } else if (MundruPerfTrace.skipVortexCardShadow) {
-                Modifier.graphicsLayer {
-                    val frameAlpha = latestPaperFrameAlpha().coerceIn(0f, 1f)
-                    val curled = isCurlVisualActive()
-                    shadowElevation = if (curled || hideRimStroke() || frameAlpha <= 0.01f) 0f else 20.dp.toPx() * frameAlpha
-                    shape = dynamicOuterShape
-                    clip = false
-                    ambientShadowColor = Color.Black.copy(alpha = 0.06f * frameAlpha)
-                    spotShadowColor = Color.Black.copy(alpha = 0.10f * frameAlpha)
-                }
             } else {
+                val ambientAlpha = if (isDarkTheme) 0.30f else 0.09f
+                val spotAlpha = if (isDarkTheme) 0.44f else 0.17f
                 Modifier.graphicsLayer {
                     val frameAlpha = latestPaperFrameAlpha().coerceIn(0f, 1f)
-                    val curled = isCurlVisualActive()
-                    shadowElevation = if (curled || frameAlpha <= 0.01f) 0f else 20.dp.toPx() * frameAlpha
-                    shape = dynamicOuterShape
+                    val skipShadow = (MundruPerfTrace.skipVortexCardShadow && hideRimStroke()) || frameAlpha <= 0.01f
+                    shadowElevation = if (skipShadow) 0f else 18.dp.toPx() * frameAlpha
+                    shape = RectangleShape
                     clip = false
-                    ambientShadowColor = Color.Black.copy(alpha = 0.06f * frameAlpha)
-                    spotShadowColor = Color.Black.copy(alpha = 0.10f * frameAlpha)
+                    ambientShadowColor = Color.Black.copy(alpha = ambientAlpha * frameAlpha)
+                    spotShadowColor = Color.Black.copy(alpha = spotAlpha * frameAlpha)
                 }
             }
         )
         .then(
             if (isSimpleMode || !applySmoothOutline) Modifier
-            else if (reuseMovingLayer) Modifier.smoothPhotoOutlineMask(skipMask = { isCurlVisualActive() }) {
-                activeGeomSlot.geometry?.outerRadiusPx ?: defaultOuterRadiusPx
-            }
+            else if (reuseMovingLayer) SmoothPhotoOutlineMask
             else Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                .smoothPhotoOutlineMask(skipMask = { isCurlVisualActive() }) {
-                    activeGeomSlot.geometry?.outerRadiusPx ?: defaultOuterRadiusPx
-                }
+                .then(SmoothPhotoOutlineMask)
         )
         .then(gestureModifier)
 
     val cardInnerContent: @Composable () -> Unit = {
-        // Third and fourth cards share a fixed local blur. Keep their geometry,
-        // opacity, rounded clip and elevation outside the retained pixels.
-        val depth = depthLayer ?: Modifier
+        // 景深模糊严格作用域限定在已裁切的内照片区容器内部，彻底杜绝 TileMode.CLAMP 外溢到四条白边形成矩形色块，
+        // 同时让后排凌乱错落的实体拍立得白边保持干净锐利，仅内照片呈现柔和景深虚化。
+        val photoDepthModifier = depthLayer ?: Modifier
             .then(
                 if ((cacheFixedBlur || cacheVortexBlur) && blurCache != null) {
                     Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                 } else Modifier
             )
             .graphicsLayer {
-                // The fourth slot is invisible before its reveal. Keep its filter
-                // attached through the reveal and promotion to the third slot.
                 val blurDp = if (cacheFixedBlur) retainedDeckBlurDp else depthBlurRadiusDp()
                 val px = with(density) { blurDp.dp.toPx() }
                 val blurEffect = if (blurDp > 0.5f && px > 1f) {
@@ -698,6 +540,8 @@ fun DeckCard(
                     renderEffect = null
                     null
                 }
+                clip = true
+                shape = RectangleShape
                 // 漩涡期间 2/3 号卡内容与模糊半径恒定，临时缓存模糊后的硬件图层避免每帧重跑双通道高斯模糊；落定即还原 Auto 零静息占用
                 compositingStrategy = if (blurEffect != null && hideRimStroke()) {
                     CompositingStrategy.Offscreen
@@ -705,127 +549,130 @@ fun DeckCard(
                     CompositingStrategy.Auto
                 }
             }
+
         val contentBoxModifier = Modifier.fillMaxSize()
-            .then(depth)
             .drawWithCache {
                 val w = size.width.coerceAtLeast(1f)
                 val h = size.height.coerceAtLeast(1f)
                 val geom = activeGeomSlot.geometry
-                val insetPx = (geom?.insetPx ?: (DEFAULT_PAPER_INSET_DP * density.density).roundToInt()).toFloat()
-                    .coerceIn(0f, minOf(w, h) * 0.45f)
-                val cornerPx = (geom?.outerRadiusPx ?: PhotoCornerRadius.toPx()).coerceIn(0f, minOf(w, h) * 0.5f)
-                val innerLeft = insetPx
-                val innerTop = insetPx
-                val innerW = (w - insetPx * 2f).coerceAtLeast(1f)
-                val innerH = (h - insetPx * 2f).coerceAtLeast(1f)
-                val innerCornerPx = (geom?.innerRadiusPx ?: (cornerPx - insetPx)).coerceIn(0f, minOf(innerW, innerH) * 0.5f)
-
-                val outerCorner = CornerRadius(cornerPx, cornerPx)
-                val innerCorner = CornerRadius(innerCornerPx, innerCornerPx)
-                val innerTopLeft = Offset(innerLeft, innerTop)
+                val sidePx = (geom?.insetSidePx ?: (DEFAULT_PAPER_SIDE_INSET_DP * density.density).roundToInt()).toFloat()
+                    .coerceIn(0f, w * 0.45f)
+                val topPx = (geom?.insetTopPx ?: sidePx.roundToInt()).toFloat()
+                    .coerceIn(0f, h * 0.45f)
+                val bottomPx = (geom?.insetBottomPx ?: (DEFAULT_PAPER_BOTTOM_INSET_DP * density.density).roundToInt()).toFloat()
+                    .coerceIn(0f, (h - topPx - 1f).coerceAtLeast(0f))
+                val innerW = (w - sidePx * 2f).coerceAtLeast(1f)
+                val innerH = (h - topPx - bottomPx).coerceAtLeast(1f)
+                val innerTopLeft = Offset(sidePx, topPx)
                 val innerSize = Size(innerW, innerH)
+
+                val paperBrush = Brush.verticalGradient(
+                    colors = listOf(paperColors.surfaceTop, paperColors.surfaceBottom),
+                    startY = 0f,
+                    endY = h
+                )
+                val recessBandPx = maxOf(1.5.dp.toPx(), 1.5f)
+                val topRecessBrush = Brush.verticalGradient(
+                    colors = listOf(paperColors.innerRecessShadow, Color.Transparent),
+                    startY = topPx,
+                    endY = topPx + recessBandPx
+                )
+                val leftRecessBrush = Brush.horizontalGradient(
+                    colors = listOf(paperColors.innerRecessShadow.copy(alpha = paperColors.innerRecessShadow.alpha * 0.65f), Color.Transparent),
+                    startX = sidePx,
+                    endX = sidePx + recessBandPx
+                )
 
                 val borderWidthPx = if (isSimpleMode) 1.dp.toPx() else 0.75.dp.toPx()
                 val borderInset = borderWidthPx * 0.5f
-                val borderCorner = CornerRadius((cornerPx - borderInset).coerceAtLeast(0f))
                 val borderTopLeft = Offset(borderInset, borderInset)
                 val borderSize = Size((w - borderInset * 2f).coerceAtLeast(1f), (h - borderInset * 2f).coerceAtLeast(1f))
                 val borderStroke = Stroke(width = borderWidthPx)
-
-                val matStroke = Stroke(width = maxOf(0.5.dp.toPx(), 1f))
-
-                val rimInset = 1.6f
-                val rimCorner = CornerRadius((cornerPx - rimInset).coerceAtLeast(0f))
-                val rimTopLeft = Offset(rimInset, rimInset)
-                val rimSize = Size((w - rimInset * 2f).coerceAtLeast(1f), (h - rimInset * 2f).coerceAtLeast(1f))
-                val rimBrush = Brush.linearGradient(
-                    colors = glassRimColors,
-                    start = Offset.Zero,
-                    end = Offset(w, h)
-                )
-                val rimStroke = Stroke(width = 1.dp.toPx())
+                val matStroke = Stroke(width = maxOf(0.6.dp.toPx(), 1f))
+                val bevelPx = maxOf(0.8.dp.toPx(), 1f)
 
                 onDrawWithContent {
                     val frameAlpha = latestPaperFrameAlpha().coerceIn(0f, 1f)
-                    val curlAmt = if (curlRenderer != null) latestCurlAmount().coerceIn(0f, 1f) else 0f
-                    val nativeCanvas = drawContext.canvas.nativeCanvas
-                    val geomNow = activeGeomSlot.geometry
-                    if (curlRenderer != null && curlAmt > PaperCurlModel.ACTIVE_EPSILON && geomNow != null) {
-                        val reason = evaluateCurlReason(nativeCanvas.isHardwareAccelerated)
-                        val eligible = reason == CurlFallbackReason.NONE
-                        if (lastCurlDiagRef[0] != reason || lastCurlActiveRef[0] != eligible) {
-                            lastCurlDiagRef[0] = reason
-                            lastCurlActiveRef[0] = eligible
-                            latestOnCurlDiagnostic?.invoke(eligible, eligible, reason.name)
-                        }
-                        val bmp = bitmapSlot.bitmap
-                        if (eligible && bmp != null && !bmp.isRecycled) {
-                            curlRenderer.draw(
-                                canvas = nativeCanvas,
-                                bitmap = bmp,
-                                geometry = geomNow,
-                                paperColors = paperColors,
-                                amount = curlAmt,
-                                density = density.density,
-                                frameAlpha = frameAlpha,
-                                hideRimStroke = hideRimStroke()
-                            )
-                            // Draw content only for the rigid BottomStart file-size pill (photo box fades out under curl).
-                            drawContent()
-                            return@onDrawWithContent
-                        }
-                    } else if (lastCurlActiveRef[0]) {
-                        lastCurlActiveRef[0] = false
-                        lastCurlDiagRef[0] = CurlFallbackReason.NONE
-                    }
-
                     if (frameAlpha > 0.01f) {
-                        drawRoundRect(
-                            color = paperColors.surface,
-                            cornerRadius = outerCorner,
-                            alpha = frameAlpha
-                        )
+                        if (isSimpleMode) {
+                            drawRect(color = paperColors.surface, alpha = frameAlpha)
+                        } else {
+                            drawRect(brush = paperBrush, alpha = frameAlpha)
+                        }
                     }
                     drawContent()
                     interactiveDraw?.let { if (badgeImageReady) it() }
 
                     if (frameAlpha > 0.01f) {
-                        drawRoundRect(
+                        if (!isSimpleMode) {
+                            // 照片窗内嵌微压影：模拟相纸窗口微微高于底片层的实体层次感
+                            drawRect(
+                                brush = topRecessBrush,
+                                topLeft = innerTopLeft,
+                                size = Size(innerW, minOf(recessBandPx, innerH)),
+                                alpha = frameAlpha
+                            )
+                            drawRect(
+                                brush = leftRecessBrush,
+                                topLeft = innerTopLeft,
+                                size = Size(minOf(recessBandPx, innerW), innerH),
+                                alpha = frameAlpha
+                            )
+                        }
+                        drawRect(
                             color = paperColors.innerMatBorder,
                             topLeft = innerTopLeft,
                             size = innerSize,
-                            cornerRadius = innerCorner,
                             alpha = frameAlpha,
                             style = matStroke
                         )
                     }
-                    if (isSimpleMode) {
-                        if (frameAlpha > 0.01f) {
-                            drawRoundRect(
-                                color = paperColors.outerBorder,
-                                topLeft = borderTopLeft,
-                                size = borderSize,
-                                cornerRadius = borderCorner,
-                                alpha = frameAlpha,
-                                style = borderStroke
+
+                    // 后排堆叠自然压暗层：仅在景深后卡 (scrim > 0) 施加极轻纸面投影感，晋升至前卡时平滑归零
+                    val depthDim = depthScrimAlpha().coerceIn(0f, 1f)
+                    if (!isSimpleMode && depthDim > 0.005f && frameAlpha > 0.01f) {
+                        val veilAlpha = depthDim * (if (isDarkTheme) 0.62f else 0.24f) * frameAlpha
+                        drawRect(color = Color.Black.copy(alpha = veilAlpha))
+                    }
+
+                    if (frameAlpha > 0.01f && (isSimpleMode || !hideRimStroke())) {
+                        if (!isSimpleMode) {
+                            // 实体相纸裁切厚边：左上受光微高光 + 右下极细阴影边
+                            drawLine(
+                                color = paperColors.edgeHighlight,
+                                start = Offset(borderWidthPx, borderWidthPx),
+                                end = Offset(w - borderWidthPx, borderWidthPx),
+                                strokeWidth = bevelPx,
+                                alpha = frameAlpha
+                            )
+                            drawLine(
+                                color = paperColors.edgeHighlight,
+                                start = Offset(borderWidthPx, borderWidthPx),
+                                end = Offset(borderWidthPx, h - borderWidthPx),
+                                strokeWidth = bevelPx,
+                                alpha = frameAlpha
+                            )
+                            drawLine(
+                                color = paperColors.edgeShadow,
+                                start = Offset(borderWidthPx, h - borderWidthPx),
+                                end = Offset(w - borderWidthPx, h - borderWidthPx),
+                                strokeWidth = bevelPx,
+                                alpha = frameAlpha
+                            )
+                            drawLine(
+                                color = paperColors.edgeShadow,
+                                start = Offset(w - borderWidthPx, borderWidthPx),
+                                end = Offset(w - borderWidthPx, h - borderWidthPx),
+                                strokeWidth = bevelPx,
+                                alpha = frameAlpha
                             )
                         }
-                    } else if (!hideRimStroke() && frameAlpha > 0.01f) {
-                        drawRoundRect(
+                        drawRect(
                             color = paperColors.outerBorder,
                             topLeft = borderTopLeft,
                             size = borderSize,
-                            cornerRadius = borderCorner,
                             alpha = frameAlpha,
                             style = borderStroke
-                        )
-                        drawRoundRect(
-                            brush = rimBrush,
-                            topLeft = rimTopLeft,
-                            size = rimSize,
-                            cornerRadius = rimCorner,
-                            alpha = frameAlpha,
-                            style = rimStroke
                         )
                     }
                 }
@@ -837,17 +684,15 @@ fun DeckCard(
                 Box(
                     modifier = Modifier
                         .graphicsLayer {
-                            clip = !isCurlVisualActive()
-                            shape = dynamicInnerShape
+                            clip = true
+                            shape = RectangleShape
                         }
                 ) {
-                    // 底层静态图片 + 实况层（作为角标液态玻璃的兄弟采样底层；折角网格激活时隐藏平面照片避免重绘双影）
+                    // 底层静态图片 + 实况层（作为角标液态玻璃的兄弟采样底层，严格在内照片区直角框内做景深模糊）
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .graphicsLayer {
-                                alpha = if (isCurlVisualActive()) 0f else 1f
-                            }
+                            .then(photoDepthModifier)
                             .then(
                                 if (showLoadingSurface) {
                                     Modifier.background(
@@ -887,12 +732,6 @@ fun DeckCard(
                                     val anim = drawable as? Animatable
                                     animatedFace = anim != null
                                     animatableDrawable = anim
-                                    val bmp = (drawable as? BitmapDrawable)?.bitmap
-                                    if (anim == null && bmp != null && !bmp.isRecycled) {
-                                        bitmapSlot.update(bmp, cardCacheKey, isAnimated = false)
-                                    } else {
-                                        bitmapSlot.update(null, cardCacheKey, isAnimated = anim != null)
-                                    }
                                     if (anim != null) {
                                         if (latestShouldPlayAnim) {
                                             if (!anim.isRunning) anim.start()
@@ -1123,18 +962,27 @@ fun DeckCard(
         ) { measurables, constraints ->
             val outerW = constraints.maxWidth.coerceAtLeast(1)
             val outerH = constraints.maxHeight.coerceAtLeast(1)
-            val insetPx = (activeGeomSlot.geometry?.insetPx ?: (DEFAULT_PAPER_INSET_DP * density.density).roundToInt())
-                .coerceIn(0, ((minOf(outerW, outerH) - 1) / 2).coerceAtLeast(0))
-            val innerW = (outerW - insetPx * 2).coerceAtLeast(1)
-            val innerH = (outerH - insetPx * 2).coerceAtLeast(1)
+            val geom = activeGeomSlot.geometry
+            val sidePx = (geom?.insetSidePx ?: (DEFAULT_PAPER_SIDE_INSET_DP * density.density).roundToInt())
+                .coerceIn(0, ((outerW - 1) / 2).coerceAtLeast(0))
+            val topPx = (geom?.insetTopPx ?: sidePx)
+                .coerceIn(0, ((outerH - 1) / 2).coerceAtLeast(0))
+            val bottomPx = (geom?.insetBottomPx ?: (DEFAULT_PAPER_BOTTOM_INSET_DP * density.density).roundToInt())
+                .coerceIn(0, (outerH - topPx - 1).coerceAtLeast(0))
+            val innerW = (outerW - sidePx * 2).coerceAtLeast(1)
+            val innerH = (outerH - topPx - bottomPx).coerceAtLeast(1)
             val child = measurables.first().measure(Constraints.fixed(innerW, innerH))
             layout(outerW, outerH) {
-                child.place(insetPx, insetPx)
+                child.place(sidePx, topPx)
             }
         }
     }
 
-    Box(modifier = cardFrameModifier) {
+    Surface(
+        shape = RectangleShape,
+        color = Color.Transparent,
+        modifier = cardFrameModifier
+    ) {
         cardInnerContent()
     }
 }

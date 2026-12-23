@@ -40,9 +40,10 @@ internal class DeckDepthGraph {
     }
 
     inner class Card(val id: Long) {
-        private val face = RenderNode("Mundru.Card.Face").apply { setClipToBounds(false) }
+        private val face = RenderNode("Mundru.Card.Face").apply { setClipToBounds(true) }
         private val retained = RenderNode("Mundru.Card.FixedBlur").apply {
             setUseCompositingLayer(true, null)
+            setClipToBounds(true)
         }
         private val body = RenderNode("Mundru.Card.Body").apply {
             setClipToBounds(false)
@@ -73,7 +74,9 @@ internal class DeckDepthGraph {
 
         fun draw(
             scope: DrawScope, slot: Int, frontId: Long, motion: DeckCardMotionState,
-            controller: DeckStageMotionController, bloom: Float
+            controller: DeckStageMotionController, bloom: Float,
+            scatter: DeckScatterPose? = null,
+            simpleMode: Boolean = false
         ) {
             // A promoted card can leave a return transform on the previous slot.
             pose.translationX = 0f
@@ -82,7 +85,7 @@ internal class DeckDepthGraph {
             pose.scaleX = 1f
             pose.scaleY = 1f
             pose.alpha = 1f
-            pose.applyRearDepthTransform(slot, id, 0, frontId, motion, controller, scope, bloom)
+            pose.applyRearDepthTransform(slot, id, 0, frontId, motion, controller, scope, bloom, scatter, simpleMode)
             val blur = if (slot == 1) {
                 computeDeckRoleDepthBlurDp(slot, id, frontId, 0, false, motion, controller) { bloom }
             } else retainedDeckBlurDp
@@ -110,11 +113,14 @@ internal class DeckDepthGraph {
 
     fun stack(
         cards: List<Card>, frontId: Long, motion: DeckCardMotionState,
-        controller: DeckStageMotionController, bloomProgress: () -> Float
+        controller: DeckStageMotionController, bloomProgress: () -> Float,
+        scatterPoseProvider: ((Long) -> DeckScatterPose)? = null,
+        simpleMode: Boolean = false
     ): Modifier = Modifier.graphicsLayer().drawWithContent {
         val bloom = bloomProgress().coerceIn(0f, 1f)
         for (index in cards.indices.reversed()) {
-            cards[index].draw(this, index + 1, frontId, motion, controller, bloom)
+            val card = cards[index]
+            card.draw(this, index + 1, frontId, motion, controller, bloom, scatterPoseProvider?.invoke(card.id), simpleMode)
         }
     }
 

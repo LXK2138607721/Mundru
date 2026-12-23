@@ -14,7 +14,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -26,15 +25,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.clipPath
-import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
@@ -43,18 +40,14 @@ import androidx.compose.ui.unit.dp
 import com.lumina.cleaner.ui.glass.LocalDeckRenderPolicy
 import com.lumina.cleaner.ui.glass.MotionStyle
 import kotlinx.coroutines.delay
-import kotlin.math.roundToInt
 
-private val SkeletonCardCornerRadius = DEFAULT_PAPER_OUTER_RADIUS_DP.dp
-private val SkeletonCardShape = RoundedCornerShape(SkeletonCardCornerRadius)
 private val DarkroomRevealEasing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
 
 /**
- * 冷启动三层景深液态玻璃骨架 + 140ms 极速隐形门控 (DeckGlassLoadingOverlay)
+ * 冷启动三层景深实体相片纸骨架 + 140ms 极速隐形门控 (DeckGlassLoadingOverlay)
  *
  * 视觉与性能约束：
- * 1. 与 [CardStack] / [DeckCard] 严格共享水平边距 (24.dp)、圆角 (24.dp) 及三层静息景深坐标
- *    ([DeckDepthModel.interpolateSecondLayer] / [DeckDepthModel.interpolateThirdLayer])，首图就绪后原地显影零跳变；
+ * 1. 与 [CardStack] / [DeckCard] 严格共享水平边距 (24.dp)、四边直角拍立得比例及后卡凌乱散排姿态，首图就绪后原地显影零跳变；
  * 2. 若冷启动在 [ColdStartLoadPolicy.SKELETON_REVEAL_DELAY_MS] (140ms) 内完成，则全程不渲染骨架，避免一闪而过；
  * 3. 加载结束并完成淡出后，无限光带动画随 [AnimatedVisibility] 彻底移出组合树，主界面静置保持严格 0 帧刷新。
  */
@@ -170,8 +163,8 @@ private fun DeckGlassSkeletonStack(
         animated
     }
 
-    val photoTopColor = if (isDarkTheme) Color(0xFF1B1C22) else Color(0xFFEEECE6)
-    val photoBottomColor = if (isDarkTheme) Color(0xFF14151A) else Color(0xFFE5E3DD)
+    val photoTopColor = if (isDarkTheme) Color(0xFF1D1E24) else Color(0xFFEEECE6)
+    val photoBottomColor = if (isDarkTheme) Color(0xFF15161B) else Color(0xFFE5E3DD)
     val paperGeomModifier = Modifier.layout { measurable, constraints ->
         val maxW = if (constraints.hasBoundedWidth) constraints.maxWidth else (320.dp.roundToPx())
         val maxH = if (constraints.hasBoundedHeight) constraints.maxHeight else (426.dp.roundToPx())
@@ -189,47 +182,53 @@ private fun DeckGlassSkeletonStack(
         contentAlignment = Alignment.Center
     ) {
         if (!isSimpleMode) {
-            // 第 3 层：远景沉底相片纸卡
+            // 第 3 层：远景反向倾斜沉底相片纸卡
             SkeletonDepthLayerCard(
                 paperColors = paperColors,
                 innerFillColor = if (isDarkTheme) Color(0xFF111216) else Color(0xFFE2E0DA),
-                rimAlpha = if (isDarkTheme) 0.14f else 0.45f,
+                rimAlpha = if (isDarkTheme) 0.18f else 0.48f,
+                veilAlpha = if (isDarkTheme) 0.16f else 0.06f,
                 modifier = paperGeomModifier
                     .graphicsLayer {
                         scaleX = thirdMetrics.scale
                         scaleY = thirdMetrics.scale
-                        translationY = with(density) { thirdMetrics.offsetYDp.dp.toPx() }
+                        translationX = with(density) { (-14).dp.toPx() }
+                        translationY = with(density) { (-6).dp.toPx() }
+                        rotationZ = -5.2f
                     }
             )
 
-            // 第 2 层：中景过渡相片纸卡
+            // 第 2 层：中景倾斜相片纸卡
             SkeletonDepthLayerCard(
                 paperColors = paperColors,
                 innerFillColor = if (isDarkTheme) Color(0xFF15161B) else Color(0xFFE8E6E0),
-                rimAlpha = if (isDarkTheme) 0.22f else 0.62f,
+                rimAlpha = if (isDarkTheme) 0.25f else 0.65f,
+                veilAlpha = if (isDarkTheme) 0.10f else 0.04f,
                 modifier = paperGeomModifier
                     .graphicsLayer {
                         scaleX = secondMetrics.scale
                         scaleY = secondMetrics.scale
-                        translationY = with(density) { secondMetrics.offsetYDp.dp.toPx() }
+                        translationX = with(density) { 10.dp.toPx() }
+                        translationY = with(density) { (-4).dp.toPx() }
+                        rotationZ = 3.4f
                     }
             )
         }
 
-        // 第 1 层：前景相片纸占位卡（暖白/石墨相纸框 + 内图区压边与可选斜向柔光扫掠）
+        // 第 1 层：前景四边直角实体相片纸占位卡
         Surface(
-            shape = SkeletonCardShape,
+            shape = RectangleShape,
             color = paperColors.surface,
             modifier = paperGeomModifier.then(
                 if (isSimpleMode) {
                     Modifier
                 } else {
                     Modifier.shadow(
-                        elevation = 20.dp,
-                        shape = SkeletonCardShape,
+                        elevation = 18.dp,
+                        shape = RectangleShape,
                         clip = false,
-                        ambientColor = Color.Black.copy(alpha = if (isDarkTheme) 0.24f else 0.06f),
-                        spotColor = Color.Black.copy(alpha = if (isDarkTheme) 0.30f else 0.10f)
+                        ambientColor = Color.Black.copy(alpha = if (isDarkTheme) 0.28f else 0.09f),
+                        spotColor = Color.Black.copy(alpha = if (isDarkTheme) 0.40f else 0.16f)
                     )
                 }
             )
@@ -240,47 +239,48 @@ private fun DeckGlassSkeletonStack(
                     .drawWithCache {
                         val w = size.width.coerceAtLeast(1f)
                         val h = size.height.coerceAtLeast(1f)
-                        val defaultInset = (DEFAULT_PAPER_INSET_DP * density.density).roundToInt()
-                        val maxInset = ((minOf(w, h) * MAX_PAPER_INSET_FRACTION).toInt()).coerceAtLeast(0)
-                        val inset = minOf(defaultInset, maxInset).toFloat()
-                        val radiusScale = if (defaultInset > 0) (inset / defaultInset).coerceIn(0f, 1f) else 1f
-                        val outerR = (DEFAULT_PAPER_OUTER_RADIUS_DP * density.density * radiusScale)
-                            .coerceIn(inset, minOf(w, h) * 0.5f)
-                        val innerR = (outerR - inset).coerceAtLeast(0f)
-                        val innerW = (w - inset * 2f).coerceAtLeast(1f)
-                        val innerH = (h - inset * 2f).coerceAtLeast(1f)
-                        val innerCorner = CornerRadius(innerR, innerR)
-                        val innerTopLeft = Offset(inset, inset)
+                        val geom = measurePaper(w.toInt(), h.toInt(), DEFAULT_PAPER_PHOTO_RATIO, density.density)
+                        val side = geom.insetSidePx.toFloat()
+                        val top = geom.insetTopPx.toFloat()
+                        val bottom = geom.insetBottomPx.toFloat()
+                        val innerW = (w - side * 2f).coerceAtLeast(1f)
+                        val innerH = (h - top - bottom).coerceAtLeast(1f)
+                        val innerTopLeft = Offset(side, top)
                         val innerSize = Size(innerW, innerH)
-                        val innerClipPath = Path().apply {
-                            addRoundRect(RoundRect(inset, inset, inset + innerW, inset + innerH, innerCorner))
-                        }
 
+                        val paperBrush = Brush.verticalGradient(
+                            colors = listOf(paperColors.surfaceTop, paperColors.surfaceBottom),
+                            startY = 0f,
+                            endY = h
+                        )
                         val photoBrush = Brush.verticalGradient(
                             colors = listOf(photoTopColor, photoBottomColor),
-                            startY = inset,
-                            endY = inset + innerH
+                            startY = top,
+                            endY = top + innerH
                         )
                         val borderWidth = if (isSimpleMode) 1.dp.toPx() else 0.75.dp.toPx()
                         val borderInset = borderWidth * 0.5f
-                        val borderCorner = CornerRadius((outerR - borderInset).coerceAtLeast(0f))
                         val borderStroke = Stroke(width = borderWidth)
-                        val matStroke = Stroke(width = maxOf(0.5.dp.toPx(), 1f))
+                        val matStroke = Stroke(width = maxOf(0.6.dp.toPx(), 1f))
 
                         val sweepPeakColor = Color.White.copy(alpha = if (isDarkTheme) 0.065f else 0.36f)
                         val sweepEdgeColor = Color.White.copy(alpha = if (isDarkTheme) 0.022f else 0.12f)
                         val bandWidth = innerW * 0.62f
 
                         onDrawBehind {
-                            drawRoundRect(
+                            if (isSimpleMode) {
+                                drawRect(color = paperColors.surface)
+                            } else {
+                                drawRect(brush = paperBrush)
+                            }
+                            drawRect(
                                 brush = photoBrush,
                                 topLeft = innerTopLeft,
-                                size = innerSize,
-                                cornerRadius = innerCorner
+                                size = innerSize
                             )
                             if (!isSimpleMode) {
-                                clipPath(innerClipPath) {
-                                    val centerX = inset + sweepPhase * innerW
+                                clipRect(side, top, side + innerW, top + innerH) {
+                                    val centerX = side + sweepPhase * innerW
                                     val shimmerBrush = Brush.linearGradient(
                                         colors = listOf(
                                             Color.Transparent,
@@ -289,24 +289,22 @@ private fun DeckGlassSkeletonStack(
                                             sweepEdgeColor,
                                             Color.Transparent
                                         ),
-                                        start = Offset(centerX - bandWidth, inset),
-                                        end = Offset(centerX + bandWidth, inset + innerH * 0.52f)
+                                        start = Offset(centerX - bandWidth, top),
+                                        end = Offset(centerX + bandWidth, top + innerH * 0.52f)
                                     )
                                     drawRect(brush = shimmerBrush, topLeft = innerTopLeft, size = innerSize)
                                 }
                             }
-                            drawRoundRect(
+                            drawRect(
                                 color = paperColors.innerMatBorder,
                                 topLeft = innerTopLeft,
                                 size = innerSize,
-                                cornerRadius = innerCorner,
                                 style = matStroke
                             )
-                            drawRoundRect(
+                            drawRect(
                                 color = paperColors.outerBorder,
                                 topLeft = Offset(borderInset, borderInset),
                                 size = Size((w - borderInset * 2f).coerceAtLeast(1f), (h - borderInset * 2f).coerceAtLeast(1f)),
-                                cornerRadius = borderCorner,
                                 style = borderStroke
                             )
                         }
@@ -321,11 +319,12 @@ private fun SkeletonDepthLayerCard(
     paperColors: PhotoPaperColors,
     innerFillColor: Color,
     rimAlpha: Float,
+    veilAlpha: Float,
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
     Surface(
-        shape = SkeletonCardShape,
+        shape = RectangleShape,
         color = paperColors.surface,
         modifier = modifier
     ) {
@@ -335,40 +334,37 @@ private fun SkeletonDepthLayerCard(
                 .drawWithCache {
                     val w = size.width.coerceAtLeast(1f)
                     val h = size.height.coerceAtLeast(1f)
-                    val defaultInset = (DEFAULT_PAPER_INSET_DP * density.density).roundToInt()
-                    val maxInset = ((minOf(w, h) * MAX_PAPER_INSET_FRACTION).toInt()).coerceAtLeast(0)
-                    val inset = minOf(defaultInset, maxInset).toFloat()
-                    val radiusScale = if (defaultInset > 0) (inset / defaultInset).coerceIn(0f, 1f) else 1f
-                    val outerR = (DEFAULT_PAPER_OUTER_RADIUS_DP * density.density * radiusScale)
-                        .coerceIn(inset, minOf(w, h) * 0.5f)
-                    val innerR = (outerR - inset).coerceAtLeast(0f)
-                    val innerCorner = CornerRadius(innerR, innerR)
-                    val innerTopLeft = Offset(inset, inset)
-                    val innerSize = Size((w - inset * 2f).coerceAtLeast(1f), (h - inset * 2f).coerceAtLeast(1f))
+                    val geom = measurePaper(w.toInt(), h.toInt(), DEFAULT_PAPER_PHOTO_RATIO, density.density)
+                    val side = geom.insetSidePx.toFloat()
+                    val top = geom.insetTopPx.toFloat()
+                    val bottom = geom.insetBottomPx.toFloat()
+                    val innerW = (w - side * 2f).coerceAtLeast(1f)
+                    val innerH = (h - top - bottom).coerceAtLeast(1f)
+                    val innerTopLeft = Offset(side, top)
+                    val innerSize = Size(innerW, innerH)
                     val borderWidth = 0.75.dp.toPx()
                     val borderInset = borderWidth * 0.5f
-                    val borderCorner = CornerRadius((outerR - borderInset).coerceAtLeast(0f))
                     val borderStroke = Stroke(width = borderWidth)
-                    val matStroke = Stroke(width = maxOf(0.5.dp.toPx(), 1f))
+                    val matStroke = Stroke(width = maxOf(0.6.dp.toPx(), 1f))
                     onDrawBehind {
-                        drawRoundRect(
+                        drawRect(
                             color = innerFillColor,
                             topLeft = innerTopLeft,
-                            size = innerSize,
-                            cornerRadius = innerCorner
+                            size = innerSize
                         )
-                        drawRoundRect(
+                        drawRect(
                             color = paperColors.innerMatBorder.copy(alpha = paperColors.innerMatBorder.alpha * rimAlpha),
                             topLeft = innerTopLeft,
                             size = innerSize,
-                            cornerRadius = innerCorner,
                             style = matStroke
                         )
-                        drawRoundRect(
+                        if (veilAlpha > 0.001f) {
+                            drawRect(color = Color.Black.copy(alpha = veilAlpha))
+                        }
+                        drawRect(
                             color = paperColors.outerBorder.copy(alpha = paperColors.outerBorder.alpha * rimAlpha.coerceAtLeast(0.5f)),
                             topLeft = Offset(borderInset, borderInset),
                             size = Size((w - borderInset * 2f).coerceAtLeast(1f), (h - borderInset * 2f).coerceAtLeast(1f)),
-                            cornerRadius = borderCorner,
                             style = borderStroke
                         )
                     }

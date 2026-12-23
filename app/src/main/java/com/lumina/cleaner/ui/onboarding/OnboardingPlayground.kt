@@ -520,7 +520,9 @@ internal fun OnboardingPlayground(
                                 allowPullRight = activeDragAxis != DemoDragAxis.VERTICAL_UP && activeDragAxis != DemoDragAxis.VERTICAL_DOWN,
                                 downPull = maxOf(downPullState, coachState.cardDownPull),
                                 downThresholdPx = downThresholdPx,
-                                trashLaunchMode = trashLaunchMode
+                                trashLaunchMode = trashLaunchMode,
+                                cardSerial = cardSerial,
+                                simpleMode = renderPolicy.style == com.lumina.cleaner.ui.glass.MotionStyle.SIMPLE
                             )
                         }
                         DemoArtCardView(
