@@ -36,6 +36,32 @@ class OnboardingArtworkTest {
         allowPullRight = allowPullRight
     )
 
+    private fun frameWithDown(
+        delta: Int,
+        offsetX: Float = 0f,
+        offsetY: Float = 0f,
+        depthProgress: Float = 0f,
+        trashFlyProgress: Float = 0f,
+        allowPullRight: Boolean = true,
+        downPull: Float = 0f,
+        trashLaunchMode: com.lumina.cleaner.ui.deck.TrashLaunchMode = com.lumina.cleaner.ui.deck.TrashLaunchMode.UP_FLICK
+    ): DemoCardFrameState = OnboardingDeckMotionModel.computeFrameState(
+        delta = delta,
+        offsetX = offsetX,
+        offsetY = offsetY,
+        depthProgress = depthProgress,
+        trashFlyProgress = trashFlyProgress,
+        density = density,
+        vThresholdPx = vThresholdPx,
+        pullFromLeftStartX = pullFromLeftStartX,
+        absPullDist = absPullDist,
+        trashTargetXPx = trashTargetXPx,
+        trashTargetYPx = trashTargetYPx,
+        allowPullRight = allowPullRight,
+        downPull = downPull,
+        trashLaunchMode = trashLaunchMode
+    )
+
     private fun assertStateMatches(expected: DemoCardFrameState, actual: DemoCardFrameState) {
         assertEquals(expected.scale, actual.scale, 1e-4f)
         assertEquals(expected.translationX, actual.translationX, 1e-3f)
@@ -125,5 +151,36 @@ class OnboardingArtworkTest {
         // 过期 delta 严格隐形
         assertEquals(0f, frame(delta = -2).alpha, 1e-4f)
         assertEquals(0f, frame(delta = 4).alpha, 1e-4f)
+    }
+
+    @Test
+    fun downDragAndSlingshotLaunch_matchTiltScaleAndExactTarget() {
+        val dragging = frameWithDown(
+            delta = 0,
+            offsetX = 0f,
+            offsetY = 54f * density,
+            depthProgress = 1f,
+            allowPullRight = false,
+            downPull = 1f
+        )
+        assertEquals(-7f, dragging.rotationX, 0.01f)
+        assertEquals(0.925f, dragging.scaleX, 0.001f)
+        assertEquals(1f, dragging.trashGlow, 0.001f)
+
+        val fEnd = frameWithDown(
+            delta = 0,
+            offsetX = 0f,
+            offsetY = 54f * density,
+            depthProgress = 1f,
+            trashFlyProgress = 1f,
+            allowPullRight = false,
+            downPull = 1f,
+            trashLaunchMode = com.lumina.cleaner.ui.deck.TrashLaunchMode.DOWN_SLINGSHOT
+        )
+        assertEquals(trashTargetXPx, fEnd.translationX, 0.1f)
+        assertEquals(trashTargetYPx, fEnd.translationY, 0.1f)
+        assertEquals(0f, fEnd.alpha, 0.001f)
+        assertEquals(0f, fEnd.rotationX, 0.001f)
+        assertEquals(0f, fEnd.rotationY, 0.001f)
     }
 }

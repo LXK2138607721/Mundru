@@ -260,6 +260,70 @@ class DeckGestureCoordinatorTest {
     }
 
     @Test
+    fun `trash arc interrupts at 0, 10, 50, 95 percent and post-impact invoke impact and commit exactly once`() = runBlocking(TestFrameClock()) {
+        for (progressTarget in listOf(0f, 0.10f, 0.50f, 0.95f)) {
+            val coordinator = DeckGestureCoordinator(this)
+            coordinator.bindPhoto(100L)
+            val arc = Animatable(0f)
+            val depth = Animatable(0f)
+            var impacts = 0
+            var commits = 0
+
+            coordinator.commitTrashArc(
+                arcProgress = arc,
+                animDepthProgress = depth,
+                depthSpring = tween(durationMillis = 260, easing = LinearEasing),
+                durationMillis = 260,
+                targetPhotoId = 200L,
+                targetHasPrev = false,
+                onArcImpact = { impacts++ },
+                onCommitSuccess = { commits++ }
+            )
+            if (progressTarget > 0f) {
+                while (arc.value < progressTarget && coordinator.isCommittingSwipe) {
+                    yield()
+                }
+            }
+            val flushed = coordinator.flushCommitWithTarget()
+            assertNotNull("Expected flush at $progressTarget", flushed)
+            assertEquals(ReleaseAction.COMMIT_UP, flushed!!.direction)
+            assertEquals(200L, flushed.targetPhotoId)
+            assertEquals("impact count at $progressTarget", 1, impacts)
+            assertEquals("commit count at $progressTarget", 1, commits)
+            assertNull(coordinator.flushCommitWithTarget())
+        }
+
+        // Post-impact (arc finished quickly) but depth spring still running
+        val coordinator = DeckGestureCoordinator(this)
+        coordinator.bindPhoto(300L)
+        val arc = Animatable(0f)
+        val depth = Animatable(0f)
+        var impacts = 0
+        var commits = 0
+        coordinator.commitTrashArc(
+            arcProgress = arc,
+            animDepthProgress = depth,
+            depthSpring = tween(durationMillis = 480, easing = LinearEasing),
+            durationMillis = 32,
+            targetPhotoId = null,
+            targetHasPrev = false,
+            onArcImpact = { impacts++ },
+            onCommitSuccess = { commits++ }
+        )
+        while (impacts == 0 && coordinator.isCommittingSwipe) {
+            yield()
+        }
+        assertEquals(1, impacts)
+        assertTrue(coordinator.isCommittingSwipe)
+        val flushed = coordinator.flushCommitWithTarget()
+        assertNotNull(flushed)
+        assertNull(flushed!!.targetPhotoId)
+        assertEquals(1, impacts)
+        assertEquals(1, commits)
+        assertNull(coordinator.pendingHandoffPhotoId)
+    }
+
+    @Test
     fun `direct drag writes synchronously without launching drag coroutines`() = runBlocking(TestFrameClock()) {
         val coordinator = DeckGestureCoordinator(this)
         val motion = DeckCardMotionState(42L)

@@ -94,8 +94,9 @@ fun OnboardingScreen(
 
     var doneLeft by remember { mutableStateOf(false) }
     var doneUp by remember { mutableStateOf(false) }
+    var doneDown by remember { mutableStateOf(false) }
     var doneRight by remember { mutableStateOf(false) }
-    val allGesturesDone = doneLeft && doneUp && doneRight
+    val allGesturesDone = doneLeft && doneUp && doneDown && doneRight
 
     // 首帧仅渲染第 1 幕保证秒开，220ms 静置后后台预组合第 2 幕演练场，彻底消除翻到第 2 幕时的首次组合掉帧
     var precomposeNext by remember { mutableStateOf(false) }
@@ -222,9 +223,11 @@ fun OnboardingScreen(
                             isActivePage = isActivePage,
                             doneLeft = doneLeft,
                             doneUp = doneUp,
+                            doneDown = doneDown,
                             doneRight = doneRight,
                             onDoneLeft = { doneLeft = true },
                             onDoneUp = { doneUp = true },
+                            onDoneDown = { doneDown = true },
                             onDoneRight = { doneRight = true }
                         )
                         else -> OfflinePledgePage(
@@ -490,9 +493,11 @@ private fun GesturePlaygroundPage(
     isActivePage: Boolean,
     doneLeft: Boolean,
     doneUp: Boolean,
+    doneDown: Boolean,
     doneRight: Boolean,
     onDoneLeft: () -> Unit,
     onDoneUp: () -> Unit,
+    onDoneDown: () -> Unit,
     onDoneRight: () -> Unit
 ) {
     Column(
@@ -503,7 +508,7 @@ private fun GesturePlaygroundPage(
         verticalArrangement = Arrangement.Center
     ) {
         Text(
-            text = "三种手势，随心试滑",
+            text = "四种手势，随心试滑",
             fontSize = 22.sp,
             fontWeight = FontWeight.Bold,
             letterSpacing = (-0.2).sp,
@@ -514,7 +519,7 @@ private fun GesturePlaygroundPage(
         Spacer(modifier = Modifier.height(6.dp))
 
         Text(
-            text = "在卡片上随意左右或上滑，滑动标题区可随时翻回上一页",
+            text = "左滑保留、右滑回看、上滑或下拉入桶，滑标题区可翻页",
             fontSize = 12.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center
@@ -527,9 +532,11 @@ private fun GesturePlaygroundPage(
             isActivePage = isActivePage,
             doneLeft = doneLeft,
             doneUp = doneUp,
+            doneDown = doneDown,
             doneRight = doneRight,
             onDoneLeft = onDoneLeft,
             onDoneUp = onDoneUp,
+            onDoneDown = onDoneDown,
             onDoneRight = onDoneRight
         )
     }
@@ -649,7 +656,7 @@ private fun OfflinePledgePage(
             PledgeRow(
                 icon = Icons.Rounded.DeleteOutline,
                 title = "回收站暂存",
-                desc = "上滑仅移入待删清单，彻底删除前会再次确认。",
+                desc = "上滑或下拉仅移入待删清单，彻底删除前会再次确认。",
                 isDark = isDark,
                 revealProgress = { row1.value }
             )

@@ -57,7 +57,8 @@ internal fun GraphicsLayerScope.applyFrontMotionTransform(
     densityPx: Float,
     verticalThreshold: Float,
     vortexBloomProgress: () -> Float,
-    simpleMode: Boolean = false
+    simpleMode: Boolean = false,
+    downThresholdPx: Float = 0f
 ) {
     val returning = targetMotion.returnStart
     val trashing = targetMotion.trashArcStart
@@ -79,10 +80,11 @@ internal fun GraphicsLayerScope.applyFrontMotionTransform(
         trashing != null -> {
             if (simpleMode) {
                 val p = targetMotion.trashArcProgress.value.coerceIn(0f, 1f)
+                val slideDirY = if (trashing.launchMode == TrashLaunchMode.DOWN_SLINGSHOT) 180f else -180f
                 scaleX = 1f
                 scaleY = 1f
                 translationX = trashing.startX * (1f - p) + incomingExtraX * (1f - p)
-                translationY = trashing.startY - (180f * densityPx * p)
+                translationY = trashing.startY + (slideDirY * densityPx * p)
                 rotationZ = 0f
                 rotationX = 0f
                 rotationY = 0f
@@ -106,6 +108,7 @@ internal fun GraphicsLayerScope.applyFrontMotionTransform(
                 targetMotion.currentOffsetY,
                 verticalThreshold
             )
+            val downPull = targetMotion.downPull.floatValue
             if (simpleMode) {
                 scaleX = 1f
                 scaleY = 1f
@@ -134,9 +137,18 @@ internal fun GraphicsLayerScope.applyFrontMotionTransform(
                     translationX = targetMotion.currentOffsetX + incomingExtraX
                     translationY = targetMotion.currentOffsetY
                     cameraDistance = 14f * densityPx
-                    rotationX = DeckTrashArcModel.dragTiltXDegrees(pull)
+                    rotationX = if (downPull > 0.005f) {
+                        DownSlingGestureModel.downDragTiltXDegrees(downPull)
+                    } else {
+                        DeckTrashArcModel.dragTiltXDegrees(pull)
+                    }
                     rotationY = 0f
                     rotationZ = when {
+                        downPull > 0.005f -> DownSlingGestureModel.downDragRotationZDegrees(
+                            rawDx = targetMotion.downRawDx,
+                            threshold = downThresholdPx,
+                            pull = downPull
+                        )
                         pull > 0.05f -> (targetMotion.currentOffsetX * 0.02f) + pull * 4.5f
                         targetMotion.currentOffsetX < 0f -> targetMotion.currentOffsetX * 0.035f
                         else -> targetMotion.currentOffsetX * 0.012f
@@ -223,7 +235,8 @@ internal fun Modifier.deckRoleLayerTransform(
     vortexBloomProgress: () -> Float,
     flattenVortexCards: Boolean,
     latestVortexActiveProvider: () -> Boolean,
-    simpleMode: Boolean = false
+    simpleMode: Boolean = false,
+    downThresholdPx: Float = 0f
 ): Modifier = graphicsLayer {
     val bloom = vortexBloomProgress().coerceIn(0f, 1f)
     when {
@@ -237,7 +250,8 @@ internal fun Modifier.deckRoleLayerTransform(
                     densityPx = density.density,
                     verticalThreshold = verticalThreshold,
                     vortexBloomProgress = vortexBloomProgress,
-                    simpleMode = simpleMode
+                    simpleMode = simpleMode,
+                    downThresholdPx = downThresholdPx
                 )
             }
         }
@@ -399,6 +413,7 @@ internal fun deckVisualFrontCardModifier(
                     if (!isVortexActive &&
                         activeFrontMotion.returnStart == null &&
                         activeFrontMotion.trashArcStart == null &&
+                        activeFrontMotion.downPull.floatValue < 0.005f &&
                         abs(activeFrontMotion.currentOffsetX) < 0.5f &&
                         abs(activeFrontMotion.currentOffsetY) < 0.5f
                     ) {
@@ -434,10 +449,13 @@ internal fun deckVisualFrontCardModifier(
             val rightScale = if (activeFrontHasPrev && activeFrontMotion.returnStart == null && activeFrontMotion.trashArcStart == null) {
                 DeckReturnModel.dragScale(activeFrontMotion.currentOffsetX, activeFrontMotion.currentOffsetY, horizontalThreshold)
             } else 1f
-            val upScale = if (activeFrontMotion.returnStart == null && activeFrontMotion.trashArcStart == null) {
-                DeckTrashArcModel.dragScale(currentDragTrashPull(activeFrontMotion, verticalThreshold))
-            } else 1f
-            val combined = rightScale * upScale
+            val downPull = activeFrontMotion.downPull.floatValue
+            val verticalScale = when {
+                activeFrontMotion.returnStart != null || activeFrontMotion.trashArcStart != null -> 1f
+                downPull > 0.005f -> DownSlingGestureModel.downDragScale(downPull)
+                else -> DeckTrashArcModel.dragScale(currentDragTrashPull(activeFrontMotion, verticalThreshold))
+            }
+            val combined = rightScale * verticalScale
             scaleX = combined
             scaleY = combined
         }
@@ -454,10 +472,14 @@ internal fun computeDeckRoleTrashGlowAlpha(
     return if (trashing != null) {
         DeckTrashArcModel.frameAt(activeFrontMotion.trashArcProgress.value, trashing, densityPx).glowAlpha
     } else {
-        val pull = currentDragTrashPull(activeFrontMotion, verticalThreshold)
-        val reached = activeFrontMotion.currentOffsetY < -verticalThreshold &&
+        val upPull = currentDragTrashPull(activeFrontMotion, verticalThreshold)
+        val downPull = activeFrontMotion.downPull.floatValue
+        val pull = maxOf(upPull, downPull)
+        val upReached = !activeFrontMotion.downWasEverArmed &&
+            activeFrontMotion.currentOffsetY < -verticalThreshold &&
             abs(activeFrontMotion.currentOffsetY) >= abs(activeFrontMotion.currentOffsetX) * 0.65f
-        DeckTrashArcModel.dragGlowAlpha(pull, reached)
+        val downReached = activeFrontMotion.downArm.value == DownArm.ARMED
+        DeckTrashArcModel.dragGlowAlpha(pull, upReached || downReached)
     }
 }
 

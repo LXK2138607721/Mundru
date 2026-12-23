@@ -47,6 +47,25 @@ internal class DeckCardMotionState(val photoId: Long) {
     var returnStart by mutableStateOf<DeckReturnStart?>(null)
     var trashArcStart by mutableStateOf<DeckTrashArcStart?>(null)
     var hasTriggeredThresholdHaptic: Boolean = false
+    val downPull = mutableFloatStateOf(0f)
+    val downArm = mutableStateOf(DownArm.IDLE)
+    var downWasEverArmed: Boolean = false
+    var downHorizontalLocked: Boolean = false
+    var downUpLocked: Boolean = false
+    var downEligible: Boolean = false
+    var downRawDx: Float = 0f
+    var downRawDy: Float = 0f
+
+    fun resetDownGestureState() {
+        downPull.floatValue = 0f
+        downArm.value = DownArm.IDLE
+        downWasEverArmed = false
+        downHorizontalLocked = false
+        downUpLocked = false
+        downEligible = false
+        downRawDx = 0f
+        downRawDy = 0f
+    }
 }
 
 /**
@@ -212,6 +231,7 @@ internal class DeckStageMotionController(
         cancelSettlingReturn()
         cancelIncomingReturnSettle()
         coordinator.clearPendingHandoff()
+        motionPool.values.forEach { it.resetDownGestureState() }
     }
 
     fun onBatchHeadChanged() {
@@ -227,6 +247,7 @@ internal class DeckStageMotionController(
         cancelIncomingReturnSettle()
         coordinator.clearPendingHandoff()
         motionPool.keys.retainAll { id -> id == currentPhotoId }
+        motionPool[currentPhotoId]?.resetDownGestureState()
     }
 
     fun syncWithDeck(
@@ -266,6 +287,7 @@ internal class DeckStageMotionController(
         }
         if (resetNeeded) {
             motion.hasTriggeredThresholdHaptic = false
+            motion.resetDownGestureState()
             trashPullState?.floatValue = 0f
             trashThresholdState?.value = false
             setHorizontalSwipePause(coordinator, active = false, immediate = false)

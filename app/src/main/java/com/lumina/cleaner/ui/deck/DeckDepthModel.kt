@@ -10,11 +10,13 @@ enum class SwipeIntent {
     NONE,
     LEFT,
     UP,
+    DOWN,
     RIGHT
 }
 
 /**
- * 松手时刻的手势最终决策动作
+ * 松手时刻的手势最终决策动作（历史命名：COMMIT_UP 统一表示「暂存入应用内回收站」，
+ * 具体由 [TrashLaunchMode.UP_FLICK] 或 [TrashLaunchMode.DOWN_SLINGSHOT] 区分起飞动画）
  */
 enum class ReleaseAction {
     COMMIT_RIGHT,
@@ -90,7 +92,8 @@ object DeckDepthModel {
         dx: Float,
         dy: Float,
         hThreshold: Float = 0f,
-        vThreshold: Float = 0f
+        vThreshold: Float = 0f,
+        isDownActive: Boolean = false
     ): SwipeIntent {
         val absDx = abs(dx)
         val absDy = abs(dy)
@@ -105,6 +108,8 @@ object DeckDepthModel {
             if (reachedLeft) return SwipeIntent.LEFT
             if (reachedUp) return SwipeIntent.UP
         }
+
+        if (isDownActive && dy > 0f) return SwipeIntent.DOWN
 
         // 阶段 2：未达阈值阶段，按方向比例判定意图
         return when {
@@ -121,19 +126,23 @@ object DeckDepthModel {
      * 规则：
      * - 左滑前进时跟随 (-dx / hThreshold)
      * - 上滑前进时跟随 (-dy / vThreshold)
-     * - 右滑回看、下滑或无推进意图时目标为 0f
+     * - 有效下拉时跟随 downPull
+     * - 右滑回看、非入锥下滑或无推进意图时目标为 0f
      */
     fun computeTargetProgress(
         dx: Float,
         dy: Float,
         hThreshold: Float,
-        vThreshold: Float
+        vThreshold: Float,
+        isDownActive: Boolean = false,
+        downPull: Float = 0f
     ): Float {
         if (hThreshold <= 0f || vThreshold <= 0f) return 0f
 
-        return when (resolveDragIntent(dx, dy, hThreshold, vThreshold)) {
+        return when (resolveDragIntent(dx, dy, hThreshold, vThreshold, isDownActive = isDownActive)) {
             SwipeIntent.LEFT -> (-dx / hThreshold).coerceIn(0f, 1f)
             SwipeIntent.UP -> (-dy / vThreshold).coerceIn(0f, 1f)
+            SwipeIntent.DOWN -> downPull.coerceIn(0f, 1f)
             SwipeIntent.RIGHT, SwipeIntent.NONE -> 0f
         }
     }

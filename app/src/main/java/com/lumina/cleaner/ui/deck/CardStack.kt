@@ -135,6 +135,7 @@ fun CardStack(
     val motion = remember(currentPhoto.id) { motionController.motionFor(currentPhoto.id) }
 
     val stageLayoutRef = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val stageHeightRef = remember { floatArrayOf(screenHeightPx * 0.78f) }
     val frontRestingBoundsRef = remember(currentPhoto.id, batchGeneration) { arrayOfNulls<DeckFrontCardBounds>(1) }
     val isPointerDraggingState = remember { mutableStateOf(false) }
 
@@ -185,9 +186,10 @@ fun CardStack(
     DisposableEffect(backdropState, motion, ambientMotionSignal) {
         backdropState?.bindMotionSignal {
             val upwardY = motion.currentOffsetY.let { if (it < -6f) it else 0f }
+            val downSignal = motion.downPull.floatValue * 100f
             val arcP = motion.trashArcProgress.value * 100f
             val ambientP = ambientMotionSignal?.invoke() ?: 0f
-            upwardY + arcP + ambientP
+            upwardY + downSignal + arcP + ambientP
         }
         onDispose {
             backdropState?.bindMotionSignal(null)
@@ -209,7 +211,12 @@ fun CardStack(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .onGloballyPositioned { stageLayoutRef[0] = it }
+            .onGloballyPositioned { coords ->
+                stageLayoutRef[0] = coords
+                if (coords.size.height > 0) {
+                    stageHeightRef[0] = coords.size.height.toFloat()
+                }
+            }
             // 永不重启的静态外层统一手势层：彻底消除切图/徽标更新引起的断触与左滑后点击顿感
             .pointerInput(Unit) {
                 val touchSlop = viewConfiguration.touchSlop
@@ -376,20 +383,168 @@ fun CardStack(
                     var upUptimeMs = downTimeMs
                     var upConsumedByChild = false
                     var gestureCanceled = false
+                    val isPlaceholderPhoto = activePhoto.id in startupPlaceholderIds
+                    val downBoundsSnapshot = if (wasFlushed) {
+                        null
+                    } else {
+                        latestFrontBoundsRef[0]?.takeIf {
+                            it.photoId == activePhoto.id && it.batchGeneration == activeBatchGen
+                        }
+                    }
+                    val stageOriginInRoot = stageLayoutRef[0]?.localToRoot(Offset.Zero)
+                    val downRootPos = stageLayoutRef[0]?.localToRoot(downPos)
+                    var downEligible = !isPlaceholderPhoto &&
+                        latestGesturesEnabled &&
+                        !latestVortexActive &&
+                        !down.isConsumed &&
+                        (downBoundsSnapshot == null || downRootPos == null ||
+                            downBoundsSnapshot.outerInRoot.inflate(16f).contains(downRootPos))
+                    var downArm = DownArm.IDLE
+                    var downWasEverArmed = false
+                    var horizontalLocked = false
+                    var upLocked = false
+                    var downThresholdNow = DownSlingGestureModel.downThresholdPx(
+                        viewportHeightPx = stageHeightRef[0],
+                        density = latestDensity
+                    )
+                    var lastMoveRawDx = 0f
+                    var lastMoveRawDy = 0f
+                    activeMotion.resetDownGestureState()
+                    activeMotion.downEligible = downEligible
                     val velocityTracker = VelocityTracker()
                     isPointerPressed = true
                     val refreshRate = latestFrameRate
                     refreshRate?.acquireHighRefreshRate(down)
 
+                    fun applyDragMoveUpdate(
+                        changePos: Offset,
+                        stepDx: Float,
+                        stepDy: Float,
+                        isInitialSlop: Boolean
+                    ) {
+                        val rawDx = changePos.x - downPos.x
+                        val rawDy = changePos.y - downPos.y
+                        lastMoveRawDx = rawDx
+                        lastMoveRawDy = rawDy
+
+                        val dNow = latestDensity
+                        downThresholdNow = DownSlingGestureModel.downThresholdPx(stageHeightRef[0], dNow)
+                        if (!horizontalLocked && DownSlingGestureModel.isHorizontalLockTriggered(rawDx, rawDy, dNow)) {
+                            horizontalLocked = true
+                        }
+                        if (!upLocked && !downWasEverArmed && rawDy < -touchSlop &&
+                            abs(rawDy) >= abs(rawDx) * DeckDepthModel.VERTICAL_UP_DIRECTION_RATIO
+                        ) {
+                            upLocked = true
+                        }
+
+                        val prevArm = downArm
+                        val downBlocked = !downEligible || horizontalLocked || upLocked
+                        downArm = DownSlingGestureModel.nextDownArm(prevArm, rawDx, rawDy, downThresholdNow, downBlocked)
+                        if (downArm == DownArm.ARMED) {
+                            downWasEverArmed = true
+                        }
+                        val isDownActive = !downBlocked && (downArm == DownArm.PULLING || downArm == DownArm.ARMED)
+                        val downPull = DownSlingGestureModel.downDragPull(rawDx, rawDy, downThresholdNow, isDownActive)
+
+                        val hThresh = latestHThreshold
+                        val vThresh = latestVThreshold
+                        val curX = coordinator.dragLogicalX
+                        val effDx = if (!activeHasPrev && (curX + stepDx) > 0f) stepDx * 0.28f else stepDx
+                        val newX = curX + effDx
+                        val newY = coordinator.dragLogicalY + stepDy
+                        val visualY = if (newY > 0f && isDownActive) {
+                            val damped = DownSlingGestureModel.dampedDownY(newY, downThresholdNow)
+                            val blend = DownSlingGestureModel.downConeBlendWeight(rawDx, rawDy)
+                            newY + (damped - newY) * blend
+                        } else {
+                            newY
+                        }
+                        if (newX > 0f && motionController.exitingLeftPhotoId != null) {
+                            motionController.cancelExitingLeftGlide()
+                        }
+
+                        activeMotion.downEligible = downEligible
+                        activeMotion.downHorizontalLocked = horizontalLocked
+                        activeMotion.downUpLocked = upLocked
+                        activeMotion.downWasEverArmed = downWasEverArmed
+                        activeMotion.downRawDx = rawDx
+                        activeMotion.downRawDy = rawDy
+                        activeMotion.downArm.value = downArm
+                        activeMotion.downPull.floatValue = downPull
+
+                        coordinator.onDragUpdate(
+                            newX = newX,
+                            newY = newY,
+                            hThreshold = hThresh,
+                            vThreshold = vThresh,
+                            animDepthProgress = activeMotion.depthProgress,
+                            updateJobScope = coroutineScope,
+                            directMotion = activeMotion,
+                            isDownActive = isDownActive,
+                            downPull = downPull
+                        )
+                        coordinator.updateVisualOffset(
+                            targetX = newX,
+                            targetY = visualY,
+                            animOffsetX = activeMotion.offsetX,
+                            animOffsetY = activeMotion.offsetY,
+                            updateJobScope = coroutineScope,
+                            directMotion = activeMotion
+                        )
+
+                        val upPull = if (downWasEverArmed) 0f else DeckTrashArcModel.dragTrashPull(newX, newY, vThresh)
+                        val upThresholdReached = !downWasEverArmed &&
+                            newY < -vThresh &&
+                            abs(newY) >= abs(newX) * DeckDepthModel.VERTICAL_UP_DIRECTION_RATIO
+                        val downThresholdReached = downArm == DownArm.ARMED
+                        val combinedPull = maxOf(upPull, downPull)
+                        val trashThresholdReached = upThresholdReached || downThresholdReached
+
+                        trashPullState?.floatValue = combinedPull
+                        trashThresholdState?.value = trashThresholdReached
+
+                        val isHorizontalOnly = newY >= -6f && combinedPull <= 0.005f
+                        motionController.setHorizontalSwipePause(
+                            coordinator = coordinator,
+                            active = isHorizontalOnly,
+                            immediate = !isHorizontalOnly
+                        )
+
+                        if (!isInitialSlop) {
+                            val enteredDownArmed = prevArm != DownArm.ARMED && downArm == DownArm.ARMED
+                            val reachedOtherThreshold = (newX > hThresh && activeHasPrev) ||
+                                (newX < -hThresh) ||
+                                upThresholdReached
+                            val reachedAny = reachedOtherThreshold || downThresholdReached
+                            if (enteredDownArmed || (reachedAny && !activeMotion.hasTriggeredThresholdHaptic)) {
+                                activeMotion.hasTriggeredThresholdHaptic = true
+                                HapticFeedback.tick(context)
+                            } else if (!reachedAny && activeMotion.hasTriggeredThresholdHaptic) {
+                                activeMotion.hasTriggeredThresholdHaptic = false
+                            }
+                        } else if (downArm == DownArm.ARMED) {
+                            activeMotion.hasTriggeredThresholdHaptic = true
+                            HapticFeedback.tick(context)
+                        }
+                    }
+
                     try {
                         while (true) {
                             val event = awaitPointerEvent()
                             if (latestVortexActive || !latestGesturesEnabled) {
+                                downEligible = false
+                                gestureCanceled = true
+                                break
+                            }
+                            if (event.changes.count { it.pressed } > 1) {
+                                downEligible = false
                                 gestureCanceled = true
                                 break
                             }
                             val change = event.changes.firstOrNull { it.id == down.id }
                             if (change == null) {
+                                downEligible = false
                                 gestureCanceled = true
                                 break
                             }
@@ -403,6 +558,7 @@ fun CardStack(
 
                             if (change.isConsumed && !isDragActive) {
                                 // 子级徽标（如 LIVE/HDR）已接管事件，立即放手绝不干扰
+                                downEligible = false
                                 upConsumedByChild = true
                                 longPressJob?.cancel()
                                 break
@@ -420,6 +576,7 @@ fun CardStack(
                                         lastTapPhotoId = -1L
                                         longPressJob?.cancel()
                                         if (longPressed) {
+                                            downEligible = false
                                             longPressed = false
                                             motionController.livePressingPhotoId = null
                                         }
@@ -430,100 +587,30 @@ fun CardStack(
                                         velocityTracker.addPosition(downTimeMs, downPos)
                                         velocityTracker.addPosition(change.uptimeMillis, change.position)
 
-                                        val hThresh = latestHThreshold
-                                        val vThresh = latestVThreshold
                                         coordinator.onDragStart(
                                             initialX = activeMotion.currentOffsetX,
                                             initialY = activeMotion.currentOffsetY,
-                                            hThreshold = hThresh,
-                                            vThreshold = vThresh,
+                                            hThreshold = latestHThreshold,
+                                            vThreshold = latestVThreshold,
                                             initialDepth = activeMotion.currentDepthProgress
                                         )
-
-                                        val curX = coordinator.dragLogicalX
-                                        val effDx = if (!activeHasPrev && (curX + totalDx) > 0f) totalDx * 0.28f else totalDx
-                                        val newX = curX + effDx
-                                        val newY = coordinator.dragLogicalY + totalDy
-                                        if (newX > 0f && motionController.exitingLeftPhotoId != null) {
-                                            motionController.cancelExitingLeftGlide()
-                                        }
-
-                                        coordinator.onDragUpdate(
-                                            newX = newX,
-                                            newY = newY,
-                                            hThreshold = hThresh,
-                                            vThreshold = vThresh,
-                                            animDepthProgress = activeMotion.depthProgress,
-                                            updateJobScope = coroutineScope,
-                                            directMotion = activeMotion
-                                        )
-                                        coordinator.updateVisualOffset(
-                                            targetX = newX,
-                                            targetY = newY,
-                                            animOffsetX = activeMotion.offsetX,
-                                            animOffsetY = activeMotion.offsetY,
-                                            updateJobScope = coroutineScope,
-                                            directMotion = activeMotion
-                                        )
-                                        motionController.setHorizontalSwipePause(
-                                            coordinator = coordinator,
-                                            active = newY >= -6f && abs(newX) > 1f,
-                                            immediate = newY < -6f
+                                        applyDragMoveUpdate(
+                                            changePos = change.position,
+                                            stepDx = totalDx,
+                                            stepDy = totalDy,
+                                            isInitialSlop = true
                                         )
                                         change.consume()
                                     }
                                 } else {
                                     change.consume()
                                     velocityTracker.addPosition(change.uptimeMillis, change.position)
-
-                                    val hThresh = latestHThreshold
-                                    val vThresh = latestVThreshold
-                                    val curX = coordinator.dragLogicalX
-                                    val effDx = if (!activeHasPrev && (curX + delta.x) > 0f) delta.x * 0.28f else delta.x
-                                    val newX = curX + effDx
-                                    val newY = coordinator.dragLogicalY + delta.y
-                                    if (newX > 0f && motionController.exitingLeftPhotoId != null) {
-                                        motionController.cancelExitingLeftGlide()
-                                    }
-
-                                    coordinator.onDragUpdate(
-                                        newX = newX,
-                                        newY = newY,
-                                        hThreshold = hThresh,
-                                        vThreshold = vThresh,
-                                        animDepthProgress = activeMotion.depthProgress,
-                                        updateJobScope = coroutineScope,
-                                        directMotion = activeMotion
+                                    applyDragMoveUpdate(
+                                        changePos = change.position,
+                                        stepDx = delta.x,
+                                        stepDy = delta.y,
+                                        isInitialSlop = false
                                     )
-                                    coordinator.updateVisualOffset(
-                                        targetX = newX,
-                                        targetY = newY,
-                                        animOffsetX = activeMotion.offsetX,
-                                        animOffsetY = activeMotion.offsetY,
-                                        updateJobScope = coroutineScope,
-                                        directMotion = activeMotion
-                                    )
-
-                                    val pull = DeckTrashArcModel.dragTrashPull(newX, newY, vThresh)
-                                    val trashThresholdReached = newY < -vThresh && abs(newY) >= abs(newX) * 0.65f
-                                    trashPullState?.floatValue = pull
-                                    trashThresholdState?.value = trashThresholdReached
-                                    val isHorizontalOnly = newY >= -6f && pull <= 0.005f
-                                    motionController.setHorizontalSwipePause(
-                                        coordinator = coordinator,
-                                        active = isHorizontalOnly,
-                                        immediate = !isHorizontalOnly
-                                    )
-
-                                    val reachedThreshold = (newX > hThresh && activeHasPrev) ||
-                                        (newX < -hThresh) ||
-                                        trashThresholdReached
-                                    if (reachedThreshold && !activeMotion.hasTriggeredThresholdHaptic) {
-                                        activeMotion.hasTriggeredThresholdHaptic = true
-                                        HapticFeedback.tick(context)
-                                    } else if (!reachedThreshold && activeMotion.hasTriggeredThresholdHaptic) {
-                                        activeMotion.hasTriggeredThresholdHaptic = false
-                                    }
                                 }
                             }
                         }
@@ -533,6 +620,7 @@ fun CardStack(
                         isPointerDraggingState.value = false
                         longPressJob?.cancel()
                         if (longPressed) {
+                            downEligible = false
                             motionController.livePressingPhotoId = null
                         }
                     }
@@ -545,18 +633,19 @@ fun CardStack(
 
                         if (gestureCanceled || !latestGesturesEnabled || latestVortexActive) {
                             activeMotion.hasTriggeredThresholdHaptic = false
+                            activeMotion.resetDownGestureState()
                             trashPullState?.floatValue = 0f
                             trashThresholdState?.value = false
-                            val dx = coordinator.dragLogicalX
-                            val dy = coordinator.dragLogicalY
+                            val visX = activeMotion.currentOffsetX
+                            val visY = activeMotion.currentOffsetY
                             coordinator.onDragEnd()
                             coordinator.bounceBack(
                                 softSpring = softSpring,
                                 animDepthProgress = activeMotion.depthProgress,
                                 animOffsetX = activeMotion.offsetX,
                                 animOffsetY = activeMotion.offsetY,
-                                startOffsetX = dx,
-                                startOffsetY = dy,
+                                startOffsetX = visX,
+                                startOffsetY = visY,
                                 directMotion = activeMotion,
                                 onBounceComplete = {
                                     motionController.setHorizontalSwipePause(coordinator, active = false, immediate = false)
@@ -568,18 +657,33 @@ fun CardStack(
                         coordinator.onDragEnd()
                         val dx = coordinator.dragLogicalX
                         val dy = coordinator.dragLogicalY
+                        val finalRawDx = lastChangePos.x - downPos.x
+                        val finalRawDy = lastChangePos.y - downPos.y
                         val velocity = velocityTracker.calculateVelocity()
                         val vx = velocity.x
                         val vy = velocity.y
 
-                        val action = coordinator.resolveReleaseAction(
-                            vx = vx,
-                            vy = vy,
-                            hThreshold = hThresh,
-                            vThreshold = vThresh,
-                            hasPreviousPhoto = activeHasPrev,
-                            density = latestDensity
+                        val decision = DownSlingGestureModel.resolveRelease(
+                            sample = ReleaseSample(
+                                rawDx = finalRawDx,
+                                rawDy = finalRawDy,
+                                logicalDx = dx,
+                                logicalDy = dy,
+                                vx = vx,
+                                vy = vy,
+                                hThreshold = hThresh,
+                                vThreshold = vThresh,
+                                downThreshold = downThresholdNow,
+                                hasPreviousPhoto = activeHasPrev,
+                                density = latestDensity,
+                                canceled = false,
+                                downEligible = downEligible,
+                                horizontalLocked = horizontalLocked,
+                                downWasEverArmed = downWasEverArmed
+                            ),
+                            arm = downArm
                         )
+                        val action = decision.action
 
                         // 紧致无死区切图弹簧：visibilityThreshold 设为 12px / 0.012f，彻底消灭 350ms 隐形收尾锁死
                         val commitSpring = spring<Float>(
@@ -595,6 +699,7 @@ fun CardStack(
 
                         when (action) {
                             ReleaseAction.COMMIT_RIGHT -> {
+                                activeMotion.resetDownGestureState()
                                 trashPullState?.floatValue = 0f
                                 trashThresholdState?.value = false
                                 motionController.setHorizontalSwipePause(coordinator, active = true)
@@ -625,6 +730,7 @@ fun CardStack(
                             }
                             ReleaseAction.BOUNCE_RIGHT_FIRST -> {
                                 activeMotion.hasTriggeredThresholdHaptic = false
+                                activeMotion.resetDownGestureState()
                                 trashPullState?.floatValue = 0f
                                 trashThresholdState?.value = false
                                 HapticFeedback.tick(context)
@@ -633,8 +739,8 @@ fun CardStack(
                                     animDepthProgress = activeMotion.depthProgress,
                                     animOffsetX = activeMotion.offsetX,
                                     animOffsetY = activeMotion.offsetY,
-                                    startOffsetX = dx,
-                                    startOffsetY = dy,
+                                    startOffsetX = activeMotion.currentOffsetX,
+                                    startOffsetY = activeMotion.currentOffsetY,
                                     directMotion = activeMotion,
                                     onBounceComplete = {
                                         motionController.setHorizontalSwipePause(coordinator, active = false, immediate = false)
@@ -642,6 +748,7 @@ fun CardStack(
                                 )
                             }
                             ReleaseAction.COMMIT_LEFT -> {
+                                activeMotion.resetDownGestureState()
                                 trashPullState?.floatValue = 0f
                                 trashThresholdState?.value = false
                                 motionController.setHorizontalSwipePause(coordinator, active = true)
@@ -669,7 +776,10 @@ fun CardStack(
                                 )
                             }
                             ReleaseAction.COMMIT_UP -> {
-                                HapticFeedback.tick(context)
+                                val launchMode = decision.launch ?: TrashLaunchMode.UP_FLICK
+                                if (launchMode == TrashLaunchMode.UP_FLICK) {
+                                    HapticFeedback.tick(context)
+                                }
                                 trashPullState?.floatValue = 1f
                                 trashThresholdState?.value = true
                                 motionController.setHorizontalSwipePause(coordinator, active = false, immediate = true)
@@ -682,33 +792,65 @@ fun CardStack(
                                 }
                                 val cardCenter = validBounds?.outerInRoot?.center
                                     ?: Offset(latestScreenW * 0.5f, latestScreenH * 0.5f)
-                                val pull = DeckTrashArcModel.dragTrashPull(dx, dy, vThresh)
-                                val startScale = DeckTrashArcModel.dragScale(pull)
-                                val startRot = (dx * 0.02f) + pull * 4.5f
-                                val startRotX = DeckTrashArcModel.dragTiltXDegrees(pull)
 
+                                val pull = if (launchMode == TrashLaunchMode.DOWN_SLINGSHOT) {
+                                    activeMotion.downPull.floatValue
+                                } else {
+                                    DeckTrashArcModel.dragTrashPull(dx, dy, vThresh)
+                                }
                                 val targetCenter = latestTrashAnchorProvider?.invoke()
                                     ?.resolveAtPull(pull, latestDensity)
                                     ?.let { Offset(it.first, it.second) }
                                     ?: latestTrashTargetProvider()
                                     ?: Offset(latestScreenW * 0.88f, latestScreenH * 0.08f)
 
-                                val arc = DeckTrashArcModel.capture(
-                                    startX = dx,
-                                    startY = dy,
+                                val pose = if (launchMode == TrashLaunchMode.DOWN_SLINGSHOT) {
+                                    val sc = DownSlingGestureModel.downDragScale(pull)
+                                    ReleasePose(
+                                        translationX = activeMotion.currentOffsetX,
+                                        translationY = activeMotion.currentOffsetY,
+                                        scaleX = sc,
+                                        scaleY = sc,
+                                        rotationX = DownSlingGestureModel.downDragTiltXDegrees(pull),
+                                        rotationY = 0f,
+                                        rotationZ = DownSlingGestureModel.downDragRotationZDegrees(finalRawDx, downThresholdNow, pull),
+                                        pull = pull,
+                                        rawDx = finalRawDx
+                                    )
+                                } else {
+                                    val sc = DeckTrashArcModel.dragScale(pull)
+                                    ReleasePose(
+                                        translationX = dx,
+                                        translationY = dy,
+                                        scaleX = sc,
+                                        scaleY = sc,
+                                        rotationX = DeckTrashArcModel.dragTiltXDegrees(pull),
+                                        rotationY = 0f,
+                                        rotationZ = (dx * 0.02f) + pull * 4.5f,
+                                        pull = pull,
+                                        rawDx = finalRawDx
+                                    )
+                                }
+                                val bottomMarginPx = if (launchMode == TrashLaunchMode.DOWN_SLINGSHOT) {
+                                    val originY = stageOriginInRoot?.y ?: 0f
+                                    val cardBottomInStage = (validBounds?.outerInRoot?.bottom ?: (originY + stageHeightRef[0] * 0.8f)) - originY
+                                    (stageHeightRef[0] - (cardBottomInStage + pose.translationY)).coerceAtLeast(0f)
+                                } else 0f
+
+                                val arc = DeckTrashArcModel.captureTrashFlight(
+                                    pose = pose,
                                     targetX = targetCenter.x - cardCenter.x,
                                     targetY = targetCenter.y - cardCenter.y,
                                     vx = vx,
                                     vy = vy,
-                                    startScale = startScale,
-                                    startRotationZ = startRot,
+                                    mode = launchMode,
                                     density = latestDensity,
-                                    rawDx = dx,
-                                    startRotationX = startRotX
+                                    bottomMarginPx = bottomMarginPx
                                 )
                                 val simpleNow = latestRenderPolicy.style == MotionStyle.SIMPLE
                                 val arcDurationMs = if (simpleNow) 150 else arc.durationMillis
                                 activeMotion.trashArcStart = arc
+                                activeMotion.resetDownGestureState()
                                 coordinator.commitTrashArc(
                                     arcProgress = activeMotion.trashArcProgress,
                                     animDepthProgress = activeMotion.depthProgress,
@@ -730,6 +872,9 @@ fun CardStack(
                             }
                             ReleaseAction.BOUNCE -> {
                                 activeMotion.hasTriggeredThresholdHaptic = false
+                                val visX = activeMotion.currentOffsetX
+                                val visY = activeMotion.currentOffsetY
+                                activeMotion.resetDownGestureState()
                                 trashPullState?.floatValue = 0f
                                 trashThresholdState?.value = false
                                 coordinator.bounceBack(
@@ -737,8 +882,8 @@ fun CardStack(
                                     animDepthProgress = activeMotion.depthProgress,
                                     animOffsetX = activeMotion.offsetX,
                                     animOffsetY = activeMotion.offsetY,
-                                    startOffsetX = dx,
-                                    startOffsetY = dy,
+                                    startOffsetX = visX,
+                                    startOffsetY = visY,
                                     directMotion = activeMotion,
                                     onBounceComplete = {
                                         motionController.setHorizontalSwipePause(coordinator, active = false, immediate = false)
@@ -925,7 +1070,8 @@ fun CardStack(
                 vortexBloomProgress = vortexBloomProgress,
                 flattenVortexCards = flattenVortexCards,
                 latestVortexActiveProvider = latestVortexActiveProvider,
-                simpleMode = isSimpleMode
+                simpleMode = isSimpleMode,
+                downThresholdPx = DownSlingGestureModel.downThresholdPx(stageHeightRef[0], density.density)
             )
             val onPhotoLoadedCallback = remember(onPhotoLoad, photo.id) {
                 onPhotoLoad?.let { callback -> { succeeded: Boolean -> callback(photo.id, succeeded) } }

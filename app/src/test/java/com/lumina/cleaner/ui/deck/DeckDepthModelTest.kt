@@ -179,9 +179,11 @@ class DeckDepthModelTest {
         val pRightUp = DeckDepthModel.computeTargetProgress(100f, -30f, hThreshold, vThreshold)
         assertEquals(0f, pRightUp, 0.001f)
 
-        // 下滑
+        // 下滑（非有效下拉锥时进度为 0；进入有效下拉锥时跟随 downPull）
         val pDown = DeckDepthModel.computeTargetProgress(0f, 100f, hThreshold, vThreshold)
         assertEquals(0f, pDown, 0.001f)
+        assertEquals(SwipeIntent.DOWN, DeckDepthModel.resolveDragIntent(0f, 100f, hThreshold, vThreshold, isDownActive = true))
+        assertEquals(0.65f, DeckDepthModel.computeTargetProgress(0f, 100f, hThreshold, vThreshold, isDownActive = true, downPull = 0.65f), 0.001f)
     }
 
     @Test

@@ -1,0 +1,230 @@
+package com.lumina.cleaner.ui.deck
+
+import androidx.compose.runtime.Immutable
+import kotlin.math.abs
+import kotlin.math.exp
+
+/**
+ * 下拉反弹入桶上膛状态机。
+ * - IDLE: 尚未进入有效下拉锥
+ * - PULLING: 在下拉入锥内蓄力但尚未达到阈值 D（或从 ARMED 竖直回落至 <= 0.78D）
+ * - ARMED: 已达 D 且仍在锥内，亮起「松手移入回收站」与 44° 桶盖
+ * - DISARMED: 已偏出保持锥、退回原点上方、或触发横/上锁，本指生命周期内禁止再次上膛
+ */
+enum class DownArm {
+    IDLE,
+    PULLING,
+    ARMED,
+    DISARMED
+}
+
+@Immutable
+data class ReleaseDecision(
+    val action: ReleaseAction,
+    val launch: TrashLaunchMode? = null
+)
+
+@Immutable
+data class ReleaseSample(
+    val rawDx: Float,
+    val rawDy: Float,
+    val logicalDx: Float,
+    val logicalDy: Float,
+    val vx: Float,
+    val vy: Float,
+    val hThreshold: Float,
+    val vThreshold: Float,
+    val downThreshold: Float,
+    val hasPreviousPhoto: Boolean,
+    val density: Float = DeckDepthModel.REFERENCE_GESTURE_DENSITY,
+    val canceled: Boolean = false,
+    val downEligible: Boolean = true,
+    val horizontalLocked: Boolean = false,
+    val downWasEverArmed: Boolean = false
+)
+
+@Immutable
+data class ReleasePose(
+    val translationX: Float,
+    val translationY: Float,
+    val scaleX: Float,
+    val scaleY: Float = scaleX,
+    val rotationX: Float = 0f,
+    val rotationY: Float = 0f,
+    val rotationZ: Float = 0f,
+    val pull: Float = 0f,
+    val rawDx: Float = translationX
+)
+
+/**
+ * 无形弹弓下拉入桶纯函数判定与连续阻尼模型 (DownSlingGestureModel)。
+ *
+ * 设计铁律：
+ * 1. 只读取本次按下以来的原始位移 (rawDx, rawDy)，绝不使用首卡阻力后的逻辑 X 或阻尼后 Y；
+ * 2. 无快速下甩旁路：必须拖过 D 且在上一有效 MOVE 样本已进入 ARMED 预告态，松手仍过 0.78D 保持线且未高速上推撤回；
+ * 3. 一旦进入过 ARMED，即便快速上推越过原点也不得被判成上甩删除 (UP_FLICK)。
+ */
+object DownSlingGestureModel {
+
+    const val ENTRY_CONE_RATIO = 0.42f
+    const val HOLD_CONE_RATIO = 0.50f
+    const val DISARM_DISTANCE_FRACTION = 0.78f
+    const val THRESHOLD_HEIGHT_FRACTION = 0.115f
+    const val THRESHOLD_MIN_DP = 80f
+    const val THRESHOLD_MAX_DP = 108f
+    const val HORIZONTAL_LOCK_MIN_DP = 16f
+    const val RETRACT_UP_VELOCITY_DP_PER_SEC = -450f
+    const val DAMPING_MAX_MULTIPLIER = 1.45f
+    const val DRAG_MAX_SCALE_DROP = 0.075f
+    const val DRAG_MAX_TILT_X_DEG = -7f
+    const val DRAG_MAX_ROTATION_Z_DEG = 5f
+
+    private fun safeFinite(v: Float): Float = if (v.isFinite()) v else 0f
+
+    private fun safeDensity(density: Float): Float =
+        if (density.isFinite() && density > 0f) density else DeckDepthModel.REFERENCE_GESTURE_DENSITY
+
+    /** 上膛阈值 D = clamp(0.115 * 舞台可用高度, 80dp, 108dp) */
+    fun downThresholdPx(viewportHeightPx: Float, density: Float): Float {
+        val d = safeDensity(density)
+        val h = if (viewportHeightPx.isFinite() && viewportHeightPx > 0f) viewportHeightPx else 0f
+        return (h * THRESHOLD_HEIGHT_FRACTION).coerceIn(THRESHOLD_MIN_DP * d, THRESHOLD_MAX_DP * d)
+    }
+
+    /** 前置横向锁：横向原始位移 >= 16dp 且命中既有横向锥 (|dx| >= 0.60|dy|) */
+    fun isHorizontalLockTriggered(rawDx: Float, rawDy: Float, density: Float): Boolean {
+        val d = safeDensity(density)
+        val absDx = abs(safeFinite(rawDx))
+        val absDy = abs(safeFinite(rawDy))
+        return absDx >= HORIZONTAL_LOCK_MIN_DP * d && absDx >= absDy * DeckDepthModel.HORIZONTAL_DIRECTION_RATIO
+    }
+
+    /** 根据本次原始位移更新下拉上膛回滞状态 */
+    fun nextDownArm(
+        previous: DownArm,
+        rawDx: Float,
+        rawDy: Float,
+        threshold: Float,
+        blocked: Boolean
+    ): DownArm {
+        if (blocked || !threshold.isFinite() || threshold <= 0f || !rawDx.isFinite() || !rawDy.isFinite()) {
+            return DownArm.DISARMED
+        }
+        if (previous == DownArm.DISARMED) return DownArm.DISARMED
+
+        val absDx = abs(rawDx)
+        val inEntryCone = rawDy > 0f && absDx <= ENTRY_CONE_RATIO * rawDy
+        val inHoldCone = rawDy > 0f && absDx <= HOLD_CONE_RATIO * rawDy
+
+        return when (previous) {
+            DownArm.ARMED -> {
+                if (!inHoldCone) {
+                    DownArm.DISARMED
+                } else if (rawDy <= DISARM_DISTANCE_FRACTION * threshold) {
+                    DownArm.PULLING
+                } else {
+                    DownArm.ARMED
+                }
+            }
+            DownArm.IDLE, DownArm.PULLING -> {
+                when {
+                    rawDy >= threshold && inEntryCone -> DownArm.ARMED
+                    inEntryCone -> DownArm.PULLING
+                    else -> DownArm.IDLE
+                }
+            }
+            DownArm.DISARMED -> DownArm.DISARMED
+        }
+    }
+
+    /** 原点导数为 1 的渐近下拉阻尼位移：visualY = M * (1 - exp(-max(dy, 0) / M)), M = 1.45 * D */
+    fun dampedDownY(rawDy: Float, threshold: Float): Float {
+        if (!rawDy.isFinite() || rawDy <= 0f || !threshold.isFinite() || threshold <= 0f) return 0f
+        val m = DAMPING_MAX_MULTIPLIER * threshold
+        return (m * (1.0 - exp((-rawDy / m).toDouble()))).toFloat()
+    }
+
+    /** 在入锥边沿 (0.42..0.60) 以 smoothstep 柔和混入/退出下拉阻尼，避免跨锥一帧跳变 */
+    fun downConeBlendWeight(rawDx: Float, rawDy: Float): Float {
+        if (!rawDx.isFinite() || !rawDy.isFinite() || rawDy <= 0f) return 0f
+        val ratio = abs(rawDx) / rawDy
+        return 1f - DeckTrashArcModel.smoothRange(ENTRY_CONE_RATIO, DeckDepthModel.HORIZONTAL_DIRECTION_RATIO, ratio)
+    }
+
+    /** 计算下拉方向连续蓄力拉力 q ∈ [0, 1] */
+    fun downDragPull(rawDx: Float, rawDy: Float, threshold: Float, activeDown: Boolean): Float {
+        if (!activeDown || !rawDy.isFinite() || rawDy <= 0f || !threshold.isFinite() || threshold <= 0f) return 0f
+        val q = (rawDy / threshold).coerceIn(0f, 1f)
+        return (q * downConeBlendWeight(rawDx, rawDy)).coerceIn(0f, 1f)
+    }
+
+    /** 下拉蓄力微缩 (1.0 -> 0.925) */
+    fun downDragScale(pull: Float): Float =
+        1f - DRAG_MAX_SCALE_DROP * DeckTrashArcModel.smooth(pull)
+
+    /** 下拉蓄力 X 轴后倾 (0° -> -7°) */
+    fun downDragTiltXDegrees(pull: Float): Float =
+        DRAG_MAX_TILT_X_DEG * DeckTrashArcModel.smooth(pull)
+
+    /** 下拉蓄力 Z 轴轻偏 (±5°) */
+    fun downDragRotationZDegrees(rawDx: Float, threshold: Float, pull: Float): Float {
+        if (!rawDx.isFinite() || !threshold.isFinite() || threshold <= 0f) return 0f
+        val norm = (rawDx / (threshold * ENTRY_CONE_RATIO)).coerceIn(-1f, 1f)
+        return norm * DRAG_MAX_ROTATION_Z_DEG * DeckTrashArcModel.smooth(pull)
+    }
+
+    /**
+     * 释放裁决：
+     * 1. 取消一律回弹；
+     * 2. 既有右/左/上优先级保持不变，但若本指曾进入过下拉上膛，则否决上甩删除；
+     * 3. 只有上一有效 MOVE 样本已上膛、终位仍在保持锥与 0.78D 线外、且无高速上推撤回时提交 DOWN_SLINGSHOT。
+     */
+    fun resolveRelease(sample: ReleaseSample, arm: DownArm): ReleaseDecision {
+        if (sample.canceled) return ReleaseDecision(ReleaseAction.BOUNCE)
+
+        val base = DeckDepthModel.resolveReleaseAction(
+            dx = sample.logicalDx,
+            dy = sample.logicalDy,
+            vx = sample.vx,
+            vy = sample.vy,
+            hThreshold = sample.hThreshold,
+            vThreshold = sample.vThreshold,
+            hasPreviousPhoto = sample.hasPreviousPhoto,
+            density = sample.density
+        )
+        when (base) {
+            ReleaseAction.COMMIT_RIGHT,
+            ReleaseAction.BOUNCE_RIGHT_FIRST,
+            ReleaseAction.COMMIT_LEFT -> return ReleaseDecision(base)
+            ReleaseAction.COMMIT_UP -> {
+                return if (sample.downWasEverArmed) {
+                    ReleaseDecision(ReleaseAction.BOUNCE)
+                } else {
+                    ReleaseDecision(ReleaseAction.COMMIT_UP, TrashLaunchMode.UP_FLICK)
+                }
+            }
+            ReleaseAction.BOUNCE -> Unit
+        }
+
+        val d = safeDensity(sample.density)
+        val vyD = safeFinite(sample.vy) / d
+        val rawDx = safeFinite(sample.rawDx)
+        val rawDy = safeFinite(sample.rawDy)
+        val validThreshold = sample.downThreshold.isFinite() && sample.downThreshold > 0f
+        val pastHoldLine = validThreshold && rawDy > DISARM_DISTANCE_FRACTION * sample.downThreshold
+        val insideHoldCone = rawDy > 0f && abs(rawDx) <= HOLD_CONE_RATIO * rawDy
+        val notRetractingUp = vyD > RETRACT_UP_VELOCITY_DP_PER_SEC
+
+        return if (sample.downEligible &&
+            !sample.horizontalLocked &&
+            arm == DownArm.ARMED &&
+            pastHoldLine &&
+            insideHoldCone &&
+            notRetractingUp
+        ) {
+            ReleaseDecision(ReleaseAction.COMMIT_UP, TrashLaunchMode.DOWN_SLINGSHOT)
+        } else {
+            ReleaseDecision(ReleaseAction.BOUNCE)
+        }
+    }
+}

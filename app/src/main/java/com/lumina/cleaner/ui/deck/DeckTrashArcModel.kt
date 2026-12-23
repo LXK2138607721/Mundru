@@ -1,10 +1,11 @@
 package com.lumina.cleaner.ui.deck
 
 import androidx.compose.runtime.Immutable
+import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.atan2
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 enum class TrashLaunchMode {
     UP_FLICK,
@@ -79,10 +80,16 @@ object DeckTrashArcModel {
 
     const val MIN_DURATION_MS = 235
     const val MAX_DURATION_MS = 295
+    const val SLING_MIN_DURATION_MS = 260
+    const val SLING_MAX_DURATION_MS = 310
+    const val SLING_DIP_DURATION_MS = 28f
+    const val SLING_DIP_MAX_DP = 4f
     const val SPIN_VELOCITY_THRESHOLD_DP_PER_SEC = 180f
     const val SPIN_DISPLACEMENT_THRESHOLD_DP = 12f
     const val SPIN_BASE_DEGREES = 260f
     const val SPIN_SPEED_BONUS_DEGREES = 140f
+    const val SLING_SPIN_BASE_DEGREES = 200f
+    const val SLING_SPIN_SPEED_BONUS_DEGREES = 100f
 
     internal fun smooth(t: Float): Float {
         val c = if (t.isFinite()) t.coerceIn(0f, 1f) else 0f
@@ -173,6 +180,68 @@ object DeckTrashArcModel {
             .coerceIn(MIN_DURATION_MS, MAX_DURATION_MS)
     }
 
+    /** 根据松手瞬间向下速度自适应计算无形弹弓反弹耗时 (260ms ~ 310ms) */
+    fun slingshotDurationForVelocity(vy: Float, density: Float): Int {
+        val d = safeDensity(density)
+        val downSpeedDpPerSec = safeFinite(vy).coerceAtLeast(0f) / d
+        val fastFactor = (downSpeedDpPerSec / 1600f).coerceIn(0f, 1f)
+        return (SLING_MAX_DURATION_MS - (SLING_MAX_DURATION_MS - SLING_MIN_DURATION_MS) * fastFactor).roundToInt()
+            .coerceIn(SLING_MIN_DURATION_MS, SLING_MAX_DURATION_MS)
+    }
+
+    /** 捕获上滑飞牌或下拉弹弓反弹起飞瞬间的全部物理初值 */
+    fun captureTrashFlight(
+        pose: ReleasePose,
+        targetX: Float,
+        targetY: Float,
+        vx: Float,
+        vy: Float,
+        mode: TrashLaunchMode,
+        density: Float,
+        bottomMarginPx: Float = 0f
+    ): DeckTrashArcStart {
+        if (mode == TrashLaunchMode.UP_FLICK) {
+            return capture(
+                startX = pose.translationX,
+                startY = pose.translationY,
+                targetX = targetX,
+                targetY = targetY,
+                vx = vx,
+                vy = vy,
+                startScale = pose.scaleX,
+                startRotationZ = pose.rotationZ,
+                density = density,
+                rawDx = pose.rawDx,
+                startRotationX = pose.rotationX,
+                launchMode = TrashLaunchMode.UP_FLICK,
+                bottomMarginPx = bottomMarginPx
+            )
+        }
+        val d = safeDensity(density)
+        val safeVx = safeFinite(vx)
+        val safeVy = safeFinite(vy)
+        val safeRawDx = safeFinite(pose.rawDx)
+        val s = (safeVy.coerceAtLeast(0f) / d / 1600f).coerceIn(0f, 1f)
+        val spinSign = resolveSpinSign(safeVx, safeRawDx, d)
+        val spinDeg = spinSign * (SLING_SPIN_BASE_DEGREES + SLING_SPIN_SPEED_BONUS_DEGREES * s)
+        return DeckTrashArcStart(
+            startX = safeFinite(pose.translationX),
+            startY = safeFinite(pose.translationY),
+            targetX = safeFinite(targetX),
+            targetY = safeFinite(targetY),
+            vx = safeVx,
+            vy = safeVy,
+            startScale = safeFinite(pose.scaleX, 1f).coerceIn(0.6f, 1f),
+            startRotationZ = safeFinite(pose.rotationZ),
+            durationMillis = slingshotDurationForVelocity(safeVy, d),
+            launchMode = TrashLaunchMode.DOWN_SLINGSHOT,
+            startRotationX = safeFinite(pose.rotationX).coerceIn(-10f, 10f),
+            spinDegrees = spinDeg,
+            rawDx = safeRawDx,
+            bottomMarginPx = safeFinite(bottomMarginPx).coerceAtLeast(0f)
+        )
+    }
+
     /** 捕获上滑起飞瞬间的全部物理初值 */
     fun capture(
         startX: Float,
@@ -228,6 +297,9 @@ object DeckTrashArcModel {
     ): DeckTrashArcFrame {
         val d = safeDensity(density)
         val rawT = if (progress.isFinite()) progress.coerceIn(0f, 1f) else 0f
+        if (start.launchMode == TrashLaunchMode.DOWN_SLINGSHOT) {
+            return slingshotFrameAt(rawT, start, d)
+        }
         // 先快后收紧的吸入缓动：起飞继承手指速度、尾段高速吸进桶口
         val t = easeInOutBackless(rawT)
         val invT = 1f - t
@@ -272,6 +344,100 @@ object DeckTrashArcModel {
         }
 
         val glowAlpha = (0.90f * (1f - rawT * 0.55f)).coerceIn(0f, 0.90f)
+
+        return DeckTrashArcFrame(
+            x = x,
+            y = y,
+            scaleX = scaleX,
+            scaleY = scaleY,
+            rotationZ = rotationZ,
+            alpha = alpha,
+            glowAlpha = glowAlpha,
+            rotationX = rotationX,
+            rotationY = rotationY
+        )
+    }
+
+    /**
+     * 下拉无形弹弓反弹帧采样：
+     * - 前 28ms 向下微沉 <=4dp，纵向压缩 3%、横向展宽 1.5%，速度平滑归零至最低点 B；
+     * - 余下时间沿三次贝塞尔 (P0=B, P1 向上弹出, P2 朝桶口收口, P3=T) 飞入回收站（目标在左时水平项自动镜像），
+     *   前 10% 使用 C1 连续短缓入衔接静止最低点，自旋 200°~300°，rotX<=10° / rotY<=5°。
+     */
+    private fun slingshotFrameAt(
+        rawT: Float,
+        start: DeckTrashArcStart,
+        d: Float
+    ): DeckTrashArcFrame {
+        val totalMs = start.durationMillis.coerceAtLeast(SLING_MIN_DURATION_MS).toFloat()
+        val elapsedMs = rawT * totalMs
+        val maxDipPx = SLING_DIP_MAX_DP * d
+        val dipPx = if (start.bottomMarginPx > 0f) minOf(maxDipPx, start.bottomMarginPx * 0.35f) else maxDipPx
+        val dipEndY = start.startY + dipPx
+        val clampedStartRotX = start.startRotationX.coerceIn(-10f, 10f)
+
+        if (elapsedMs <= SLING_DIP_DURATION_MS) {
+            val p = (elapsedMs / SLING_DIP_DURATION_MS).coerceIn(0f, 1f)
+            val dipEase = sin(p * PI * 0.5).toFloat()
+            return DeckTrashArcFrame(
+                x = start.startX,
+                y = start.startY + dipPx * dipEase,
+                scaleX = (start.startScale * (1f + 0.015f * dipEase)).coerceAtLeast(0.08f),
+                scaleY = (start.startScale * (1f - 0.030f * dipEase)).coerceAtLeast(0.08f),
+                rotationZ = start.startRotationZ,
+                alpha = 1f,
+                glowAlpha = 0.90f,
+                rotationX = clampedStartRotX,
+                rotationY = 0f
+            )
+        }
+
+        val flightSpanMs = (totalMs - SLING_DIP_DURATION_MS).coerceAtLeast(1f)
+        val u = ((elapsedMs - SLING_DIP_DURATION_MS) / flightSpanMs).coerceIn(0f, 1f)
+        val bT = if (u < 0.1f) {
+            val z = u / 0.1f
+            0.1f * (2f * z * z - z * z * z)
+        } else {
+            u
+        }
+        val inv = 1f - bT
+        val bx = start.startX
+        val by = dipEndY
+        val tx = start.targetX
+        val ty = start.targetY
+        val sideSign = if (tx >= bx) 1f else -1f
+        val absDx = abs(tx - bx)
+        val absDy = abs(ty - by)
+
+        val p1x = bx + (start.vx * 0.035f).coerceIn(-24f * d, 24f * d)
+        val p1y = by - minOf(0.52f * absDy, 260f * d)
+        val p2x = tx - sideSign * minOf(0.32f * absDx, 112f * d)
+        val p2y = ty + minOf(0.12f * absDy, 70f * d)
+
+        val x = inv * inv * inv * bx + 3f * inv * inv * bT * p1x + 3f * inv * bT * bT * p2x + bT * bT * bT * tx
+        val y = inv * inv * inv * by + 3f * inv * inv * bT * p1y + 3f * inv * bT * bT * p2y + bT * bT * bT * ty
+
+        val dipScaleX = start.startScale * 1.015f
+        val dipScaleY = start.startScale * 0.970f
+        val endScale = 0.13f
+        val shrink = bT.pow(1.18f)
+        val baseScaleX = dipScaleX + (endScale - dipScaleX) * shrink
+        val baseScaleY = dipScaleY + (endScale - dipScaleY) * shrink
+        val geniePulse = if (u in 0.25f..0.98f) {
+            val g = ((u - 0.25f) / 0.73f).coerceIn(0f, 1f)
+            4f * g * (1f - g)
+        } else 0f
+        val scaleX = (baseScaleX * (1f - 0.18f * geniePulse)).coerceAtLeast(0.08f)
+        val scaleY = (baseScaleY * (1f + 0.14f * geniePulse)).coerceAtLeast(0.08f)
+
+        val spinProgress = smooth(u)
+        val rotationZ = start.startRotationZ + start.spinDegrees * spinProgress
+        val arcBell = 4f * u * (1f - u)
+        val spinSign = if (start.spinDegrees < 0f) -1f else 1f
+        val rotationX = (clampedStartRotX * (1f - spinProgress) + 6f * arcBell).coerceIn(-10f, 10f)
+        val rotationY = (spinSign * 5f * arcBell).coerceIn(-5f, 5f)
+        val alpha = if (u <= 0.76f) 1f else (1f - (u - 0.76f) / 0.24f).coerceIn(0f, 1f)
+        val glowAlpha = (0.90f * (1f - u * 0.55f)).coerceIn(0f, 0.90f)
 
         return DeckTrashArcFrame(
             x = x,

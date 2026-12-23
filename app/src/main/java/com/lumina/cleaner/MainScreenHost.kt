@@ -733,10 +733,15 @@ internal fun MainScreenHost(
                 },
                 onSwipeUp = { photo ->
                     if (viewingPhoto != null || activeScreen != ActiveScreen.MAIN || showModeSelector) return@MainDeckStage
+                    if (sessionState.visibleDeck.none { it.id == photo.id }) return@MainDeckStage
                     markDeckInteraction()
                     startupLoad?.markAdvanced(photo.id)
                     sessionState = sessionState.trashPhoto(photo)
-                    persistPhotoAction {
+                    persistPhotoAction(
+                        onFailure = {
+                            syncLibrarySilentlyInBackground(pruneUpcomingDeck = false)
+                        }
+                    ) {
                         database.withTransaction {
                             photoDao.markViewed(photo.id, System.currentTimeMillis())
                             photoDao.moveToTrash(

@@ -47,7 +47,10 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import com.lumina.cleaner.ui.deck.DeckTrashArcModel
+import com.lumina.cleaner.ui.deck.DownSlingGestureModel
 import com.lumina.cleaner.ui.deck.PaperGeometry
+import com.lumina.cleaner.ui.deck.TrashLaunchMode
 import com.lumina.cleaner.ui.deck.deckPhotoPaperColors
 import com.lumina.cleaner.ui.deck.measurePaper
 import com.lumina.cleaner.ui.glass.LocalDeckRenderPolicy
@@ -78,7 +81,11 @@ internal data class DemoCardFrameState(
     val alpha: Float,
     val blurDp: Float,
     val badgeAlpha: Float,
-    val trashGlow: Float
+    val trashGlow: Float,
+    val rotationX: Float = 0f,
+    val rotationY: Float = 0f,
+    val scaleX: Float = scale,
+    val scaleY: Float = scale
 )
 
 internal object OnboardingDeckMotionModel {
@@ -103,7 +110,10 @@ internal object OnboardingDeckMotionModel {
         absPullDist: Float,
         trashTargetXPx: Float,
         trashTargetYPx: Float,
-        allowPullRight: Boolean = true
+        allowPullRight: Boolean = true,
+        downPull: Float = 0f,
+        downThresholdPx: Float = 54f * density,
+        trashLaunchMode: TrashLaunchMode = TrashLaunchMode.UP_FLICK
     ): DemoCardFrameState {
         val p = depthProgress.coerceIn(0f, 1f)
         val flyP = trashFlyProgress.coerceIn(0f, 1f)
@@ -151,18 +161,53 @@ internal object OnboardingDeckMotionModel {
 
             0 -> {
                 if (flyP > 0.001f) {
-                    val s = (1f - 0.76f * flyP).coerceAtLeast(0.20f)
-                    val a = (1f - ((flyP - 0.62f) / 0.38f).coerceIn(0f, 1f))
-                    DemoCardFrameState(
-                        scale = s,
-                        translationX = offsetX + (trashTargetXPx - offsetX) * flyP,
-                        translationY = offsetY + (trashTargetYPx - offsetY) * flyP - (1f - flyP) * flyP * 40f,
-                        rotationZ = 14f * flyP,
-                        alpha = a,
-                        blurDp = 0f,
-                        badgeAlpha = 1f,
-                        trashGlow = 1f
-                    )
+                    if (trashLaunchMode == TrashLaunchMode.DOWN_SLINGSHOT) {
+                        val arcStart = DeckTrashArcModel.captureTrashFlight(
+                            pose = com.lumina.cleaner.ui.deck.ReleasePose(
+                                translationX = offsetX,
+                                translationY = offsetY,
+                                scaleX = DownSlingGestureModel.downDragScale(downPull),
+                                rotationX = DownSlingGestureModel.downDragTiltXDegrees(downPull),
+                                rotationZ = DownSlingGestureModel.downDragRotationZDegrees(offsetX, downThresholdPx, downPull),
+                                pull = downPull,
+                                rawDx = offsetX
+                            ),
+                            targetX = trashTargetXPx,
+                            targetY = trashTargetYPx,
+                            vx = 0f,
+                            vy = 450f * density,
+                            mode = TrashLaunchMode.DOWN_SLINGSHOT,
+                            density = density
+                        )
+                        val f = DeckTrashArcModel.frameAt(flyP, arcStart, density)
+                        DemoCardFrameState(
+                            scale = maxOf(f.scaleX, f.scaleY),
+                            translationX = f.x,
+                            translationY = f.y,
+                            rotationZ = f.rotationZ,
+                            alpha = f.alpha,
+                            blurDp = 0f,
+                            badgeAlpha = 1f,
+                            trashGlow = 1f,
+                            rotationX = f.rotationX,
+                            rotationY = f.rotationY,
+                            scaleX = f.scaleX,
+                            scaleY = f.scaleY
+                        )
+                    } else {
+                        val s = (1f - 0.76f * flyP).coerceAtLeast(0.20f)
+                        val a = (1f - ((flyP - 0.62f) / 0.38f).coerceIn(0f, 1f))
+                        DemoCardFrameState(
+                            scale = s,
+                            translationX = offsetX + (trashTargetXPx - offsetX) * flyP,
+                            translationY = offsetY + (trashTargetYPx - offsetY) * flyP - (1f - flyP) * flyP * 40f,
+                            rotationZ = 14f * flyP,
+                            alpha = a,
+                            blurDp = 0f,
+                            badgeAlpha = 1f,
+                            trashGlow = 1f
+                        )
+                    }
                 } else if (pullingRight) {
                     DemoCardFrameState(
                         scale = 1f - 0.06f * rightFrac,
@@ -174,6 +219,24 @@ internal object OnboardingDeckMotionModel {
                         // 右滑被推入后排时角标柔和退隐，到 rightFrac = 1 时与新 NEXT (0f) 无缝对齐
                         badgeAlpha = (1f - rightFrac * 1.45f).coerceIn(0f, 1f),
                         trashGlow = 0f
+                    )
+                } else if (downPull > 0.005f) {
+                    val s = DownSlingGestureModel.downDragScale(downPull)
+                    val rotX = DownSlingGestureModel.downDragTiltXDegrees(downPull)
+                    val rotZ = DownSlingGestureModel.downDragRotationZDegrees(offsetX, downThresholdPx, downPull)
+                    DemoCardFrameState(
+                        scale = s,
+                        translationX = offsetX,
+                        translationY = offsetY,
+                        rotationZ = rotZ,
+                        alpha = 1f,
+                        blurDp = 0f,
+                        badgeAlpha = 1f,
+                        trashGlow = downPull,
+                        rotationX = rotX,
+                        rotationY = 0f,
+                        scaleX = s,
+                        scaleY = s
                     )
                 } else {
                     val isUpPull = !allowPullRight || isUpDominant

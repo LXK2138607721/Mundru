@@ -537,7 +537,7 @@ fun RecycleBinScreen(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "整理时上滑删除的照片会暂存在这里",
+                            text = "上滑或下拉至提示出现后松手，照片会暂存在这里",
                             fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

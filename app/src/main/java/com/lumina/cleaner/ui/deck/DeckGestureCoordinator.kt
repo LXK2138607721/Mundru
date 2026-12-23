@@ -136,6 +136,10 @@ internal class DeckGestureCoordinator(
         private set
     var lastVThreshold: Float = 0f
         private set
+    var lastDownActive: Boolean = false
+        private set
+    var lastDownPull: Float = 0f
+        private set
 
     /**
      * 清空尚未消化的重组交接目标
@@ -192,6 +196,8 @@ internal class DeckGestureCoordinator(
         dragLogicalX = 0f
         dragLogicalY = 0f
         lastDragIntent = SwipeIntent.NONE
+        lastDownActive = false
+        lastDownPull = 0f
         pendingTargetDepthP = 0f
         animatingTargetDepthP = 0f
         hasUnsettledDepth = false
@@ -301,20 +307,37 @@ internal class DeckGestureCoordinator(
         vThreshold: Float,
         animDepthProgress: Animatable<Float, *>,
         updateJobScope: CoroutineScope = scope,
-        directMotion: DeckCardMotionState? = null
+        directMotion: DeckCardMotionState? = null,
+        isDownActive: Boolean = false,
+        downPull: Float = 0f
     ) {
         if (isCommittingSwipe) return
 
         lastHThreshold = hThreshold
         lastVThreshold = vThreshold
+        lastDownActive = isDownActive
+        lastDownPull = if (isDownActive) downPull.coerceIn(0f, 1f) else 0f
 
         // 1. 同步更新手势逻辑坐标与状态
         dragLogicalX = newX
         dragLogicalY = newY
         isDragging = true
 
-        val targetDepthP = DeckDepthModel.computeTargetProgress(newX, newY, hThreshold, vThreshold)
-        val currentIntent = DeckDepthModel.resolveDragIntent(newX, newY, hThreshold, vThreshold)
+        val targetDepthP = DeckDepthModel.computeTargetProgress(
+            dx = newX,
+            dy = newY,
+            hThreshold = hThreshold,
+            vThreshold = vThreshold,
+            isDownActive = isDownActive,
+            downPull = lastDownPull
+        )
+        val currentIntent = DeckDepthModel.resolveDragIntent(
+            dx = newX,
+            dy = newY,
+            hThreshold = hThreshold,
+            vThreshold = vThreshold,
+            isDownActive = isDownActive
+        )
         val isIntentChanged = lastDragIntent != SwipeIntent.NONE && currentIntent != lastDragIntent
         lastDragIntent = currentIntent
         pendingTargetDepthP = targetDepthP

@@ -37,6 +37,8 @@ import kotlinx.coroutines.delay
 internal enum class DemoCoachDirection(val caption: String) {
     LEFT("← 左滑保留"),
     UP("↑ 上滑入桶"),
+    DOWN_CANCEL("↓ 下拉过线再上推取消"),
+    DOWN("↓ 下拉入桶"),
     RIGHT("→ 右滑回看")
 }
 
@@ -58,6 +60,8 @@ internal class DemoCoachState {
     var cardOffsetY by mutableFloatStateOf(0f)
     var cardDepthP by mutableFloatStateOf(0f)
     var cardLidP by mutableFloatStateOf(0f)
+    var cardDownPull by mutableFloatStateOf(0f)
+    var cardArmed by mutableStateOf(false)
 
     fun resetImmediate() {
         Snapshot.withMutableSnapshot {
@@ -72,6 +76,8 @@ internal class DemoCoachState {
             cardOffsetY = 0f
             cardDepthP = 0f
             cardLidP = 0f
+            cardDownPull = 0f
+            cardArmed = false
         }
     }
 }
@@ -112,6 +118,11 @@ internal suspend fun runDemoCoach(
                     ex = 0f; ey = -42f * density
                     cardTx = 0f; cardTy = -50f * density
                 }
+                DemoCoachDirection.DOWN_CANCEL, DemoCoachDirection.DOWN -> {
+                    sx = 0f; sy = -28f * density
+                    ex = 0f; ey = 54f * density
+                    cardTx = 0f; cardTy = 60f * density
+                }
                 DemoCoachDirection.RIGHT -> {
                     sx = -38f * density; sy = 8f * density
                     ex = 52f * density; ey = 4f * density
@@ -148,18 +159,44 @@ internal suspend fun runDemoCoach(
                     state.cardDepthP = when (dir) {
                         DemoCoachDirection.LEFT -> p * 0.62f
                         DemoCoachDirection.UP -> p * 0.56f
+                        DemoCoachDirection.DOWN_CANCEL, DemoCoachDirection.DOWN -> p * 0.72f
                         DemoCoachDirection.RIGHT -> 0f
                     }
-                    state.cardLidP = if (dir == DemoCoachDirection.UP) p * 0.72f else 0f
+                    state.cardLidP = when (dir) {
+                        DemoCoachDirection.UP -> p * 0.72f
+                        DemoCoachDirection.DOWN_CANCEL, DemoCoachDirection.DOWN -> p
+                        else -> 0f
+                    }
+                    state.cardDownPull = when (dir) {
+                        DemoCoachDirection.DOWN_CANCEL, DemoCoachDirection.DOWN -> p
+                        else -> 0f
+                    }
+                    state.cardArmed = (dir == DemoCoachDirection.DOWN_CANCEL || dir == DemoCoachDirection.DOWN) && p >= 0.85f
                 }
             }
             delay(200L)
+
+            if (dir == DemoCoachDirection.DOWN_CANCEL) {
+                // 演示过线后上推取消：提示熄灭、桶盖回落、卡面柔和退回原点
+                animate(1f, 0f, animationSpec = tween(420, easing = FastOutSlowInEasing)) { rem, _ ->
+                    Snapshot.withMutableSnapshot {
+                        state.orbY = sy + (ey - sy) * rem
+                        state.cardOffsetY = cardTy * rem
+                        state.cardDepthP = rem * 0.72f
+                        state.cardLidP = rem
+                        state.cardDownPull = rem
+                        state.cardArmed = false
+                    }
+                }
+                delay(180L)
+            }
 
             // 3. 松手淡出并优雅回弹复位
             val startX = state.cardOffsetX
             val startY = state.cardOffsetY
             val startDepth = state.cardDepthP
             val startLid = state.cardLidP
+            val startDownPull = state.cardDownPull
             animate(1f, 0f, animationSpec = spring(dampingRatio = 0.80f, stiffness = 340f)) { rem, _ ->
                 Snapshot.withMutableSnapshot {
                     state.orbAlpha = (rem * 1.4f - 0.4f).coerceIn(0f, 1f)
@@ -167,6 +204,8 @@ internal suspend fun runDemoCoach(
                     state.cardOffsetY = startY * rem
                     state.cardDepthP = startDepth * rem
                     state.cardLidP = startLid * rem
+                    state.cardDownPull = startDownPull * rem
+                    state.cardArmed = false
                 }
             }
             state.resetImmediate()

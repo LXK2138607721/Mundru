@@ -188,4 +188,35 @@ class DeckSessionStateTest {
         val gen2 = DeckSessionState.startBatch(listOf(a), batchGeneration = gen1.batchGeneration + 1)
         assertEquals(2, gen2.batchGeneration)
     }
+
+    @Test
+    fun `mixed up, down, left and right sequence stays accurate and trashPhoto is idempotent`() {
+        val p1 = photo(1, 100L)
+        val p2 = photo(2, 200L)
+        val p3 = photo(3, 300L)
+        val p4 = photo(4, 400L)
+        var state = DeckSessionState.startBatch(listOf(p1, p2, p3, p4))
+
+        // up trash p1
+        state = state.trashPhoto(p1)
+        // duplicate callback for p1 must be no-op
+        assertEquals(state, state.trashPhoto(p1))
+        assertEquals(p2, state.currentPhoto)
+        assertEquals(100L, state.trashedBytesInBatch)
+
+        // down trash p2
+        state = state.trashPhoto(p2)
+        assertEquals(p3, state.currentPhoto)
+        assertEquals(2, state.trashedInBatchCount)
+        assertEquals(300L, state.trashedBytesInBatch)
+
+        // left keep p3 -> p4
+        state = state.keepPhoto(p3.id)
+        assertEquals(p4, state.currentPhoto)
+
+        // right return -> p3 (never p1/p2)
+        state = state.returnToPrevious()
+        assertEquals(p3, state.currentPhoto)
+        assertEquals(listOf(p3, p4), state.visibleDeck)
+    }
 }
