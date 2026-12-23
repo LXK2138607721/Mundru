@@ -7,12 +7,8 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.statusBars
@@ -56,9 +52,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
@@ -79,10 +72,8 @@ import com.lumina.cleaner.domain.album.AlbumInfo
 import com.lumina.cleaner.domain.album.ColdStartDeckLoad
 import com.lumina.cleaner.ui.album.AlbumBottomSheet
 import com.lumina.cleaner.ui.album.QuarterBottomSheet
-import com.lumina.cleaner.ui.glass.LiquidGlassSurface
 import com.lumina.cleaner.ui.glass.LiquidVortexState
 import com.lumina.cleaner.ui.glass.LocalDeckRenderPolicy
-import com.lumina.cleaner.ui.glass.MotionStyle
 import com.lumina.cleaner.ui.glass.liquidBackdropSource
 import com.lumina.cleaner.ui.glass.liquidStaticTopBackdropSource
 import com.lumina.cleaner.ui.glass.liquidVortexEffect
@@ -546,77 +537,6 @@ internal fun MainDeckStage(
             mainLiveBackdropUpdates = mainLiveBackdropUpdates,
             modifier = Modifier.align(Alignment.TopCenter)
         )
-
-        // 下拉或上滑越过入桶阈值时的无障碍释放提示胶囊（低功耗纯色+1dp，正常态玻璃质感）
-        val showReleaseToTrashHint by remember(
-            trashThresholdState,
-            activeScreen,
-            isLoading,
-            isViewingPhoto,
-            showModeSelector
-        ) {
-            derivedStateOf {
-                trashThresholdState.value &&
-                    activeScreen == ActiveScreen.MAIN &&
-                    !isLoading &&
-                    !isViewingPhoto &&
-                    !showModeSelector
-            }
-        }
-        AnimatedVisibility(
-            visible = showReleaseToTrashHint,
-            enter = fadeIn(animationSpec = tween(120)),
-            exit = fadeOut(animationSpec = tween(100)),
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .stableStatusBarsPadding()
-                .padding(top = 92.dp)
-                .semantics { liveRegion = LiveRegionMode.Polite }
-        ) {
-            val isSimpleMode = renderPolicy.style == MotionStyle.SIMPLE
-            val capsuleShape = CircleShape
-            if (isSimpleMode) {
-                Box(
-                    modifier = Modifier
-                        .background(Color(0xFFEA4335), capsuleShape)
-                        .border(1.dp, Color.White.copy(alpha = 0.25f), capsuleShape)
-                        .padding(horizontal = 14.dp, vertical = 6.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "松手移入回收站",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                        maxLines = 1
-                    )
-                }
-            } else {
-                LiquidGlassSurface(
-                    backdrop = backdropState,
-                    isDark = true,
-                    cornerRadius = 18.dp,
-                    blurRadius = 14.dp,
-                    refractionStrengthDp = 8.dp,
-                    tintColor = Color(0xD8EA4335),
-                    elevation = 6.dp,
-                    staticBackdropCache = true,
-                    backdropCacheKey = mainGlassCacheKey,
-                    liveBackdropUpdates = mainLiveBackdropUpdates,
-                    useSharedBlurredStrip = true,
-                    pressBounce = false
-                ) {
-                    Text(
-                        text = "松手移入回收站",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                        maxLines = 1,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                    )
-                }
-            }
-        }
 
         // 第 2 层：真·液态玻璃模式选择浮层（零黑色遮罩、零全屏模糊，静态一次预烘焙 120fps 开合）
         ModeSelectionOverlay(

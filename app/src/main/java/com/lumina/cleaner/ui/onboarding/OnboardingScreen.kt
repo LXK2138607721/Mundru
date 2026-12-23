@@ -193,11 +193,11 @@ fun OnboardingScreen(
                 }
             }
 
-            // 全程允许自由左右翻页；pageOffset 读取完全下沉至 RenderThread graphicsLayer，翻页全程 0 重组
+            // 第 2 幕手势演练场禁用水平翻页以防试滑卡片时误触跳页（可通过底部主按钮或圆点直达前后页）
             HorizontalPager(
                 state = pagerState,
                 beyondViewportPageCount = if (precomposeNext) 1 else 0,
-                userScrollEnabled = true,
+                userScrollEnabled = pagerState.currentPage != 1,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
@@ -519,7 +519,7 @@ private fun GesturePlaygroundPage(
         Spacer(modifier = Modifier.height(6.dp))
 
         Text(
-            text = "左滑保留、右滑回看、上滑或下拉入桶，滑标题区可翻页",
+            text = "左滑保留、右滑回看、上滑或下拉入桶",
             fontSize = 12.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center

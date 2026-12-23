@@ -61,7 +61,6 @@ internal class DemoCoachState {
     var cardDepthP by mutableFloatStateOf(0f)
     var cardLidP by mutableFloatStateOf(0f)
     var cardDownPull by mutableFloatStateOf(0f)
-    var cardArmed by mutableStateOf(false)
 
     fun resetImmediate() {
         Snapshot.withMutableSnapshot {
@@ -77,7 +76,6 @@ internal class DemoCoachState {
             cardDepthP = 0f
             cardLidP = 0f
             cardDownPull = 0f
-            cardArmed = false
         }
     }
 }
@@ -171,13 +169,12 @@ internal suspend fun runDemoCoach(
                         DemoCoachDirection.DOWN_CANCEL, DemoCoachDirection.DOWN -> p
                         else -> 0f
                     }
-                    state.cardArmed = (dir == DemoCoachDirection.DOWN_CANCEL || dir == DemoCoachDirection.DOWN) && p >= 0.85f
                 }
             }
             delay(200L)
 
             if (dir == DemoCoachDirection.DOWN_CANCEL) {
-                // 演示过线后上推取消：提示熄灭、桶盖回落、卡面柔和退回原点
+                // 演示过线后上推取消：桶盖回落、卡面柔和退回原点
                 animate(1f, 0f, animationSpec = tween(420, easing = FastOutSlowInEasing)) { rem, _ ->
                     Snapshot.withMutableSnapshot {
                         state.orbY = sy + (ey - sy) * rem
@@ -185,7 +182,6 @@ internal suspend fun runDemoCoach(
                         state.cardDepthP = rem * 0.72f
                         state.cardLidP = rem
                         state.cardDownPull = rem
-                        state.cardArmed = false
                     }
                 }
                 delay(180L)
@@ -205,7 +201,6 @@ internal suspend fun runDemoCoach(
                     state.cardDepthP = startDepth * rem
                     state.cardLidP = startLid * rem
                     state.cardDownPull = startDownPull * rem
-                    state.cardArmed = false
                 }
             }
             state.resetImmediate()

@@ -1114,6 +1114,12 @@ fun CardStack(
                 modifier = Modifier.fillMaxWidth().zIndex(role.ordinal.toFloat()).then(layerModifier),
                 contentAlignment = Alignment.Center
             ) {
+                val slotShadowDp = when {
+                    isSimpleMode -> 0f
+                    isVisualFront || isExitingLeft -> 18f
+                    visualSlot == 1 -> 10f
+                    else -> 0f
+                }
                 DeckCard(
                     photo = photo,
                     showFileSize = showFileSize,
@@ -1121,6 +1127,9 @@ fun CardStack(
                     isLivePressingExternal = motionController.livePressingPhotoId == photo.id,
                     isVortexActive = isFront && isVortexActive,
                     hideRimStroke = hideVortexRims,
+                    enableTrashGlow = isVisualFront,
+                    cardShadowElevationDp = slotShadowDp,
+                    blurResumeEpoch = { backdropState?.resumeEpoch ?: 0 },
                     smoothOutline = !isSimpleMode && (isFront || isExitingLeft || isSettlingReturn),
                     cacheFixedBlur = !isSimpleMode && (visualSlot == 2 || (visualSlot == 3 && !isVortexActive)) && photo.canReuseDeckBitmap(),
                     cacheVortexBlur = !isSimpleMode && visualSlot == 1 && isVortexActive && photo.canReuseDeckBitmap(),

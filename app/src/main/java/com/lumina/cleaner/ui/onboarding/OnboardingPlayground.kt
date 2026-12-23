@@ -110,7 +110,6 @@ internal fun OnboardingPlayground(
     var trashLaunchMode by remember { mutableStateOf(TrashLaunchMode.UP_FLICK) }
     var lidProgress by remember { mutableFloatStateOf(0f) }
     var downPullState by remember { mutableFloatStateOf(0f) }
-    var downArmState by remember { mutableStateOf(DownArm.IDLE) }
     var activeDragAxis by remember { mutableStateOf(DemoDragAxis.NONE) }
     val trashBounce = remember { Animatable(1f) }
     var activeMotionJob by remember { mutableStateOf<Job?>(null) }
@@ -172,7 +171,276 @@ internal fun OnboardingPlayground(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(316.dp),
+                .height(316.dp)
+                .pointerInput(Unit) {
+                    val slop = viewConfiguration.touchSlop
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        if (isCommitting) return@awaitEachGesture
+
+                        isUserTouching = true
+                        coachState.resetImmediate()
+
+                        val velocityTracker = VelocityTracker()
+                        velocityTracker.addPosition(down.uptimeMillis, down.position)
+                        var dragging = false
+                        var thresholdTicked = false
+                        var horizontalLocked = false
+                        var upLocked = false
+                        var downWasEverArmed = false
+                        var downArm = DownArm.IDLE
+                        var rawDx = 0f
+                        var rawDy = 0f
+                        var logicalX = 0f
+                        var logicalY = 0f
+                        var accX = 0f
+                        var accY = 0f
+                        activeDragAxis = DemoDragAxis.NONE
+
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                if (event.changes.count { it.pressed } > 1) break
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) break
+
+                                val delta = change.positionChange()
+                                velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                rawDx = change.position.x - down.position.x
+                                rawDy = change.position.y - down.position.y
+                                if (!dragging) {
+                                    accX += delta.x
+                                    accY += delta.y
+                                    if (abs(accX) > slop * 0.42f || abs(accY) > slop * 0.42f) {
+                                        activeMotionJob?.cancel()
+                                        dragging = true
+                                        logicalX = offsetX + accX
+                                        logicalY = offsetY + accY
+                                        activeDragAxis = when {
+                                            accY < 0f && abs(accY) >= abs(accX) * 0.85f -> DemoDragAxis.VERTICAL_UP
+                                            accY > 0f && abs(accX) <= DownSlingGestureModel.ENTRY_CONE_RATIO * accY -> DemoDragAxis.VERTICAL_DOWN
+                                            else -> DemoDragAxis.HORIZONTAL
+                                        }
+                                    }
+                                } else {
+                                    logicalX += delta.x
+                                    logicalY += delta.y
+                                }
+                                if (dragging) {
+                                    change.consume()
+                                    if (!horizontalLocked && DownSlingGestureModel.isHorizontalLockTriggered(rawDx, rawDy, density.density)) {
+                                        horizontalLocked = true
+                                    }
+                                    if (!upLocked && !downWasEverArmed && rawDy < -slop &&
+                                        abs(rawDy) >= abs(rawDx) * DeckDepthModel.VERTICAL_UP_DIRECTION_RATIO
+                                    ) {
+                                        upLocked = true
+                                    }
+                                    val prevArm = downArm
+                                    val downBlocked = horizontalLocked || upLocked
+                                    downArm = DownSlingGestureModel.nextDownArm(prevArm, rawDx, rawDy, downThresholdPx, downBlocked)
+                                    if (downArm == DownArm.ARMED) downWasEverArmed = true
+                                    val isDownActive = !downBlocked && (downArm == DownArm.PULLING || downArm == DownArm.ARMED)
+                                    val downPullNow = DownSlingGestureModel.downDragPull(rawDx, rawDy, downThresholdPx, isDownActive)
+
+                                    val lockedUp = activeDragAxis == DemoDragAxis.VERTICAL_UP
+                                    val newX = logicalX
+                                    val newY = if (logicalY > 0f && isDownActive) {
+                                        val damped = DownSlingGestureModel.dampedDownY(logicalY, downThresholdPx)
+                                        val w = DownSlingGestureModel.downConeBlendWeight(rawDx, rawDy)
+                                        logicalY + (damped - logicalY) * w
+                                    } else if (logicalY > 0f) {
+                                        logicalY * 0.20f
+                                    } else {
+                                        logicalY
+                                    }
+                                    val isUpDom = !downWasEverArmed && (lockedUp || (newY < -10f && abs(newY) >= abs(newX) * 0.72f))
+                                    val leftPull = if (!lockedUp && !isDownActive && newX < 0f) (-newX / (hThresholdPx * 2.1f)).coerceIn(0f, 1f) else 0f
+                                    val upPull = if (isUpDom && newY < 0f) (-newY / (vThresholdPx * 1.6f)).coerceIn(0f, 1f) else 0f
+                                    val pullingRightNow = !isUpDom && !isDownActive && newX > 1f
+                                    val crossed = if (lockedUp) {
+                                        !downWasEverArmed && newY < -vThresholdPx
+                                    } else {
+                                        newX < -hThresholdPx || newX > hThresholdPx ||
+                                            (isUpDom && newY < -vThresholdPx) ||
+                                            downArm == DownArm.ARMED
+                                    }
+                                    val enteredArmed = prevArm != DownArm.ARMED && downArm == DownArm.ARMED
+                                    if (enteredArmed || (crossed && !thresholdTicked)) {
+                                        thresholdTicked = true
+                                        HapticFeedback.tick(context)
+                                    } else if (!crossed) {
+                                        thresholdTicked = false
+                                    }
+                                    Snapshot.withMutableSnapshot {
+                                        offsetX = newX
+                                        offsetY = newY
+                                        depthProgress = if (pullingRightNow) 0f else maxOf(leftPull, upPull, downPullNow)
+                                        lidProgress = when {
+                                            downArm == DownArm.ARMED -> 1f
+                                            isDownActive -> downPullNow * 0.78f
+                                            isUpDom -> upPull
+                                            else -> 0f
+                                        }
+                                        downPullState = downPullNow
+                                    }
+                                }
+                            }
+                        } finally {
+                            isUserTouching = false
+                        }
+
+                        if (!dragging || isCommitting) return@awaitEachGesture
+                        hasUserSwipedOnce = true
+
+                        val vel = velocityTracker.calculateVelocity()
+                        val dx = offsetX
+                        val dy = offsetY
+                        val startDepth = depthProgress
+                        val startLid = lidProgress
+                        val startDownPull = downPullState
+                        val decision = DownSlingGestureModel.resolveRelease(
+                            sample = ReleaseSample(
+                                rawDx = rawDx,
+                                rawDy = rawDy,
+                                logicalDx = logicalX,
+                                logicalDy = logicalY,
+                                vx = vel.x,
+                                vy = vel.y,
+                                hThreshold = hThresholdPx,
+                                vThreshold = vThresholdPx,
+                                downThreshold = downThresholdPx,
+                                hasPreviousPhoto = true,
+                                density = density.density,
+                                canceled = false,
+                                downEligible = true,
+                                horizontalLocked = horizontalLocked,
+                                downWasEverArmed = downWasEverArmed
+                            ),
+                            arm = downArm
+                        )
+                        val lockedUp = activeDragAxis == DemoDragAxis.VERTICAL_UP
+                        val isDownCommit = decision.action == ReleaseAction.COMMIT_UP &&
+                            decision.launch == TrashLaunchMode.DOWN_SLINGSHOT
+                        val isUpAxis = !downWasEverArmed && (lockedUp || (dy < -minFlickDispPx && abs(dy) >= abs(dx) * 0.72f))
+                        val isUp = !isDownCommit && !downWasEverArmed && isUpAxis && dy < -minFlickDispPx && (dy < -vThresholdPx || vel.y < -340f)
+                        val isLeft = !lockedUp && !isUp && !isDownCommit && dx < -minFlickDispPx && (dx < -hThresholdPx || vel.x < -320f)
+                        val isRight = !lockedUp && !isUp && !isDownCommit && dx > minFlickDispPx && (dx > hThresholdPx || vel.x > 320f)
+
+                        when {
+                            isLeft -> {
+                                isCommitting = true
+                                HapticFeedback.click(context)
+                                activeMotionJob = scope.launch {
+                                    animate(0f, 1f, animationSpec = tween(175, easing = CubicBezierEasing(0.20f, 0.90f, 0.30f, 1f))) { t, _ ->
+                                        Snapshot.withMutableSnapshot {
+                                            offsetX = dx + (flyLeftXPx - dx) * t
+                                            offsetY = dy * (1f - t)
+                                            depthProgress = startDepth + (1f - startDepth) * t
+                                            lidProgress = startLid * (1f - t)
+                                            downPullState = startDownPull * (1f - t)
+                                        }
+                                    }
+                                    Snapshot.withMutableSnapshot {
+                                        offsetX = 0f
+                                        offsetY = 0f
+                                        depthProgress = 0f
+                                        lidProgress = 0f
+                                        downPullState = 0f
+                                        activeDragAxis = DemoDragAxis.NONE
+                                        virtualCursor += 1
+                                        isCommitting = false
+                                    }
+                                    onDoneLeft()
+                                }
+                            }
+
+                            isUp || isDownCommit -> {
+                                isCommitting = true
+                                trashLaunchMode = if (isDownCommit) TrashLaunchMode.DOWN_SLINGSHOT else TrashLaunchMode.UP_FLICK
+                                val flyMs = if (isDownCommit) 295 else 215
+                                activeMotionJob = scope.launch {
+                                    animate(0f, 1f, animationSpec = tween(flyMs, easing = if (isDownCommit) androidx.compose.animation.core.LinearEasing else CubicBezierEasing(0.22f, 0.88f, 0.32f, 1f))) { t, _ ->
+                                        Snapshot.withMutableSnapshot {
+                                            trashFlyProgress = t
+                                            depthProgress = startDepth + (1f - startDepth) * t
+                                            lidProgress = startLid + (1f - startLid) * (t * 1.6f).coerceAtMost(1f)
+                                        }
+                                    }
+                                    HapticFeedback.heavy(context)
+                                    Snapshot.withMutableSnapshot {
+                                        offsetX = 0f
+                                        offsetY = 0f
+                                        depthProgress = 0f
+                                        trashFlyProgress = 0f
+                                        trashLaunchMode = TrashLaunchMode.UP_FLICK
+                                        downPullState = 0f
+                                        activeDragAxis = DemoDragAxis.NONE
+                                        virtualCursor += 1
+                                        demoTrashCount += 1
+                                        isCommitting = false
+                                    }
+                                    if (isDownCommit) onDoneDown() else onDoneUp()
+                                    launch {
+                                        trashBounce.snapTo(1.24f)
+                                        trashBounce.animateTo(1f, spring(dampingRatio = 0.52f, stiffness = 480f))
+                                    }
+                                    launch {
+                                        animate(lidProgress, 0f, animationSpec = spring(dampingRatio = 0.56f, stiffness = 420f)) { v, _ ->
+                                            lidProgress = v
+                                        }
+                                    }
+                                }
+                            }
+
+                            isRight -> {
+                                isCommitting = true
+                                HapticFeedback.click(context)
+                                activeMotionJob = scope.launch {
+                                    animate(
+                                        initialValue = dx,
+                                        targetValue = absPullDist,
+                                        animationSpec = tween(220, easing = CubicBezierEasing(0.18f, 0.92f, 0.28f, 1f))
+                                    ) { v, _ ->
+                                        Snapshot.withMutableSnapshot {
+                                            offsetX = v
+                                            offsetY = dy * ((absPullDist - v) / (absPullDist - dx).coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                            depthProgress = 0f
+                                            lidProgress = 0f
+                                            downPullState = 0f
+                                        }
+                                    }
+                                    Snapshot.withMutableSnapshot {
+                                        offsetX = 0f
+                                        offsetY = 0f
+                                        depthProgress = 0f
+                                        lidProgress = 0f
+                                        downPullState = 0f
+                                        activeDragAxis = DemoDragAxis.NONE
+                                        virtualCursor -= 1
+                                        isCommitting = false
+                                    }
+                                    onDoneRight()
+                                }
+                            }
+
+                            else -> {
+                                activeMotionJob = scope.launch {
+                                    animate(1f, 0f, animationSpec = spring(dampingRatio = 0.78f, stiffness = 460f)) { rem, _ ->
+                                        Snapshot.withMutableSnapshot {
+                                            offsetX = dx * rem
+                                            offsetY = dy * rem
+                                            depthProgress = startDepth * rem
+                                            lidProgress = startLid * rem
+                                            downPullState = startDownPull * rem
+                                        }
+                                    }
+                                    activeDragAxis = DemoDragAxis.NONE
+                                }
+                            }
+                        }
+                    }
+                },
             contentAlignment = Alignment.Center
         ) {
             val trashRed = MaterialTheme.colorScheme.error
@@ -217,285 +485,7 @@ internal fun OnboardingPlayground(
             }
 
             Box(
-                modifier = Modifier
-                    .size(width = 224.dp, height = 274.dp)
-                    .pointerInput(Unit) {
-                        val slop = viewConfiguration.touchSlop
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
-                            if (isCommitting) return@awaitEachGesture
-
-                            isUserTouching = true
-                            coachState.resetImmediate()
-
-                            val velocityTracker = VelocityTracker()
-                            velocityTracker.addPosition(down.uptimeMillis, down.position)
-                            var dragging = false
-                            var thresholdTicked = false
-                            var horizontalLocked = false
-                            var upLocked = false
-                            var downWasEverArmed = false
-                            var downArm = DownArm.IDLE
-                            var rawDx = 0f
-                            var rawDy = 0f
-                            var logicalX = 0f
-                            var logicalY = 0f
-                            var accX = 0f
-                            var accY = 0f
-                            activeDragAxis = DemoDragAxis.NONE
-
-                            try {
-                                while (true) {
-                                    val event = awaitPointerEvent()
-                                    if (event.changes.count { it.pressed } > 1) break
-                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                    if (!change.pressed) break
-
-                                    val delta = change.positionChange()
-                                    velocityTracker.addPosition(change.uptimeMillis, change.position)
-                                    rawDx = change.position.x - down.position.x
-                                    rawDy = change.position.y - down.position.y
-                                    if (!dragging) {
-                                        accX += delta.x
-                                        accY += delta.y
-                                        if (abs(accX) > slop * 0.42f || abs(accY) > slop * 0.42f) {
-                                            activeMotionJob?.cancel()
-                                            dragging = true
-                                            logicalX = offsetX + accX
-                                            logicalY = offsetY + accY
-                                            activeDragAxis = when {
-                                                accY < 0f && abs(accY) >= abs(accX) * 0.85f -> DemoDragAxis.VERTICAL_UP
-                                                accY > 0f && abs(accX) <= DownSlingGestureModel.ENTRY_CONE_RATIO * accY -> DemoDragAxis.VERTICAL_DOWN
-                                                else -> DemoDragAxis.HORIZONTAL
-                                            }
-                                        }
-                                    } else {
-                                        logicalX += delta.x
-                                        logicalY += delta.y
-                                    }
-                                    if (dragging) {
-                                        change.consume()
-                                        if (!horizontalLocked && DownSlingGestureModel.isHorizontalLockTriggered(rawDx, rawDy, density.density)) {
-                                            horizontalLocked = true
-                                        }
-                                        if (!upLocked && !downWasEverArmed && rawDy < -slop &&
-                                            abs(rawDy) >= abs(rawDx) * DeckDepthModel.VERTICAL_UP_DIRECTION_RATIO
-                                        ) {
-                                            upLocked = true
-                                        }
-                                        val prevArm = downArm
-                                        val downBlocked = horizontalLocked || upLocked
-                                        downArm = DownSlingGestureModel.nextDownArm(prevArm, rawDx, rawDy, downThresholdPx, downBlocked)
-                                        if (downArm == DownArm.ARMED) downWasEverArmed = true
-                                        val isDownActive = !downBlocked && (downArm == DownArm.PULLING || downArm == DownArm.ARMED)
-                                        val downPullNow = DownSlingGestureModel.downDragPull(rawDx, rawDy, downThresholdPx, isDownActive)
-
-                                        val lockedUp = activeDragAxis == DemoDragAxis.VERTICAL_UP
-                                        val newX = logicalX
-                                        val newY = if (logicalY > 0f && isDownActive) {
-                                            val damped = DownSlingGestureModel.dampedDownY(logicalY, downThresholdPx)
-                                            val w = DownSlingGestureModel.downConeBlendWeight(rawDx, rawDy)
-                                            logicalY + (damped - logicalY) * w
-                                        } else if (logicalY > 0f) {
-                                            logicalY * 0.20f
-                                        } else {
-                                            logicalY
-                                        }
-                                        val isUpDom = !downWasEverArmed && (lockedUp || (newY < -10f && abs(newY) >= abs(newX) * 0.72f))
-                                        val leftPull = if (!lockedUp && !isDownActive && newX < 0f) (-newX / (hThresholdPx * 2.1f)).coerceIn(0f, 1f) else 0f
-                                        val upPull = if (isUpDom && newY < 0f) (-newY / (vThresholdPx * 1.6f)).coerceIn(0f, 1f) else 0f
-                                        val pullingRightNow = !isUpDom && !isDownActive && newX > 1f
-                                        val crossed = if (lockedUp) {
-                                            !downWasEverArmed && newY < -vThresholdPx
-                                        } else {
-                                            newX < -hThresholdPx || newX > hThresholdPx ||
-                                                (isUpDom && newY < -vThresholdPx) ||
-                                                downArm == DownArm.ARMED
-                                        }
-                                        val enteredArmed = prevArm != DownArm.ARMED && downArm == DownArm.ARMED
-                                        if (enteredArmed || (crossed && !thresholdTicked)) {
-                                            thresholdTicked = true
-                                            HapticFeedback.tick(context)
-                                        } else if (!crossed) {
-                                            thresholdTicked = false
-                                        }
-                                        Snapshot.withMutableSnapshot {
-                                            offsetX = newX
-                                            offsetY = newY
-                                            depthProgress = if (pullingRightNow) 0f else maxOf(leftPull, upPull, downPullNow)
-                                            lidProgress = when {
-                                                downArm == DownArm.ARMED -> 1f
-                                                isDownActive -> downPullNow * 0.78f
-                                                isUpDom -> upPull
-                                                else -> 0f
-                                            }
-                                            downPullState = downPullNow
-                                            downArmState = downArm
-                                        }
-                                    }
-                                }
-                            } finally {
-                                isUserTouching = false
-                            }
-
-                            if (!dragging || isCommitting) return@awaitEachGesture
-                            hasUserSwipedOnce = true
-
-                            val vel = velocityTracker.calculateVelocity()
-                            val dx = offsetX
-                            val dy = offsetY
-                            val startDepth = depthProgress
-                            val startLid = lidProgress
-                            val startDownPull = downPullState
-                            val decision = DownSlingGestureModel.resolveRelease(
-                                sample = ReleaseSample(
-                                    rawDx = rawDx,
-                                    rawDy = rawDy,
-                                    logicalDx = logicalX,
-                                    logicalDy = logicalY,
-                                    vx = vel.x,
-                                    vy = vel.y,
-                                    hThreshold = hThresholdPx,
-                                    vThreshold = vThresholdPx,
-                                    downThreshold = downThresholdPx,
-                                    hasPreviousPhoto = true,
-                                    density = density.density,
-                                    canceled = false,
-                                    downEligible = true,
-                                    horizontalLocked = horizontalLocked,
-                                    downWasEverArmed = downWasEverArmed
-                                ),
-                                arm = downArm
-                            )
-                            val lockedUp = activeDragAxis == DemoDragAxis.VERTICAL_UP
-                            val isDownCommit = decision.action == ReleaseAction.COMMIT_UP &&
-                                decision.launch == TrashLaunchMode.DOWN_SLINGSHOT
-                            val isUpAxis = !downWasEverArmed && (lockedUp || (dy < -minFlickDispPx && abs(dy) >= abs(dx) * 0.72f))
-                            val isUp = !isDownCommit && !downWasEverArmed && isUpAxis && dy < -minFlickDispPx && (dy < -vThresholdPx || vel.y < -340f)
-                            val isLeft = !lockedUp && !isUp && !isDownCommit && dx < -minFlickDispPx && (dx < -hThresholdPx || vel.x < -320f)
-                            val isRight = !lockedUp && !isUp && !isDownCommit && dx > minFlickDispPx && (dx > hThresholdPx || vel.x > 320f)
-
-                            when {
-                                isLeft -> {
-                                    isCommitting = true
-                                    HapticFeedback.click(context)
-                                    activeMotionJob = scope.launch {
-                                        animate(0f, 1f, animationSpec = tween(175, easing = CubicBezierEasing(0.20f, 0.90f, 0.30f, 1f))) { t, _ ->
-                                            Snapshot.withMutableSnapshot {
-                                                offsetX = dx + (flyLeftXPx - dx) * t
-                                                offsetY = dy * (1f - t)
-                                                depthProgress = startDepth + (1f - startDepth) * t
-                                                lidProgress = startLid * (1f - t)
-                                                downPullState = startDownPull * (1f - t)
-                                                downArmState = DownArm.IDLE
-                                            }
-                                        }
-                                        Snapshot.withMutableSnapshot {
-                                            offsetX = 0f
-                                            offsetY = 0f
-                                            depthProgress = 0f
-                                            lidProgress = 0f
-                                            downPullState = 0f
-                                            downArmState = DownArm.IDLE
-                                            activeDragAxis = DemoDragAxis.NONE
-                                            virtualCursor += 1
-                                            isCommitting = false
-                                        }
-                                        onDoneLeft()
-                                    }
-                                }
-
-                                isUp || isDownCommit -> {
-                                    isCommitting = true
-                                    trashLaunchMode = if (isDownCommit) TrashLaunchMode.DOWN_SLINGSHOT else TrashLaunchMode.UP_FLICK
-                                    val flyMs = if (isDownCommit) 295 else 215
-                                    activeMotionJob = scope.launch {
-                                        animate(0f, 1f, animationSpec = tween(flyMs, easing = if (isDownCommit) androidx.compose.animation.core.LinearEasing else CubicBezierEasing(0.22f, 0.88f, 0.32f, 1f))) { t, _ ->
-                                            Snapshot.withMutableSnapshot {
-                                                trashFlyProgress = t
-                                                depthProgress = startDepth + (1f - startDepth) * t
-                                                lidProgress = startLid + (1f - startLid) * (t * 1.6f).coerceAtMost(1f)
-                                                downArmState = DownArm.IDLE
-                                            }
-                                        }
-                                        HapticFeedback.heavy(context)
-                                        Snapshot.withMutableSnapshot {
-                                            offsetX = 0f
-                                            offsetY = 0f
-                                            depthProgress = 0f
-                                            trashFlyProgress = 0f
-                                            trashLaunchMode = TrashLaunchMode.UP_FLICK
-                                            downPullState = 0f
-                                            downArmState = DownArm.IDLE
-                                            activeDragAxis = DemoDragAxis.NONE
-                                            virtualCursor += 1
-                                            demoTrashCount += 1
-                                            isCommitting = false
-                                        }
-                                        if (isDownCommit) onDoneDown() else onDoneUp()
-                                        launch {
-                                            trashBounce.snapTo(1.24f)
-                                            trashBounce.animateTo(1f, spring(dampingRatio = 0.52f, stiffness = 480f))
-                                        }
-                                        launch {
-                                            animate(lidProgress, 0f, animationSpec = spring(dampingRatio = 0.56f, stiffness = 420f)) { v, _ ->
-                                                lidProgress = v
-                                            }
-                                        }
-                                    }
-                                }
-
-                                isRight -> {
-                                    isCommitting = true
-                                    HapticFeedback.click(context)
-                                    activeMotionJob = scope.launch {
-                                        animate(
-                                            initialValue = dx,
-                                            targetValue = absPullDist,
-                                            animationSpec = tween(220, easing = CubicBezierEasing(0.18f, 0.92f, 0.28f, 1f))
-                                        ) { v, _ ->
-                                            Snapshot.withMutableSnapshot {
-                                                offsetX = v
-                                                offsetY = dy * ((absPullDist - v) / (absPullDist - dx).coerceAtLeast(1f)).coerceIn(0f, 1f)
-                                                depthProgress = 0f
-                                                lidProgress = 0f
-                                                downPullState = 0f
-                                                downArmState = DownArm.IDLE
-                                            }
-                                        }
-                                        Snapshot.withMutableSnapshot {
-                                            offsetX = 0f
-                                            offsetY = 0f
-                                            depthProgress = 0f
-                                            lidProgress = 0f
-                                            downPullState = 0f
-                                            downArmState = DownArm.IDLE
-                                            activeDragAxis = DemoDragAxis.NONE
-                                            virtualCursor -= 1
-                                            isCommitting = false
-                                        }
-                                        onDoneRight()
-                                    }
-                                }
-
-                                else -> {
-                                    activeMotionJob = scope.launch {
-                                        Snapshot.withMutableSnapshot { downArmState = DownArm.IDLE }
-                                        animate(1f, 0f, animationSpec = spring(dampingRatio = 0.78f, stiffness = 460f)) { rem, _ ->
-                                            Snapshot.withMutableSnapshot {
-                                                offsetX = dx * rem
-                                                offsetY = dy * rem
-                                                depthProgress = startDepth * rem
-                                                lidProgress = startLid * rem
-                                                downPullState = startDownPull * rem
-                                            }
-                                        }
-                                        activeDragAxis = DemoDragAxis.NONE
-                                    }
-                                }
-                            }
-                        }
-                    },
+                modifier = Modifier.size(width = 224.dp, height = 274.dp),
                 contentAlignment = Alignment.Center
             ) {
                 // 单一循环 + key(card.serial) + Snapshot 内原子 delta = serial - virtualCursor：
@@ -564,26 +554,6 @@ internal fun OnboardingPlayground(
                         .fillMaxSize()
                         .zIndex(10f)
                 )
-            }
-
-            if (downArmState == DownArm.ARMED || coachState.cardArmed) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 6.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFFEA4335))
-                        .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
-                        .padding(horizontal = 12.dp, vertical = 5.dp)
-                ) {
-                    Text(
-                        text = "松手移入回收站",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                        maxLines = 1
-                    )
-                }
             }
         }
 
