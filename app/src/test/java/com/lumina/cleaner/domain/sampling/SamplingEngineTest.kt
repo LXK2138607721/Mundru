@@ -1,7 +1,7 @@
 package com.lumina.cleaner.domain.sampling
 
 import android.net.Uri
-import com.lumina.cleaner.core.model.MonthBucket
+import com.lumina.cleaner.core.model.QuarterBucket
 import com.lumina.cleaner.core.model.PhotoItem
 import com.lumina.cleaner.core.model.PhotoReviewState
 import com.lumina.cleaner.core.model.SamplingMode
@@ -52,13 +52,13 @@ class SamplingEngineTest {
             assertTrue(engine.getStratifiedRandomBatch(photos, size, emptyMap()).isEmpty())
             assertTrue(engine.getTimeCapsuleBatch(photos, size).isEmpty())
             assertTrue(engine.getAlbumCleanupBatch(photos, size, "Camera").isEmpty())
-            assertTrue(engine.getMonthCleanupBatch(photos, size, null).isEmpty())
+            assertTrue(engine.getQuarterCleanupBatch(photos, size, null).isEmpty())
             assertTrue(engine.getLargePhotoCleanupBatch(photos, size).isEmpty())
         }
         assertEquals(2, engine.getStratifiedRandomBatch(photos, 15, emptyMap()).size)
         assertEquals(2, engine.getTimeCapsuleBatch(photos, 15).size)
         assertEquals(2, engine.getAlbumCleanupBatch(photos, 15, "Camera").size)
-        assertEquals(2, engine.getMonthCleanupBatch(photos, 15, null).size)
+        assertEquals(2, engine.getQuarterCleanupBatch(photos, 15, null).size)
         assertEquals(2, engine.getLargePhotoCleanupBatch(photos, 15).size)
     }
 
@@ -90,16 +90,16 @@ class SamplingEngineTest {
         assertEquals(listOf(2L, 1L), engine.getAlbumCleanupBatch(photos, 15, "Camera", reviews(mapOf(4L to now))).map { it.id })
     }
 
-    @Test fun `month interval includes start but excludes next month midnight`() {
-        val start = time("2025-11-01")
-        val end = time("2025-12-01")
-        val bucket = MonthBucket(2025, 11, "2025年11月", 2, start, end)
-        val photos = listOf(photo(1, start - 1), photo(2, start), photo(3, end - 1), photo(4, end))
-        assertEquals(listOf(3L, 2L), engine.getMonthCleanupBatch(photos, 15, bucket).map { it.id })
-        assertEquals(listOf(2L), engine.getMonthCleanupBatch(photos, 15, bucket, reviews(mapOf(3L to now))).map { it.id })
+    @Test fun `quarter interval includes start but excludes next quarter midnight`() {
+        val zone = ZoneId.systemDefault()
+        val range = quarterRange(2025, 4, zone)
+        val bucket = QuarterBucket(2025, 4, formatQuarterDisplayName(2025, 4), 2, range.startMillis, range.endMillis)
+        val photos = listOf(photo(1, range.startMillis - 1), photo(2, range.startMillis), photo(3, range.endMillis - 1), photo(4, range.endMillis))
+        assertEquals(listOf(3L, 2L), engine.getQuarterCleanupBatch(photos, 15, bucket).map { it.id })
+        assertEquals(listOf(2L), engine.getQuarterCleanupBatch(photos, 15, bucket, reviews(mapOf(3L to now))).map { it.id })
     }
 
-    @Test fun `large photo mode ranks bytes not dimensions across all albums and months`() {
+    @Test fun `large photo mode ranks bytes not dimensions across all albums and quarters`() {
         val photos = listOf(
             photo(5).copy(size = 0),
             photo(4).copy(size = 64, width = 10_000, height = 10_000),
@@ -110,7 +110,7 @@ class SamplingEngineTest {
         )
         val batch = runBlocking {
             engine.generateBatch(SamplingMode.LARGE_PHOTO_CLEANUP, photos, 5,
-                targetAlbumBucket = "Camera", targetMonthBucket = MonthBucket(2026, 1, "2026年1月", 1, now, now + day))
+                targetAlbumBucket = "Camera", targetQuarterBucket = QuarterBucket(2026, 1, "2026 年第 1 季度（1–3 月）", 1, now, now + day))
         }
         assertEquals(listOf(1L, 2L, 3L, 4L), batch.map { it.id })
     }
@@ -151,13 +151,13 @@ class SamplingEngineTest {
         assertEquals(listOf(3L, 2L), engine.getTimeCapsuleBatch(photos, 15).map { it.id })
     }
 
-    @Test fun `month buckets use real calendar boundaries including leap February`() {
-        val photos = listOf(photo(1, time("2024-02-29")), photo(2, time("2024-03-01")), photo(3, time("2024-02-01")))
-        val buckets = engine.extractMonthBuckets(photos)
-        assertEquals(listOf(3, 2), buckets.map { it.month })
+    @Test fun `quarter buckets use real calendar boundaries including leap February`() {
+        val photos = listOf(photo(1, time("2024-02-29")), photo(2, time("2024-04-01")), photo(3, time("2024-01-15")))
+        val buckets = engine.extractQuarterBuckets(photos)
+        assertEquals(listOf(2, 1), buckets.map { it.quarter })
         assertEquals(2, buckets[1].count)
-        assertEquals(time("2024-02-01"), buckets[1].startMillis)
-        assertEquals(time("2024-03-01"), buckets[1].endMillis)
+        assertEquals(time("2024-01-01"), buckets[1].startMillis)
+        assertEquals(time("2024-04-01"), buckets[1].endMillis)
     }
 
     @Test fun `adaptive tiered cooldown stretches by viewCount 24h 7d 30d 90d`() {
@@ -255,14 +255,14 @@ class SamplingEngineTest {
         }
     }
 
-    @Test fun unknownDatesDoNotCreateAnEpochMonth() {
-        val months = engine.extractMonthBuckets(
+    @Test fun unknownDatesDoNotCreateAnEpochQuarter() {
+        val quarters = engine.extractQuarterBuckets(
             listOf(photo(1L, taken = 0L, modified = 0L), photo(2L, taken = 0L, modified = now))
         )
-        assertEquals(1, months.size)
-        assertEquals(2026, months.single().year)
-        assertEquals(1, months.single().month)
-        assertEquals(1, months.single().count)
+        assertEquals(1, quarters.size)
+        assertEquals(2026, quarters.single().year)
+        assertEquals(1, quarters.single().quarter)
+        assertEquals(1, quarters.single().count)
     }
 
     @Test fun unreviewedPhotosWinOverReviewedAnniversaryPhotos() {

@@ -4,9 +4,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
-import com.lumina.cleaner.core.model.MonthBucket
+import com.lumina.cleaner.core.model.QuarterBucket
 import com.lumina.cleaner.core.model.SamplingMode
 import com.lumina.cleaner.ui.deck.DeckSessionState
+import java.time.ZoneId
 import java.util.concurrent.ConcurrentHashMap
 
 enum class ActiveScreen {
@@ -19,7 +20,8 @@ internal class DeckSessionViewModel : ViewModel() {
     var session by mutableStateOf(DeckSessionState())
     var mode by mutableStateOf(SamplingMode.RANDOM_WALK)
     var album by mutableStateOf<String?>(null)
-    var month by mutableStateOf<MonthBucket?>(null)
+    var quarter by mutableStateOf<QuarterBucket?>(null)
+    var quarterZoneId by mutableStateOf(ZoneId.systemDefault().id)
     var screen by mutableStateOf(ActiveScreen.MAIN)
     val failedHashVersions = ConcurrentHashMap<Long, Long>()
 }

@@ -35,6 +35,7 @@ class ColdStartPrefetcherTest {
         val prefetcher = ColdStartPrefetcher(this, AtomicInteger())
         val claims = listOf(
             suspend { prefetcher.consumeIfCompatible(SamplingMode.TIME_CAPSULE, 15, 1080, 0) },
+            suspend { prefetcher.consumeIfCompatible(SamplingMode.QUARTER_CLEANUP, 15, 1080, 0) },
             suspend { prefetcher.consumeIfCompatible(mode, 30, 1080, 0) },
             suspend { prefetcher.consumeIfCompatible(mode, 15, 720, 0) },
             suspend { prefetcher.consumeIfCompatible(mode, 15, 1080, 1) }

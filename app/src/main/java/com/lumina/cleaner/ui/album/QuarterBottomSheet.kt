@@ -35,26 +35,28 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.lumina.cleaner.core.model.MonthBucket
+import com.lumina.cleaner.core.model.QuarterBucket
 import com.lumina.cleaner.core.util.HapticFeedback
 import com.lumina.cleaner.ui.glass.MundruBottomSheet
 
-private val MonthRowShape = RoundedCornerShape(16.dp)
-private val MonthIconShape = RoundedCornerShape(11.dp)
+private val QuarterRowShape = RoundedCornerShape(16.dp)
+private val QuarterIconShape = RoundedCornerShape(11.dp)
 
 /**
- * Mundru 月份专清选择抽屉 (MonthBottomSheet)
+ * Mundru 季度专清选择抽屉 (QuarterBottomSheet)
  * - 基于零窗口 IPC 的 120fps 页内 MundruBottomSheet；
- * - 选中月份先平滑收拢抽屉，再无缝衔接主舞台漩涡换批。
+ * - 选中季度先平滑收拢抽屉，再无缝衔接主舞台漩涡换批。
  */
 @Composable
-fun MonthBottomSheet(
-    months: List<MonthBucket>,
-    selectedMonth: MonthBucket? = null,
-    onSelectMonth: (MonthBucket) -> Unit,
+fun QuarterBottomSheet(
+    quarters: List<QuarterBucket>,
+    selectedQuarter: QuarterBucket? = null,
+    onSelectQuarter: (QuarterBucket) -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -97,13 +99,13 @@ fun MonthBottomSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "选择月份",
+                    text = "选择季度",
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = "${months.size} 个月份",
+                    text = "${quarters.size} 个季度",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -112,7 +114,7 @@ fun MonthBottomSheet(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            if (months.isEmpty()) {
+            if (quarters.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -120,7 +122,7 @@ fun MonthBottomSheet(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "暂无可选月份",
+                        text = "暂无可选季度",
                         fontSize = 14.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -133,30 +135,40 @@ fun MonthBottomSheet(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     contentPadding = PaddingValues(bottom = 4.dp)
                 ) {
-                    items(months, key = { it.year * 100 + it.month }) { monthBucket ->
-                        val isSelected = selectedMonth != null &&
-                            selectedMonth.year == monthBucket.year &&
-                            selectedMonth.month == monthBucket.month
+                    items(quarters, key = { it.year * 10 + it.quarter }) { quarterBucket ->
+                        val isSelected = selectedQuarter != null &&
+                            selectedQuarter.year == quarterBucket.year &&
+                            selectedQuarter.quarter == quarterBucket.quarter
+                        val rowDescription = buildString {
+                            append(quarterBucket.displayName)
+                            append("，共 ")
+                            append(quarterBucket.count)
+                            append(" 张照片")
+                            if (isSelected) append("，当前已选择")
+                        }
 
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(MonthRowShape)
+                                .clip(QuarterRowShape)
                                 .background(if (isSelected) rowSelectedBg else rowBaseBg)
                                 .border(
                                     width = if (isSelected) 0.85.dp else 0.6.dp,
                                     brush = if (isSelected) selectedRowBorderBrush else rowBorderBrush,
-                                    shape = MonthRowShape
+                                    shape = QuarterRowShape
                                 )
+                                .semantics(mergeDescendants = true) {
+                                    contentDescription = rowDescription
+                                }
                                 .clickable {
                                     HapticFeedback.click(context)
-                                    dismissSmoothly { onSelectMonth(monthBucket) }
+                                    dismissSmoothly { onSelectQuarter(quarterBucket) }
                                 }
                                 .padding(horizontal = 13.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Surface(
-                                shape = MonthIconShape,
+                                shape = QuarterIconShape,
                                 color = if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.05f),
                                 modifier = Modifier.size(40.dp)
                             ) {
@@ -174,14 +186,14 @@ fun MonthBottomSheet(
 
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = monthBucket.displayName,
+                                    text = quarterBucket.displayName,
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Spacer(modifier = Modifier.height(1.dp))
                                 Text(
-                                    text = "${monthBucket.count} 张照片",
+                                    text = "${quarterBucket.count} 张照片",
                                     fontSize = 12.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -191,7 +203,7 @@ fun MonthBottomSheet(
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Icon(
                                     imageVector = Icons.Rounded.Check,
-                                    contentDescription = "已选择",
+                                    contentDescription = null,
                                     tint = MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.size(18.dp)
                                 )

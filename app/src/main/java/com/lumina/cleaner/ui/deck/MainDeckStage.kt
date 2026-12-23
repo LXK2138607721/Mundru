@@ -61,7 +61,7 @@ import coil.request.ImageRequest
 import com.lumina.cleaner.ActiveScreen
 import com.lumina.cleaner.BuildConfig
 import com.lumina.cleaner.core.database.LocalTrashEntity
-import com.lumina.cleaner.core.model.MonthBucket
+import com.lumina.cleaner.core.model.QuarterBucket
 import com.lumina.cleaner.core.model.PhotoItem
 import com.lumina.cleaner.core.model.SamplingMode
 import com.lumina.cleaner.core.util.HapticFeedback
@@ -71,7 +71,7 @@ import com.lumina.cleaner.core.util.profileImageSource
 import com.lumina.cleaner.domain.album.AlbumInfo
 import com.lumina.cleaner.domain.album.ColdStartDeckLoad
 import com.lumina.cleaner.ui.album.AlbumBottomSheet
-import com.lumina.cleaner.ui.album.MonthBottomSheet
+import com.lumina.cleaner.ui.album.QuarterBottomSheet
 import com.lumina.cleaner.ui.glass.LiquidVortexState
 import com.lumina.cleaner.ui.glass.liquidBackdropSource
 import com.lumina.cleaner.ui.glass.liquidStaticTopBackdropSource
@@ -83,7 +83,7 @@ import kotlinx.coroutines.delay
 
 /**
  * 常驻底层主舞台：包含顶部相片氛围流光、液态玻璃采样源、AGSL 液态漩涡容器、
- * `CardStack`、模式选择浮层、悬浮玻璃操作栏，以及图集/月份/清空回收站确认抽屉。
+ * `CardStack`、模式选择浮层、悬浮玻璃操作栏，以及图集/季度/清空回收站确认抽屉。
  *
  * 严格遵循铁律 3、4、5：
  * - [trashPullState]、[trashThresholdState]、[trashTargetRef]、[lastAmbientSwitchMsRef]、[vortexState] 均保持延迟/引用访问；
@@ -104,12 +104,12 @@ internal fun MainDeckStage(
     isBatchInCooldown: Boolean,
     deckImageWidthPx: Int,
     selectedAlbumBucket: String?,
-    selectedMonthBucket: MonthBucket?,
+    selectedQuarterBucket: QuarterBucket?,
     showModeSelector: Boolean,
     showAlbumSheet: Boolean,
     availableAlbums: List<AlbumInfo>,
-    showMonthSheet: Boolean,
-    availableMonths: List<MonthBucket>,
+    showQuarterSheet: Boolean,
+    availableQuarters: List<QuarterBucket>,
     showBatchEmptySheet: Boolean,
     trashItems: List<LocalTrashEntity>,
     trashTotalBytes: Long,
@@ -136,8 +136,9 @@ internal fun MainDeckStage(
     onSelectMode: (SamplingMode) -> Unit,
     onSelectAlbum: (String?) -> Unit,
     onDismissAlbumSheet: () -> Unit,
-    onSelectMonth: (MonthBucket?) -> Unit,
-    onDismissMonthSheet: () -> Unit,
+    onSelectQuarter: (QuarterBucket?) -> Unit,
+    onDismissQuarterSheet: () -> Unit,
+    onReselectQuarter: (() -> Unit)? = null,
     onOpenSettings: () -> Unit,
     onOpenRecycleBin: () -> Unit,
     onMarkDeckInteraction: () -> Unit,
@@ -217,7 +218,7 @@ internal fun MainDeckStage(
             }
         }
         // Only the single, centered progress pill can use a narrower blur source.
-        val centeredProgress = selectedAlbumBucket == null && selectedMonthBucket == null &&
+        val centeredProgress = selectedAlbumBucket == null && selectedQuarterBucket == null &&
             sessionState.initialBatchCount in 1..99 && LocalDensity.current.fontScale <= 1.2f
         val mainGlassCacheKey = remember(
             centeredProgress,
@@ -407,7 +408,14 @@ internal fun MainDeckStage(
                                     },
                                     onRescan = {
                                         onReloadBatch(currentMode, true, true)
-                                    }
+                                    },
+                                    secondaryActionText = if (currentMode == SamplingMode.QUARTER_CLEANUP) "重新选择季度" else null,
+                                    onSecondaryAction = if (currentMode == SamplingMode.QUARTER_CLEANUP) {
+                                        {
+                                            HapticFeedback.click(context)
+                                            onReselectQuarter?.invoke()
+                                        }
+                                    } else null
                                 )
                             } else key(coldStartRecoveryEpoch) {
                                 CardStack(
@@ -493,7 +501,7 @@ internal fun MainDeckStage(
         DeckProgressAndFilterPills(
             isLoading = isLoading,
             selectedAlbumBucket = selectedAlbumBucket,
-            selectedMonthBucket = selectedMonthBucket,
+            selectedQuarterBucket = selectedQuarterBucket,
             sessionState = sessionState,
             backdropState = backdropState,
             isDarkTheme = isDarkTheme,
@@ -543,13 +551,13 @@ internal fun MainDeckStage(
             )
         }
 
-        // 月份专清选择弹层
-        if (showMonthSheet) {
-            MonthBottomSheet(
-                months = availableMonths,
-                selectedMonth = selectedMonthBucket,
-                onSelectMonth = onSelectMonth,
-                onDismiss = onDismissMonthSheet
+        // 季度专清选择弹层
+        if (showQuarterSheet) {
+            QuarterBottomSheet(
+                quarters = availableQuarters,
+                selectedQuarter = selectedQuarterBucket,
+                onSelectQuarter = onSelectQuarter,
+                onDismiss = onDismissQuarterSheet
             )
         }
 

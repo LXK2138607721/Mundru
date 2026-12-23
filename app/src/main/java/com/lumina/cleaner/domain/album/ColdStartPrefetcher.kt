@@ -3,7 +3,7 @@ package com.lumina.cleaner.domain.album
 import android.content.Context
 import com.lumina.cleaner.core.database.ColdStartPhotoRow
 import com.lumina.cleaner.core.database.PhotoDao
-import com.lumina.cleaner.core.model.MonthBucket
+import com.lumina.cleaner.core.model.QuarterBucket
 import com.lumina.cleaner.core.model.PhotoItem
 import com.lumina.cleaner.core.model.SamplingMode
 import com.lumina.cleaner.domain.sampling.SamplingEngine
@@ -109,7 +109,7 @@ internal suspend fun loadCachedColdStartBatch(
     mode: SamplingMode,
     batchSize: Int,
     albumBucket: String? = null,
-    monthBucket: MonthBucket? = null,
+    quarterBucket: QuarterBucket? = null,
     revision: Int = 0
 ): CachedColdStartBatch? {
     val rows = withContext(Dispatchers.IO) { dao.getColdStartPhotos() }
@@ -130,7 +130,7 @@ internal suspend fun loadCachedColdStartBatch(
             batchSize = (batchSize + 15).coerceAtMost(rows.size),
             reviewStates = reviews,
             targetAlbumBucket = albumBucket,
-            targetMonthBucket = monthBucket,
+            targetQuarterBucket = quarterBucket,
             dHashMap = hashes
         )
     }

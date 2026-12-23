@@ -30,7 +30,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.lumina.cleaner.core.model.MonthBucket
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
+import com.lumina.cleaner.core.model.QuarterBucket
 import com.lumina.cleaner.core.model.SamplingMode
 import com.lumina.cleaner.core.util.HapticFeedback
 import com.lumina.cleaner.ui.glass.LiquidBackdropState
@@ -46,7 +50,7 @@ import kotlinx.coroutines.launch
 internal fun DeckProgressAndFilterPills(
     isLoading: Boolean,
     selectedAlbumBucket: String?,
-    selectedMonthBucket: MonthBucket?,
+    selectedQuarterBucket: QuarterBucket?,
     sessionState: DeckSessionState,
     backdropState: LiquidBackdropState,
     isDarkTheme: Boolean,
@@ -55,7 +59,7 @@ internal fun DeckProgressAndFilterPills(
     modifier: Modifier = Modifier
 ) {
     AnimatedVisibility(
-        visible = !isLoading && (selectedAlbumBucket != null || selectedMonthBucket != null || (sessionState.initialBatchCount > 0 && !sessionState.isBatchComplete)),
+        visible = !isLoading && (selectedAlbumBucket != null || selectedQuarterBucket != null || (sessionState.initialBatchCount > 0 && !sessionState.isBatchComplete)),
         enter = fadeIn(animationSpec = tween(180)),
         exit = fadeOut(animationSpec = tween(160)),
         modifier = modifier
@@ -68,7 +72,9 @@ internal fun DeckProgressAndFilterPills(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth()
         ) {
-            if (selectedAlbumBucket != null || selectedMonthBucket != null) {
+            if (selectedAlbumBucket != null || selectedQuarterBucket != null) {
+                val quarterLabel = selectedQuarterBucket?.compactLabel
+                val quarterDesc = selectedQuarterBucket?.let { "季度筛选，${it.displayName}" }
                 LiquidGlassSurface(
                     backdrop = backdropState,
                     isDark = isDarkTheme,
@@ -84,11 +90,20 @@ internal fun DeckProgressAndFilterPills(
                 ) {
                     Text(
                         text = selectedAlbumBucket?.let { "图集: $it" }
-                            ?: "月份: ${selectedMonthBucket?.displayName}",
+                            ?: quarterLabel.orEmpty(),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        modifier = Modifier
+                            .widthIn(max = 180.dp)
+                            .then(
+                                if (quarterDesc != null && selectedAlbumBucket == null) {
+                                    Modifier.semantics { contentDescription = quarterDesc }
+                                } else Modifier
+                            )
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
                     )
                 }
             }

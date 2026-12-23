@@ -1,6 +1,6 @@
 package com.lumina.cleaner.domain.sampling
 
-import com.lumina.cleaner.core.model.MonthBucket
+import com.lumina.cleaner.core.model.QuarterBucket
 import com.lumina.cleaner.core.model.PhotoItem
 import com.lumina.cleaner.core.model.PhotoReviewState
 import com.lumina.cleaner.core.model.SamplingMode
@@ -71,7 +71,7 @@ class SamplingEngine(
         batchSize: Int,
         reviewStates: Map<Long, PhotoReviewState> = emptyMap(),
         targetAlbumBucket: String? = null,
-        targetMonthBucket: MonthBucket? = null,
+        targetQuarterBucket: QuarterBucket? = null,
         dHashMap: Map<Long, Long> = emptyMap()
     ): List<PhotoItem> = withContext(Dispatchers.Default) {
         when (mode) {
@@ -84,9 +84,12 @@ class SamplingEngine(
             SamplingMode.ALBUM_CLEANUP -> getAlbumCleanupBatch(
                 allPhotos, batchSize, targetAlbumBucket, reviewStates
             )
-            SamplingMode.MONTH_CLEANUP -> getMonthCleanupBatch(
-                allPhotos, batchSize, targetMonthBucket, reviewStates
-            )
+            SamplingMode.QUARTER_CLEANUP -> {
+                val target = targetQuarterBucket ?: return@withContext emptyList()
+                getQuarterCleanupBatch(
+                    allPhotos, batchSize, target, reviewStates
+                )
+            }
             SamplingMode.LARGE_PHOTO_CLEANUP -> getLargePhotoCleanupBatch(
                 allPhotos, batchSize, reviewStates
             )
@@ -461,27 +464,27 @@ class SamplingEngine(
     }
 
     /**
-     * 4. 月份专清：定向清理指定月份区间，接入阶梯冷却防重
+     * 4. 季度专清：定向清理指定自然季度半开区间 `[startMillis, endMillis)`，接入阶梯冷却防重。
+     * 注：内部帮助函数保留 `targetQuarterBucket == null` 的兼容语义；生产入口 [generateBatch] 拒绝空目标。
      */
-    fun getMonthCleanupBatch(
+    fun getQuarterCleanupBatch(
         allPhotos: List<PhotoItem>,
         batchSize: Int,
-        targetMonthBucket: MonthBucket?,
+        targetQuarterBucket: QuarterBucket?,
         reviewStates: Map<Long, PhotoReviewState> = emptyMap()
     ): List<PhotoItem> {
         if (batchSize <= 0) return emptyList()
-        val filtered = if (targetMonthBucket != null) {
-            allPhotos.filter {
-                val time = it.effectiveTime()
-                time in targetMonthBucket.startMillis until targetMonthBucket.endMillis
-            }
+        val filtered = if (targetQuarterBucket != null) {
+            allPhotos.filter { targetQuarterBucket.containsTime(it.effectiveTimestampMillis()) }
         } else {
             allPhotos
         }
         if (filtered.isEmpty()) return emptyList()
 
         val cooled = filterWithCooldown(filtered, reviewStates)
-        return cooled.sortedByDescending { it.effectiveTime() }.take(batchSize)
+        return cooled.sortedWith(
+            compareByDescending<PhotoItem> { it.effectiveTimestampMillis() }.thenBy { it.id }
+        ).take(batchSize)
     }
 
     /**
@@ -517,41 +520,12 @@ class SamplingEngine(
     }
 
     /**
-     * 提取相册内所有可用的历史月份归档列表（整型键零字符串分配，3000+ 照片 < 0.5ms）
+     * 提取相册内所有可用的历史自然季度归档列表（按指定时区一次性解析并倒序排列，不含空季度）。
      */
-    fun extractMonthBuckets(allPhotos: List<PhotoItem>): List<MonthBucket> {
-        if (allPhotos.isEmpty()) return emptyList()
-        val calendar = Calendar.getInstance()
-        val counts = HashMap<Int, Int>(48)
-
-        for (photo in allPhotos) {
-            val time = photo.effectiveTime()
-            if (time <= 0L) continue
-            calendar.timeInMillis = time
-            val key = calendar.get(Calendar.YEAR) * 100 + (calendar.get(Calendar.MONTH) + 1)
-            counts[key] = (counts[key] ?: 0) + 1
-        }
-
-        val cal = Calendar.getInstance()
-        return counts.entries.map { (key, count) ->
-            val year = key / 100
-            val month = key % 100
-            cal.clear()
-            cal.set(year, month - 1, 1, 0, 0, 0)
-            val startMillis = cal.timeInMillis
-            cal.add(Calendar.MONTH, 1)
-            val endMillis = cal.timeInMillis
-
-            MonthBucket(
-                year = year,
-                month = month,
-                displayName = "${year}年${month}月",
-                count = count,
-                startMillis = startMillis,
-                endMillis = endMillis
-            )
-        }.sortedByDescending { it.startMillis }
-    }
+    fun extractQuarterBuckets(
+        allPhotos: List<PhotoItem>,
+        zone: ZoneId = ZoneId.systemDefault()
+    ): List<QuarterBucket> = com.lumina.cleaner.domain.sampling.extractQuarterBuckets(allPhotos, zone)
 
     private fun PhotoItem.effectiveTime(): Long =
         dateTaken.takeIf { it > 0L } ?: dateModified

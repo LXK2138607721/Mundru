@@ -192,7 +192,9 @@ internal fun DeckEmptyStatusCard(
     isDark: Boolean,
     onSwitchMode: () -> Unit,
     onRescan: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    secondaryActionText: String? = null,
+    onSecondaryAction: (() -> Unit)? = null
 ) {
     val neutralInk = MaterialTheme.colorScheme.onSurface
 
@@ -252,10 +254,30 @@ internal fun DeckEmptyStatusCard(
                         modifier = Modifier.weight(1f)
                     )
                     SettingsGlassButton(
-                        text = "切换模式",
+                        text = secondaryActionText ?: "切换模式",
                         isPrimary = true,
                         isDark = isDark,
-                        onClick = onSwitchMode,
+                        onClick = onSecondaryAction ?: onSwitchMode,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            } else if (secondaryActionText != null && onSecondaryAction != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    SettingsGlassButton(
+                        text = "重新扫描",
+                        isPrimary = false,
+                        isDark = isDark,
+                        onClick = onRescan,
+                        modifier = Modifier.weight(1f)
+                    )
+                    SettingsGlassButton(
+                        text = secondaryActionText,
+                        isPrimary = true,
+                        isDark = isDark,
+                        onClick = onSecondaryAction,
                         modifier = Modifier.weight(1f)
                     )
                 }

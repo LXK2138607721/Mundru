@@ -11,7 +11,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -38,7 +41,9 @@ import com.lumina.cleaner.core.database.MundruDatabase
 import com.lumina.cleaner.core.database.PhotoWriteQueue
 import com.lumina.cleaner.core.database.ReviewWriteCoalescer
 import com.lumina.cleaner.core.database.toPhotoItem
-import com.lumina.cleaner.core.model.MonthBucket
+import com.lumina.cleaner.core.model.QuarterBucket
+import com.lumina.cleaner.domain.sampling.recomputeForZone
+import java.time.ZoneId
 import com.lumina.cleaner.core.model.PhotoItem
 import com.lumina.cleaner.core.model.SamplingMode
 import com.lumina.cleaner.core.util.HapticFeedback
@@ -154,7 +159,8 @@ internal fun MainScreenHost(
 
     // 专清模式目标
     var selectedAlbumBucket by deckSession::album
-    var selectedMonthBucket by deckSession::month
+    var selectedQuarterBucket by deckSession::quarter
+    var quarterZoneId by deckSession::quarterZoneId
 
     // 回收站与设置界面状态
     var activeScreen by deckSession::screen
@@ -177,10 +183,31 @@ internal fun MainScreenHost(
     val stableAmbientPhotoState = remember { mutableStateOf<PhotoItem?>(null) }
     val lastAmbientSwitchMsRef = remember { longArrayOf(0L) }
 
-    // 月份选择弹层状态（点击「月份专清」时在后台线程聚合，不在主界面组合期同步遍历全库）
-    var showMonthSheet by remember { mutableStateOf(false) }
+    // 季度选择弹层状态（点击「季度专清」时在后台线程聚合，不在主界面组合期同步遍历全库）
+    var showQuarterSheet by remember { mutableStateOf(false) }
     var showBatchEmptySheet by remember { mutableStateOf(false) }
-    var availableMonths by remember { mutableStateOf<List<MonthBucket>>(emptyList()) }
+    var availableQuarters by remember { mutableStateOf<List<QuarterBucket>>(emptyList()) }
+    val quarterSheetRequestRef = remember { intArrayOf(0) }
+    val latestTrashIds by rememberUpdatedState(trashPhotoIds)
+    val latestActiveScreen by rememberUpdatedState(activeScreen)
+
+    fun syncQuarterZoneIfNeeded() {
+        val nowZone = ZoneId.systemDefault()
+        if (quarterZoneId != nowZone.id) {
+            quarterZoneId = nowZone.id
+            selectedQuarterBucket = selectedQuarterBucket?.recomputeForZone(nowZone)
+        }
+    }
+
+    DisposableEffect(activity) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                syncQuarterZoneIfNeeded()
+            }
+        }
+        activity.lifecycle.addObserver(observer)
+        onDispose { activity.lifecycle.removeObserver(observer) }
+    }
 
     // 统计数据状态
     var totalReviewedCount by remember { mutableLongStateOf(0L) }
@@ -258,6 +285,59 @@ internal fun MainScreenHost(
         libraryRepository.persistPhotoAction(onFailure = onFailure, write = write)
     }
 
+    fun openQuarterSheet(delayBeforeShowMs: Long) {
+        syncQuarterZoneIfNeeded()
+        val requestId = ++quarterSheetRequestRef[0]
+        val capturedRevision = latestInventoryRevision
+        val capturedTrashIds = latestTrashIds.toSet()
+        val capturedZone = ZoneId.systemDefault()
+        val capturedSnapshot = currentLibrarySnapshot
+        pendingSheetJob = coroutineScope.launch {
+            val activePhotos = libraryRepository.loadActivePhotosForFilter(
+                cachedSnapshot = capturedSnapshot,
+                revision = capturedRevision,
+                revisionProvider = { latestInventoryRevision },
+                onFullScanSnapshot = { scanned ->
+                    librarySnapshot = scanned
+                    lastLibraryScanElapsedMs = SystemClock.elapsedRealtime()
+                    libraryReconciliationPending = false
+                }
+            ) ?: return@launch
+            if (quarterSheetRequestRef[0] != requestId ||
+                !latestHasPermission ||
+                latestInventoryRevision != capturedRevision ||
+                latestActiveScreen != ActiveScreen.MAIN ||
+                latestTrashIds.toSet() != capturedTrashIds
+            ) {
+                return@launch
+            }
+            val quarters = withContext(Dispatchers.Default) {
+                samplingEngine.extractQuarterBuckets(activePhotos, capturedZone)
+            }
+            if (quarterSheetRequestRef[0] != requestId ||
+                !latestHasPermission ||
+                latestInventoryRevision != capturedRevision ||
+                latestActiveScreen != ActiveScreen.MAIN ||
+                latestTrashIds.toSet() != capturedTrashIds
+            ) {
+                return@launch
+            }
+            if (delayBeforeShowMs > 0L) {
+                delay(delayBeforeShowMs)
+                if (quarterSheetRequestRef[0] != requestId ||
+                    !latestHasPermission ||
+                    latestInventoryRevision != capturedRevision ||
+                    latestActiveScreen != ActiveScreen.MAIN ||
+                    latestTrashIds.toSet() != capturedTrashIds
+                ) {
+                    return@launch
+                }
+            }
+            availableQuarters = quarters
+            showQuarterSheet = true
+        }
+    }
+
     LaunchedEffect(activeScreen) {
         if (activeScreen == ActiveScreen.SETTINGS) {
             reviewCoalescer.flushNow()
@@ -312,9 +392,10 @@ internal fun MainScreenHost(
         enrichmentController.cancelEnrichmentJobs()
         backgroundLibrarySyncJob?.cancel()
         coldStartDeckLoad?.reconciliationStarted = true
+        syncQuarterZoneIfNeeded()
         val batchSize = currentBatchSize
         val albumBucket = selectedAlbumBucket
-        val monthBucket = selectedMonthBucket
+        val quarterBucket = selectedQuarterBucket
 
         if (animate) {
             // 零转圈极速换批：旧舞台旋卷吸入期间并发完成 ~25ms 抽样与首图独占预解码
@@ -331,7 +412,7 @@ internal fun MainScreenHost(
                             mode = mode,
                             batchSize = batchSize,
                             albumBucket = albumBucket,
-                            monthBucket = monthBucket,
+                            quarterBucket = quarterBucket,
                             forceBlockingScan = false,
                             isVortexTransition = true,
                             deckImageWidthPx = deckImageWidthPx,
@@ -397,7 +478,7 @@ internal fun MainScreenHost(
                     mode = mode,
                     batchSize = batchSize,
                     albumBucket = albumBucket,
-                    monthBucket = monthBucket,
+                    quarterBucket = quarterBucket,
                     forceBlockingScan = refreshLibrary || cached == null,
                     isVortexTransition = false,
                     deckImageWidthPx = deckImageWidthPx,
@@ -561,12 +642,12 @@ internal fun MainScreenHost(
                 isBatchInCooldown = isBatchInCooldown,
                 deckImageWidthPx = deckImageWidthPx,
                 selectedAlbumBucket = selectedAlbumBucket,
-                selectedMonthBucket = selectedMonthBucket,
+                selectedQuarterBucket = selectedQuarterBucket,
                 showModeSelector = showModeSelector,
                 showAlbumSheet = showAlbumSheet,
                 availableAlbums = availableAlbums,
-                showMonthSheet = showMonthSheet,
-                availableMonths = availableMonths,
+                showQuarterSheet = showQuarterSheet,
+                availableQuarters = availableQuarters,
                 showBatchEmptySheet = showBatchEmptySheet,
                 trashItems = trashItems,
                 trashTotalBytes = trashTotalBytes,
@@ -637,6 +718,7 @@ internal fun MainScreenHost(
                 onSelectMode = { newMode ->
                     showModeSelector = false
                     pendingSheetJob?.cancel()
+                    quarterSheetRequestRef[0]++
                     when (newMode) {
                         SamplingMode.ALBUM_CLEANUP -> {
                             val libraryPhotos = allLibraryPhotos
@@ -650,21 +732,11 @@ internal fun MainScreenHost(
                                 showAlbumSheet = true
                             }
                         }
-                        SamplingMode.MONTH_CLEANUP -> {
-                            val libraryPhotos = allLibraryPhotos
-                            pendingSheetJob = coroutineScope.launch {
-                                val months = withContext(Dispatchers.Default) {
-                                    samplingEngine.extractMonthBuckets(libraryPhotos)
-                                }
-                                availableMonths = months
-                                delay(115L)
-                                showMonthSheet = true
-                            }
-                        }
+                        SamplingMode.QUARTER_CLEANUP -> openQuarterSheet(delayBeforeShowMs = 115L)
                         else -> {
                             currentMode = newMode
                             selectedAlbumBucket = null
-                            selectedMonthBucket = null
+                            selectedQuarterBucket = null
                             val isLibraryStale = SystemClock.elapsedRealtime() - lastLibraryScanElapsedMs > 60_000L
                             reloadBatch(
                                 newMode,
@@ -675,20 +747,30 @@ internal fun MainScreenHost(
                 },
                 onSelectAlbum = { albumName ->
                     showAlbumSheet = false
+                    quarterSheetRequestRef[0]++
                     currentMode = SamplingMode.ALBUM_CLEANUP
                     selectedAlbumBucket = albumName
-                    selectedMonthBucket = null
+                    selectedQuarterBucket = null
                     reloadBatch(SamplingMode.ALBUM_CLEANUP)
                 },
                 onDismissAlbumSheet = { showAlbumSheet = false },
-                onSelectMonth = { monthBucket ->
-                    showMonthSheet = false
-                    currentMode = SamplingMode.MONTH_CLEANUP
-                    selectedMonthBucket = monthBucket
+                onSelectQuarter = { quarterBucket ->
+                    showQuarterSheet = false
+                    quarterSheetRequestRef[0]++
+                    currentMode = SamplingMode.QUARTER_CLEANUP
+                    selectedQuarterBucket = quarterBucket
                     selectedAlbumBucket = null
-                    reloadBatch(SamplingMode.MONTH_CLEANUP)
+                    reloadBatch(SamplingMode.QUARTER_CLEANUP)
                 },
-                onDismissMonthSheet = { showMonthSheet = false },
+                onDismissQuarterSheet = {
+                    quarterSheetRequestRef[0]++
+                    showQuarterSheet = false
+                },
+                onReselectQuarter = {
+                    showModeSelector = false
+                    pendingSheetJob?.cancel()
+                    openQuarterSheet(delayBeforeShowMs = 0L)
+                },
                 onOpenSettings = {
                     showModeSelector = false
                     settingsVisibleIdsState = settingsVisibleIdsState.onEnterSettings()

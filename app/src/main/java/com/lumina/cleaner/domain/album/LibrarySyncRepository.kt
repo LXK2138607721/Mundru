@@ -13,7 +13,9 @@ import com.lumina.cleaner.core.database.MundruDatabase
 import com.lumina.cleaner.core.database.PhotoEntity
 import com.lumina.cleaner.core.database.PhotoWriteQueue
 import com.lumina.cleaner.core.database.ReviewWriteCoalescer
-import com.lumina.cleaner.core.model.MonthBucket
+import com.lumina.cleaner.core.model.QuarterBucket
+import com.lumina.cleaner.domain.sampling.containsTime
+import com.lumina.cleaner.domain.sampling.effectiveTimestampMillis
 import com.lumina.cleaner.core.model.PhotoItem
 import com.lumina.cleaner.core.model.SamplingMode
 import com.lumina.cleaner.core.model.resolveDisplayDimensions
@@ -225,11 +227,32 @@ internal class LibrarySyncRepository(
      *    首图就绪后立即暗房显影并后台静默同步对账；若首次安装缓存为空或幽灵过多不足满批则无缝回退全量扫描；
      * 2. 漩涡切批与切模式沿用零 MediaStore 阻塞路径，并发保障第 1..3 张可见卡驻留显存，杜绝黑卡到模糊的慢跳变。
      */
+    suspend fun loadActivePhotosForFilter(
+        cachedSnapshot: LibrarySnapshot?,
+        revision: Int,
+        revisionProvider: () -> Int,
+        onFullScanSnapshot: (LibrarySnapshot) -> Unit
+    ): List<PhotoItem>? {
+        val snapshot = cachedSnapshot ?: run {
+            val scanned = scanAndSyncLibrary(revision)
+            val currentPerm = permissionStateProvider()
+            if (currentPerm.hasPermission && revision == revisionProvider()) {
+                if (scanned != null) onFullScanSnapshot(scanned)
+                scanned
+            } else {
+                null
+            }
+        } ?: return null
+        if (snapshot.photos.isEmpty()) return emptyList()
+        val states = loadVisiblePhotoStates(snapshot.ids)
+        return snapshot.activePhotos(states)
+    }
+
     suspend fun computeNextBatchFast(
         mode: SamplingMode,
         batchSize: Int,
         albumBucket: String?,
-        monthBucket: MonthBucket?,
+        quarterBucket: QuarterBucket?,
         forceBlockingScan: Boolean,
         isVortexTransition: Boolean,
         deckImageWidthPx: Int,
@@ -248,12 +271,9 @@ internal class LibrarySyncRepository(
 
         fun hasModeCandidates(activePhotos: List<PhotoItem>): Boolean = when (mode) {
             SamplingMode.ALBUM_CLEANUP -> activePhotos.any { albumBucket == null || it.bucketName == albumBucket }
-            SamplingMode.MONTH_CLEANUP -> monthBucket?.let { mb ->
-                activePhotos.any {
-                    val t = if (it.dateTaken > 0) it.dateTaken else it.dateModified
-                    t in mb.startMillis until mb.endMillis
-                }
-            } ?: activePhotos.isNotEmpty()
+            SamplingMode.QUARTER_CLEANUP -> quarterBucket?.let { qb ->
+                activePhotos.any { qb.containsTime(it.effectiveTimestampMillis()) }
+            } ?: false
             SamplingMode.TIME_CAPSULE -> activePhotos.any {
                 val t = if (it.dateTaken > 0) it.dateTaken else it.dateModified
                 t > 0L && (System.currentTimeMillis() - t) >= 30L * 24 * 3600 * 1000L
@@ -369,7 +389,7 @@ internal class LibrarySyncRepository(
             reviewCoalescer.flushNow()
             photoWrites.awaitPendingWrites()
             loadCachedColdStartBatch(
-                context, photoDao, samplingEngine, mode, batchSize, albumBucket, monthBucket, revision
+                context, photoDao, samplingEngine, mode, batchSize, albumBucket, quarterBucket, revision
             )?.let { loaded ->
                 onFastStartSnapshot(loaded.snapshot)
                 return loaded.result
@@ -410,7 +430,7 @@ internal class LibrarySyncRepository(
                 batchSize = batchSize,
                 reviewStates = states,
                 targetAlbumBucket = albumBucket,
-                targetMonthBucket = monthBucket,
+                targetQuarterBucket = quarterBucket,
                 dHashMap = dHashMap
             ).map { states.getValue(it.id).applyDisplayMetadata(it) }
             BatchLoadResult(

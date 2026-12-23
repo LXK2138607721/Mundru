@@ -89,20 +89,23 @@ enum class SamplingMode(val title: String, iconFactory: () -> ImageVector, val d
     RANDOM_WALK("随机漫步", { Icons.Rounded.Casino }, "随机浏览全库"),
     TIME_CAPSULE("时光考古", { Icons.Rounded.History }, "重温往日旧照"),
     ALBUM_CLEANUP("图集专清", { Icons.Rounded.Folder }, "按相册清理"),
-    MONTH_CLEANUP("月份专清", { Icons.Rounded.CalendarMonth }, "按月份清理"),
+    QUARTER_CLEANUP("季度专清", { Icons.Rounded.CalendarMonth }, "按季度清理"),
     LARGE_PHOTO_CLEANUP("大图专清", { Icons.Rounded.Storage }, "优先清理大图");
 
     val icon: ImageVector by lazy(iconFactory)
 }
 
 /**
- * Mundru 月份归档时间分桶模型
+ * Mundru 季度归档时间分桶模型（严格半开区间 `[startMillis, endMillis)`）
  */
-data class MonthBucket(
+data class QuarterBucket(
     val year: Int,
-    val month: Int,
+    val quarter: Int,
     val displayName: String,
     val count: Int,
     val startMillis: Long,
     val endMillis: Long
-)
+) {
+    val compactLabel: String
+        get() = "$year Q$quarter"
+}
