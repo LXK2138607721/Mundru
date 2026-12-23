@@ -60,4 +60,33 @@ class DeckFrameRateControllerTest {
         controller.releaseHighRefreshRate(token)
         assertEquals(listOf(true, false), votes)
     }
+
+    @Test
+    fun disablingRequestsReleasesImmediatelyCancelsPendingResetAndRestoresActiveReasons() = runBlocking {
+        val votes = mutableListOf<Boolean>()
+        val controller = DeckFrameRateController(this, votes::add)
+        val tokenA = Any()
+        val tokenB = Any()
+        controller.acquireHighRefreshRate(tokenA)
+        controller.setRequestsEnabled(false)
+        assertEquals(listOf(true, false), votes)
+
+        // 禁用期间继续 acquire 只记账，不向系统申请高刷
+        controller.acquireHighRefreshRate(tokenB)
+        assertEquals(listOf(true, false), votes)
+
+        // 释放 tokenA 后仍有 tokenB；重新开启应立即恢复申请高刷
+        controller.releaseHighRefreshRate(tokenA)
+        controller.setRequestsEnabled(true)
+        assertEquals(listOf(true, false, true), votes)
+
+        // 延迟复位窗口内再次禁用，应立刻释放并取消旧复位任务，不重复回调 false
+        controller.releaseHighRefreshRate(tokenB)
+        controller.setRequestsEnabled(false)
+        delay(160)
+        assertEquals(listOf(true, false, true, false), votes)
+        controller.close()
+        controller.close()
+        assertEquals(listOf(true, false, true, false), votes)
+    }
 }

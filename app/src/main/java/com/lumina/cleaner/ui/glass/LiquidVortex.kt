@@ -124,9 +124,12 @@ class LiquidVortexState {
     internal var frameRate: DeckFrameRateController? = null
     val vortexProgress = Animatable(0f)
     val bloomProgress = Animatable(1f)
+    val simpleAlpha = Animatable(1f)
     var direction by mutableFloatStateOf(1f)
         private set
     var isActive by mutableStateOf(false)
+        private set
+    var isSimpleTransition by mutableStateOf(false)
         private set
     private var activeToken: Int = 0
     private var activeTrace: Int? = null
@@ -167,26 +170,56 @@ class LiquidVortexState {
     suspend fun runTransition(
         onStartHaptic: () -> Unit,
         onEmergeHaptic: () -> Unit,
+        simpleMode: Boolean = false,
         prepareNextBatch: suspend () -> (() -> Unit)
     ): Unit = MundruPerfTrace.asyncSection("Mundru:vortex-transition") {
         MundruPerfTrace.markMode()
         val myToken = ++activeToken
-        val interruptedMidFlight = isActive && vortexProgress.value > 0.02f
-        val compactProfileTiming = BuildConfig.PERFORMANCE_PROFILE && MundruPerfTrace.optimizedVortex
-        val inhaleMillis = if (compactProfileTiming) 150 else 195
-        val emergeMillis = if (compactProfileTiming) 220 else 285
+        val interruptedMidFlight = isActive && (vortexProgress.value > 0.02f || simpleAlpha.value < 0.98f)
         if (!isActive) activeTrace = MundruPerfTrace.beginAsync("Mundru:vortex-active")
         val refreshRate = frameRate
         val refreshToken = Any()
-        refreshRate?.acquireHighRefreshRate(refreshToken)
+        if (!simpleMode) {
+            refreshRate?.acquireHighRefreshRate(refreshToken)
+        }
+        isSimpleTransition = simpleMode
         isActive = true
         direction = 1f
         try {
             onStartHaptic()
             var commitNextBatch: (() -> Unit)? = null
+            if (simpleMode) {
+                if (!interruptedMidFlight) {
+                    vortexProgress.snapTo(0f)
+                    bloomProgress.snapTo(1f)
+                    simpleAlpha.snapTo(1f)
+                }
+                // 保留旧卡可见直至新批备好，再 80ms 淡出 → 透明原子提交 → 100ms 淡入
+                commitNextBatch = MundruPerfTrace.asyncSection("Mundru:vortex-prepare-batch") { prepareNextBatch() }
+                val fadeOutMs = (simpleAlpha.value.coerceIn(0f, 1f) * 80f).toInt().coerceIn(20, 80)
+                simpleAlpha.animateTo(
+                    targetValue = 0f,
+                    animationSpec = tween(durationMillis = fadeOutMs)
+                )
+                direction = -1f
+                vortexProgress.snapTo(0f)
+                bloomProgress.snapTo(1f)
+                MundruPerfTrace.section("Mundru:vortex-commit-batch") { commitNextBatch?.invoke() }
+                withFrameNanos { }
+                onEmergeHaptic()
+                simpleAlpha.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = 100)
+                )
+                return@asyncSection
+            }
+            val compactProfileTiming = BuildConfig.PERFORMANCE_PROFILE && MundruPerfTrace.optimizedVortex
+            val inhaleMillis = if (compactProfileTiming) 150 else 195
+            val emergeMillis = if (compactProfileTiming) 220 else 285
             if (!interruptedMidFlight) {
                 vortexProgress.snapTo(0f)
                 bloomProgress.snapTo(1f)
+                simpleAlpha.snapTo(1f)
                 // 冷静置唤醒错峰：先放行 1 帧空滤镜帧吸收 isActive 重组/布局并唤醒 LTPO 与 CPU/GPU 提频，避免首帧与全屏 AGSL + IO 正面相撞
                 withFrameNanos { }
             }
@@ -232,16 +265,20 @@ class LiquidVortexState {
                 }
             }
         } finally {
-            refreshRate?.releaseHighRefreshRate(refreshToken)
+            if (!simpleMode) {
+                refreshRate?.releaseHighRefreshRate(refreshToken)
+            }
             // 仅当未被更新一轮的漩涡接管时才复位，彻底杜绝连按取消瞬间的画面跳回与离屏重录抖动
             if (activeToken == myToken) {
                 isActive = false
+                isSimpleTransition = false
                 MundruPerfTrace.endAsync("Mundru:vortex-active", activeTrace)
                 activeTrace = null
                 withContext(NonCancellable) {
                     if (activeToken == myToken) {
                         vortexProgress.snapTo(0f)
                         bloomProgress.snapTo(1f)
+                        simpleAlpha.snapTo(1f)
                     }
                 }
             }
@@ -264,10 +301,23 @@ fun rememberLiquidVortexState(): LiquidVortexState {
 fun Modifier.liquidVortexEffect(
     state: LiquidVortexState
 ): Modifier = composed {
-    val perfTier = rememberDevicePerformanceTier()
-    val useAgslVortex = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-        perfTier != DevicePerformanceTier.LOW
-    val shader = if (useAgslVortex) {
+    val renderPolicy = LocalDeckRenderPolicy.current
+    val useSimple = renderPolicy.style == MotionStyle.SIMPLE || state.isSimpleTransition
+    if (useSimple) {
+        return@composed this.graphicsLayer {
+            scaleX = 1f
+            scaleY = 1f
+            rotationZ = 0f
+            renderEffect = null
+            alpha = if (state.isSimpleTransition) {
+                state.simpleAlpha.value.coerceIn(0f, 1f)
+            } else if (state.isActive) {
+                (1f - state.vortexProgress.value.coerceIn(0f, 1f)).coerceIn(0f, 1f)
+            } else 1f
+        }
+    }
+    val useAgslVortex = renderPolicy.allowVortexShader
+    val shader = if (useAgslVortex && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         remember { createVortexShader() }
     } else null
 

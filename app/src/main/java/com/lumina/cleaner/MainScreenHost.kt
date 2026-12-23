@@ -67,6 +67,8 @@ import com.lumina.cleaner.ui.deck.DeckSessionState
 import com.lumina.cleaner.ui.deck.MainDeckStage
 import com.lumina.cleaner.ui.deck.deckCardMemoryCacheKey
 import com.lumina.cleaner.ui.deck.deckCardTargetWidthPx
+import com.lumina.cleaner.ui.glass.LocalDeckRenderPolicy
+import com.lumina.cleaner.ui.glass.MotionStyle
 import com.lumina.cleaner.ui.glass.rememberLiquidVortexState
 import com.lumina.cleaner.ui.settings.RecycleBinSlideContainer
 import com.lumina.cleaner.ui.settings.SettingsSlideContainer
@@ -114,6 +116,8 @@ internal fun MainScreenHost(
     onBackgroundBlurEnabledChanged: (Boolean) -> Unit,
     currentThemeMode: AppThemeMode,
     onThemeModeChange: (AppThemeMode) -> Unit,
+    lowPowerMode: Boolean,
+    onLowPowerModeChange: (Boolean) -> Unit,
     onShowTutorial: () -> Unit,
     tutorialSlideProgress: () -> Float = { 0f }
 ) {
@@ -123,6 +127,8 @@ internal fun MainScreenHost(
     val photoDao = remember(database) { database.photoDao() }
     val deckImageWidthPx = deckCardTargetWidthPx(LocalConfiguration.current.screenWidthDp, LocalDensity.current.density)
 
+    val renderPolicy = LocalDeckRenderPolicy.current
+    val latestRenderPolicy by rememberUpdatedState(renderPolicy)
     val latestHasPermission by rememberUpdatedState(hasPermission)
     val latestIsPartialAccess by rememberUpdatedState(isPartialAccess)
     val latestCanManageMedia by rememberUpdatedState(canManageMedia)
@@ -407,6 +413,7 @@ internal fun MainScreenHost(
                 vortexState.runTransition(
                     onStartHaptic = { HapticFeedback.tick(activity) },
                     onEmergeHaptic = { HapticFeedback.click(activity) },
+                    simpleMode = latestRenderPolicy.style == MotionStyle.SIMPLE,
                     prepareNextBatch = {
                         val result = libraryRepository.computeNextBatchFast(
                             mode = mode,
@@ -427,7 +434,8 @@ internal fun MainScreenHost(
                                 lastLibraryScanElapsedMs = SystemClock.elapsedRealtime()
                                 libraryReconciliationPending = false
                             },
-                            allowCachedFastStart = false
+                            allowCachedFastStart = false,
+                            warmCardCount = latestRenderPolicy.warmCardCount
                         )
                         preparedBatch = result.batch
                         preparedActive = result.activePhotos
@@ -449,7 +457,13 @@ internal fun MainScreenHost(
                     }
                 )
 
-                enrichmentController.launchBackgroundEnrichment(coroutineScope, preparedBatch, preparedActive, preparedHashes)
+                enrichmentController.launchBackgroundEnrichment(
+                    scope = coroutineScope,
+                    batch = preparedBatch,
+                    activePhotos = preparedActive,
+                    dHashMap = preparedHashes,
+                    allowBatchScan = latestRenderPolicy.style != MotionStyle.SIMPLE
+                )
                 if (libraryReconciliationPending) {
                     // 等待连按刷新停手空闲 >= 1.2s 后再静默同步 MediaStore，彻底消除连按期间向写队列灌入全表事务
                     enrichmentController.waitForDeckIdle(1_200L)
@@ -495,13 +509,14 @@ internal fun MainScreenHost(
                     },
                     allowCachedFastStart = allowCachedFastStart,
                     loadCardsInDeck = loadCardsInDeck,
-                    excludedColdStartPhotoId = excludedColdStartPhotoId
+                    excludedColdStartPhotoId = excludedColdStartPhotoId,
+                    warmCardCount = latestRenderPolicy.warmCardCount
                 )
                 val deckLoad = if (loadCardsInDeck && result.batch.isNotEmpty()) {
-                    ColdStartDeckLoad(result.batch, result.usedCachedFastStart).also { load ->
+                    ColdStartDeckLoad(result.batch, result.usedCachedFastStart, latestRenderPolicy.warmCardCount).also { load ->
                         if (prefetched != null) {
                             val memoryCache = Coil.imageLoader(activity).memoryCache
-                            result.batch.take(3).forEach { photo ->
+                            result.batch.take(latestRenderPolicy.warmCardCount).forEach { photo ->
                                 val key = MemoryCache.Key(deckCardMemoryCacheKey(photo, deckImageWidthPx))
                                 if (memoryCache?.get(key) != null) load.recordResult(photo.id, succeeded = true)
                             }
@@ -577,6 +592,22 @@ internal fun MainScreenHost(
         }
     }
 
+    LaunchedEffect(renderPolicy.warmCardCount) {
+        coldStartDeckLoad?.shrinkPlaceholdersTo(sessionState.visibleDeck, renderPolicy.warmCardCount)
+    }
+
+    LaunchedEffect(sessionState.currentPhoto?.id, renderPolicy.style) {
+        if (renderPolicy.style == MotionStyle.SIMPLE && !isLoading && sessionState.currentPhoto != null) {
+            enrichmentController.launchBackgroundEnrichment(
+                scope = coroutineScope,
+                batch = sessionState.visibleDeck,
+                activePhotos = allLibraryPhotos,
+                dHashMap = emptyMap(),
+                allowBatchScan = false
+            )
+        }
+    }
+
     DeckBackgroundPrewarmEffects(
         context = activity,
         coroutineScope = coroutineScope,
@@ -595,7 +626,8 @@ internal fun MainScreenHost(
         libraryRepository = libraryRepository,
         samplingEngine = samplingEngine,
         deckFastThumbCache = deckFastThumbCache,
-        enrichmentController = enrichmentController
+        enrichmentController = enrichmentController,
+        renderPolicy = renderPolicy
     )
 
     val navState = rememberSecondaryNavigationState(activeScreen)
@@ -819,6 +851,8 @@ internal fun MainScreenHost(
                 onBackgroundBlurEnabledChanged(enabled)
                 prefs.edit().putBoolean("background_blur_enabled", enabled).apply()
             },
+            lowPowerMode = lowPowerMode,
+            onLowPowerModeChange = onLowPowerModeChange,
             showManageMediaEntry = hasManageMediaSettingsEntry,
             canManageMedia = canManageMedia,
             onOpenManageMediaSettings = onOpenManageMediaSettings,

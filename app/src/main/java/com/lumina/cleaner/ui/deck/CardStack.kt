@@ -1,6 +1,8 @@
 package com.lumina.cleaner.ui.deck
 
 import com.lumina.cleaner.ui.glass.LocalDeckFrameRateController
+import com.lumina.cleaner.ui.glass.LocalDeckRenderPolicy
+import com.lumina.cleaner.ui.glass.MotionStyle
 import android.os.Build
 import androidx.compose.ui.platform.LocalView
 import com.lumina.cleaner.BuildConfig
@@ -99,6 +101,9 @@ fun CardStack(
     val context = LocalContext.current
     val frameRate = LocalDeckFrameRateController.current
     val latestFrameRate by rememberUpdatedState(frameRate)
+    val renderPolicy = LocalDeckRenderPolicy.current
+    val isSimpleMode = renderPolicy.style == MotionStyle.SIMPLE
+    val latestRenderPolicy by rememberUpdatedState(renderPolicy)
     val coroutineScope = rememberCoroutineScope()
     val configuration = LocalConfiguration.current
     val density = LocalDensity.current
@@ -120,8 +125,8 @@ fun CardStack(
     val prevPhoto = if (currentIndex > 0) photos.getOrNull(currentIndex - 1) else null
     val currentPhoto = photos[currentIndex]
     val nextPhoto = photos.getOrNull(currentIndex + 1)
-    val thirdPhoto = photos.getOrNull(currentIndex + 2)
-    val fourthPhoto = photos.getOrNull(currentIndex + 3)
+    val thirdPhoto = if (isSimpleMode) null else photos.getOrNull(currentIndex + 2)
+    val fourthPhoto = if (isSimpleMode) null else photos.getOrNull(currentIndex + 3)
 
     val motionController = rememberDeckStageMotionController(coroutineScope, horizontalOnlySwipeState)
     val motion = remember(currentPhoto.id) { motionController.motionFor(currentPhoto.id) }
@@ -682,12 +687,14 @@ fun CardStack(
                                     startRotationZ = startRot,
                                     density = latestDensity
                                 )
+                                val simpleNow = latestRenderPolicy.style == MotionStyle.SIMPLE
+                                val arcDurationMs = if (simpleNow) 150 else arc.durationMillis
                                 activeMotion.trashArcStart = arc
                                 coordinator.commitTrashArc(
                                     arcProgress = activeMotion.trashArcProgress,
                                     animDepthProgress = activeMotion.depthProgress,
                                     depthSpring = depthRiseSpring,
-                                    durationMillis = arc.durationMillis,
+                                    durationMillis = arcDurationMs,
                                     targetPhotoId = nextTarget?.id,
                                     targetHasPrev = nextHasPrev,
                                     directMotion = activeMotion,
@@ -833,7 +840,7 @@ fun CardStack(
             )
         }
 
-        val depthGraph = if (Build.VERSION.SDK_INT >= 31 &&
+        val depthGraph = if (!isSimpleMode && Build.VERSION.SDK_INT >= 31 &&
             (BuildConfig.DECK_CARD_GRAPH || BuildConfig.DECK_CARD_COMPARE && CardGraphTrial.enabled.value) &&
             LocalView.current.isHardwareAccelerated
         ) remember { DeckDepthGraph() } else null
@@ -880,7 +887,8 @@ fun CardStack(
                 density = density,
                 vortexBloomProgress = vortexBloomProgress,
                 flattenVortexCards = flattenVortexCards,
-                latestVortexActiveProvider = latestVortexActiveProvider
+                latestVortexActiveProvider = latestVortexActiveProvider,
+                simpleMode = isSimpleMode
             )
             val onPhotoLoadedCallback = remember(onPhotoLoad, photo.id) {
                 onPhotoLoad?.let { callback -> { succeeded: Boolean -> callback(photo.id, succeeded) } }
@@ -898,11 +906,11 @@ fun CardStack(
                     isLivePressingExternal = motionController.livePressingPhotoId == photo.id,
                     isVortexActive = isFront && isVortexActive,
                     hideRimStroke = hideVortexRims,
-                    smoothOutline = isFront || isExitingLeft || isSettlingReturn,
-                    cacheFixedBlur = (visualSlot == 2 || (visualSlot == 3 && !isVortexActive)) && photo.canReuseDeckBitmap(),
-                    cacheVortexBlur = visualSlot == 1 && isVortexActive && photo.canReuseDeckBitmap(),
+                    smoothOutline = !isSimpleMode && (isFront || isExitingLeft || isSettlingReturn),
+                    cacheFixedBlur = !isSimpleMode && (visualSlot == 2 || (visualSlot == 3 && !isVortexActive)) && photo.canReuseDeckBitmap(),
+                    cacheVortexBlur = !isSimpleMode && visualSlot == 1 && isVortexActive && photo.canReuseDeckBitmap(),
                     depthLayer = if (Build.VERSION.SDK_INT >= 31) groupedCard?.depth(visualSlot >= 2) else null,
-                    cacheMovingCard = (isFront && motion.returnStart == null && motion.trashArcStart == null) || isExitingLeft,
+                    cacheMovingCard = !isSimpleMode && ((isFront && motion.returnStart == null && motion.trashArcStart == null) || isExitingLeft),
                     deferImage = role == DeckRole.FOURTH && promotedRoleOffset == 0 && (isVortexActive || !gesturesEnabled),
                     showLoadingSurface = photo.id in startupPlaceholderIds,
                     onImageLoaded = onPhotoLoadedCallback,
@@ -931,7 +939,7 @@ fun CardStack(
                         )
                     },
                     depthBlurRadiusDp = {
-                        computeDeckRoleDepthBlurDp(
+                        if (!renderPolicy.allowDepthBlur) 0f else computeDeckRoleDepthBlurDp(
                             visualSlot = visualSlot,
                             photoId = photo.id,
                             currentPhotoId = currentPhoto.id,

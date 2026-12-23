@@ -159,4 +159,64 @@ class LiquidVortexStateTest {
         assertEquals(1f, state.bloomProgress.value, 0.0001f)
         controller.close()
     }
+
+    @Test
+    fun `simpleMode skips high refresh voting commits once and resets cleanly`() = runBlocking(TestFrameClock()) {
+        val changes = mutableListOf<Boolean>()
+        val controller = DeckFrameRateController(this) { changes.add(it) }
+        val state = LiquidVortexState().apply { frameRate = controller }
+        var commitCount = 0
+        var emergeHapticCount = 0
+
+        state.runTransition(
+            onStartHaptic = {},
+            onEmergeHaptic = { emergeHapticCount++ },
+            simpleMode = true,
+            prepareNextBatch = { { commitCount++ } }
+        )
+
+        assertTrue(changes.isEmpty())
+        assertEquals(1, commitCount)
+        assertEquals(1, emergeHapticCount)
+        assertFalse(state.isActive)
+        assertFalse(state.isSimpleTransition)
+        assertEquals(1f, state.simpleAlpha.value, 0.0001f)
+        assertEquals(0f, state.vortexProgress.value, 0.0001f)
+        assertEquals(1f, state.bloomProgress.value, 0.0001f)
+        controller.close()
+    }
+
+    @Test
+    fun `simpleMode preemption discards stale commit and finishes only newest`() = runBlocking(TestFrameClock()) {
+        val state = LiquidVortexState()
+        var firstCommitted = false
+        var secondCommitted = false
+
+        val firstJob = launch {
+            state.runTransition(
+                onStartHaptic = {},
+                onEmergeHaptic = {},
+                simpleMode = true,
+                prepareNextBatch = { { firstCommitted = true } }
+            )
+        }
+        repeat(3) { yield() }
+        val secondJob = launch {
+            state.runTransition(
+                onStartHaptic = {},
+                onEmergeHaptic = {},
+                simpleMode = true,
+                prepareNextBatch = { { secondCommitted = true } }
+            )
+        }
+        firstJob.cancel()
+        firstJob.join()
+        secondJob.join()
+
+        assertFalse(firstCommitted)
+        assertTrue(secondCommitted)
+        assertFalse(state.isActive)
+        assertFalse(state.isSimpleTransition)
+        assertEquals(1f, state.simpleAlpha.value, 0.0001f)
+    }
 }

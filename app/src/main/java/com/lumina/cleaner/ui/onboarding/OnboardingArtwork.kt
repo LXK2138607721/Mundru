@@ -35,6 +35,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.lumina.cleaner.ui.glass.LocalDeckRenderPolicy
 import androidx.compose.ui.unit.sp
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -256,6 +257,7 @@ internal fun DemoArtCardView(
     frameStateProvider: () -> DemoCardFrameState,
     modifier: Modifier = Modifier
 ) {
+    val allowBlur = LocalDeckRenderPolicy.current.allowDepthBlur
     val density = LocalDensity.current
     val shape = remember { RoundedCornerShape(22.dp) }
     val trashRed = MaterialTheme.colorScheme.error
@@ -279,7 +281,7 @@ internal fun DemoArtCardView(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    renderEffect = blurCache.effectForDp(frameStateProvider().blurDp)
+                    renderEffect = if (allowBlur) blurCache.effectForDp(frameStateProvider().blurDp) else null
                 }
                 .drawWithCache {
                     val bgBrush = Brush.verticalGradient(card.palette)

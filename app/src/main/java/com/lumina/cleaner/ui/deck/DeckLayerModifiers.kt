@@ -23,6 +23,8 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.lumina.cleaner.core.model.PhotoItem
 import com.lumina.cleaner.core.util.MundruPerfTrace
+import com.lumina.cleaner.ui.glass.LocalDeckRenderPolicy
+import com.lumina.cleaner.ui.glass.MotionStyle
 import kotlin.math.abs
 
 // 稳定对象复用（避免在每帧 graphicsLayer 中重复分配 Shape）
@@ -54,7 +56,8 @@ internal fun GraphicsLayerScope.applyFrontMotionTransform(
     controller: DeckStageMotionController,
     densityPx: Float,
     verticalThreshold: Float,
-    vortexBloomProgress: () -> Float
+    vortexBloomProgress: () -> Float,
+    simpleMode: Boolean = false
 ) {
     val returning = targetMotion.returnStart
     val trashing = targetMotion.trashArcStart
@@ -64,23 +67,34 @@ internal fun GraphicsLayerScope.applyFrontMotionTransform(
     when {
         returning != null -> {
             val frame = DeckReturnModel.currentCard(targetMotion.returnProgress.value, returning, densityPx)
-            scaleX = frame.scale
-            scaleY = frame.scale
+            scaleX = if (simpleMode) 1f else frame.scale
+            scaleY = if (simpleMode) 1f else frame.scale
             translationX = frame.x + incomingExtraX
-            translationY = frame.y
-            rotationZ = frame.rotation
+            translationY = if (simpleMode) 0f else frame.y
+            rotationZ = if (simpleMode) 0f else frame.rotation
             rotationX = 0f
             alpha = 1f
         }
         trashing != null -> {
-            val frame = DeckTrashArcModel.frameAt(targetMotion.trashArcProgress.value, trashing, densityPx)
-            scaleX = frame.scaleX
-            scaleY = frame.scaleY
-            translationX = frame.x + incomingExtraX * (1f - targetMotion.trashArcProgress.value)
-            translationY = frame.y
-            rotationZ = frame.rotationZ
-            rotationX = 0f
-            alpha = frame.alpha
+            if (simpleMode) {
+                val p = targetMotion.trashArcProgress.value.coerceIn(0f, 1f)
+                scaleX = 1f
+                scaleY = 1f
+                translationX = trashing.startX * (1f - p) + incomingExtraX * (1f - p)
+                translationY = trashing.startY - (180f * densityPx * p)
+                rotationZ = 0f
+                rotationX = 0f
+                alpha = (1f - p).coerceIn(0f, 1f)
+            } else {
+                val frame = DeckTrashArcModel.frameAt(targetMotion.trashArcProgress.value, trashing, densityPx)
+                scaleX = frame.scaleX
+                scaleY = frame.scaleY
+                translationX = frame.x + incomingExtraX * (1f - targetMotion.trashArcProgress.value)
+                translationY = frame.y
+                rotationZ = frame.rotationZ
+                rotationX = 0f
+                alpha = frame.alpha
+            }
         }
         else -> {
             val pull = DeckTrashArcModel.dragTrashPull(
@@ -88,30 +102,40 @@ internal fun GraphicsLayerScope.applyFrontMotionTransform(
                 targetMotion.currentOffsetY,
                 verticalThreshold
             )
-            val bloom = vortexBloomProgress().coerceIn(0f, 1f)
-            if (bloom < 1f) {
-                // 严格单调舒展（0.86x -> 1.000x，绝不过冲变大再回缩抖动）
-                val s = 0.86f + 0.14f * bloom
-                scaleX = s
-                scaleY = s
-                translationX = targetMotion.currentOffsetX
-                translationY = targetMotion.currentOffsetY
-                rotationZ = if (MundruPerfTrace.alignVortexCards) 0f else -4f * (1f - bloom)
-                rotationX = 0f
-                alpha = (bloom / 0.28f).coerceIn(0f, 1f)
-            } else {
+            if (simpleMode) {
                 scaleX = 1f
                 scaleY = 1f
                 translationX = targetMotion.currentOffsetX + incomingExtraX
                 translationY = targetMotion.currentOffsetY
-                cameraDistance = 14f * densityPx
-                rotationX = DeckTrashArcModel.dragTiltXDegrees(pull)
-                rotationZ = when {
-                    pull > 0.05f -> (targetMotion.currentOffsetX * 0.02f) + pull * 4.5f
-                    targetMotion.currentOffsetX < 0f -> targetMotion.currentOffsetX * 0.035f
-                    else -> targetMotion.currentOffsetX * 0.012f
-                }
+                rotationZ = 0f
+                rotationX = 0f
                 alpha = 1f
+            } else {
+                val bloom = vortexBloomProgress().coerceIn(0f, 1f)
+                if (bloom < 1f) {
+                    // 严格单调舒展（0.86x -> 1.000x，绝不过冲变大再回缩抖动）
+                    val s = 0.86f + 0.14f * bloom
+                    scaleX = s
+                    scaleY = s
+                    translationX = targetMotion.currentOffsetX
+                    translationY = targetMotion.currentOffsetY
+                    rotationZ = if (MundruPerfTrace.alignVortexCards) 0f else -4f * (1f - bloom)
+                    rotationX = 0f
+                    alpha = (bloom / 0.28f).coerceIn(0f, 1f)
+                } else {
+                    scaleX = 1f
+                    scaleY = 1f
+                    translationX = targetMotion.currentOffsetX + incomingExtraX
+                    translationY = targetMotion.currentOffsetY
+                    cameraDistance = 14f * densityPx
+                    rotationX = DeckTrashArcModel.dragTiltXDegrees(pull)
+                    rotationZ = when {
+                        pull > 0.05f -> (targetMotion.currentOffsetX * 0.02f) + pull * 4.5f
+                        targetMotion.currentOffsetX < 0f -> targetMotion.currentOffsetX * 0.035f
+                        else -> targetMotion.currentOffsetX * 0.012f
+                    }
+                    alpha = 1f
+                }
             }
         }
     }
@@ -132,7 +156,8 @@ internal fun DeckCompletionPreviewLayer(
     vortexBloomProgress: () -> Float,
     completionCardPreview: @Composable (isTrashingLastPhoto: Boolean, contentBlurModifier: Modifier) -> Unit
 ) {
-    val completionBlurCache = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) remember {
+    val renderPolicy = LocalDeckRenderPolicy.current
+    val completionBlurCache = if (renderPolicy.allowDepthBlur && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) remember {
         DeckBlurCache { px ->
             android.graphics.RenderEffect.createBlurEffect(
                 px, px, android.graphics.Shader.TileMode.DECAL
@@ -190,7 +215,8 @@ internal fun Modifier.deckRoleLayerTransform(
     density: Density,
     vortexBloomProgress: () -> Float,
     flattenVortexCards: Boolean,
-    latestVortexActiveProvider: () -> Boolean
+    latestVortexActiveProvider: () -> Boolean,
+    simpleMode: Boolean = false
 ): Modifier = graphicsLayer {
     val bloom = vortexBloomProgress().coerceIn(0f, 1f)
     when {
@@ -203,7 +229,8 @@ internal fun Modifier.deckRoleLayerTransform(
                     controller = controller,
                     densityPx = density.density,
                     verticalThreshold = verticalThreshold,
-                    vortexBloomProgress = vortexBloomProgress
+                    vortexBloomProgress = vortexBloomProgress,
+                    simpleMode = simpleMode
                 )
             }
         }
@@ -217,7 +244,7 @@ internal fun Modifier.deckRoleLayerTransform(
                 scaleY = 1f
                 translationX = exX
                 translationY = 0f
-                rotationZ = exX * 0.035f
+                rotationZ = if (simpleMode) 0f else exX * 0.035f
                 alpha = 1f
                 shadowElevation = 0f
             } else if ((role == DeckRole.PREVIOUS && promotedRoleOffset == 0) ||

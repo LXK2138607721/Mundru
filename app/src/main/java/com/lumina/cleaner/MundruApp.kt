@@ -26,6 +26,7 @@ import com.lumina.cleaner.ui.deck.DeckFastThumbCache
 import com.lumina.cleaner.ui.deck.deckCardTargetWidthPx
 import com.lumina.cleaner.ui.deck.warmColdStartCards
 import com.lumina.cleaner.ui.glass.DevicePerformanceClassifier
+import com.lumina.cleaner.ui.glass.PREF_KEY_LOW_POWER_MODE
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -87,6 +88,7 @@ class MundruApp : Application(), ImageLoaderFactory {
         }
         if (checkSelfPermission(readPermission) == PackageManager.PERMISSION_GRANTED) {
             val prefs = getSharedPreferences("mundru_prefs", MODE_PRIVATE)
+            val warmCardCount = if (prefs.getBoolean(PREF_KEY_LOW_POWER_MODE, false)) 2 else 3
             val widthPx = deckCardTargetWidthPx(resources.configuration.screenWidthDp, resources.displayMetrics.density)
             coldStartPrefetcher.start(
                 hasCompletedOnboarding = prefs.getBoolean("has_completed_onboarding", false),
@@ -98,7 +100,7 @@ class MundruApp : Application(), ImageLoaderFactory {
                     this, MundruDatabase.getInstance(this).photoDao(), SamplingEngine(), mode, size
                 )
                 if (load != null && isCurrent()) {
-                    warmColdStartCards(this, load.result.batch, width, isCurrent) { publish(load) }
+                    warmColdStartCards(this, load.result.batch, width, isCurrent, warmCardCount) { publish(load) }
                 }
             }
         }

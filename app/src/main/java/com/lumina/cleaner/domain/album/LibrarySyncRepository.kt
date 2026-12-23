@@ -59,9 +59,13 @@ internal data class BatchLoadResult(
     val usedCachedFastStart: Boolean
 )
 
-internal class ColdStartDeckLoad(batch: List<PhotoItem>, val usedCachedFastStart: Boolean) {
+internal class ColdStartDeckLoad(
+    batch: List<PhotoItem>,
+    val usedCachedFastStart: Boolean,
+    warmCardCount: Int = 3
+) {
     val frontId = batch.first().id
-    val prewarmingIds = batch.take(3).mapTo(mutableSetOf()) { it.id }
+    val prewarmingIds = batch.take(warmCardCount.coerceAtLeast(1)).mapTo(mutableSetOf()) { it.id }
     var placeholderIds by mutableStateOf<Set<Long>>(prewarmingIds)
         private set
     var frontState by mutableStateOf(DecodeState.PENDING)
@@ -74,6 +78,17 @@ internal class ColdStartDeckLoad(batch: List<PhotoItem>, val usedCachedFastStart
         if (succeeded && photoId in placeholderIds) placeholderIds = placeholderIds - photoId
         if (photoId == frontId && frontState == DecodeState.PENDING) {
             frontState = if (succeeded) DecodeState.READY else DecodeState.FAILED
+        }
+    }
+
+    /**
+     * 低功耗中途开启时收缩仍在等待的占位集合，保留首卡实际状态，绝不复位 `frontState`。
+     */
+    fun shrinkPlaceholdersTo(batch: List<PhotoItem>, maxWarmCount: Int) {
+        val allowedIds = batch.take(maxWarmCount.coerceAtLeast(1)).mapTo(HashSet()) { it.id }
+        val shrunk = placeholderIds.filterTo(HashSet()) { it in allowedIds }
+        if (shrunk.size != placeholderIds.size) {
+            placeholderIds = shrunk
         }
     }
 
@@ -265,7 +280,8 @@ internal class LibrarySyncRepository(
         onFullScanSnapshot: (LibrarySnapshot) -> Unit,
         allowCachedFastStart: Boolean = false,
         loadCardsInDeck: Boolean = false,
-        excludedColdStartPhotoId: Long? = null
+        excludedColdStartPhotoId: Long? = null,
+        warmCardCount: Int = 3
     ): BatchLoadResult {
         val imageLoader = Coil.imageLoader(context)
 
@@ -285,8 +301,8 @@ internal class LibrarySyncRepository(
         // Warm transitions prepare the visible cards before handing the stage to the new batch.
         suspend fun prewarmVisibleCards(batch: List<PhotoItem>) {
             val front = batch[0]
-            val second = batch.getOrNull(1)
-            val third = batch.getOrNull(2)
+            val second = if (warmCardCount >= 2) batch.getOrNull(1) else null
+            val third = if (warmCardCount >= 3) batch.getOrNull(2) else null
 
             val prewarmRelevant = prewarmLargePhotoJob != null && prewarmLargePhotoJob.isActive &&
                 (front.id in prewarmLargePhotoIds || (second != null && second.id in prewarmLargePhotoIds))

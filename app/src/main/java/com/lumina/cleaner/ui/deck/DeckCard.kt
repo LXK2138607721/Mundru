@@ -76,6 +76,8 @@ import com.lumina.cleaner.core.util.HapticFeedback
 import com.lumina.cleaner.core.util.MundruPerfTrace
 import com.lumina.cleaner.core.util.formatFileSize
 import com.lumina.cleaner.ui.glass.LiquidGlassSurface
+import com.lumina.cleaner.ui.glass.LocalDeckRenderPolicy
+import com.lumina.cleaner.ui.glass.MotionStyle
 import com.lumina.cleaner.ui.glass.liquidBackdropSource
 import com.lumina.cleaner.ui.glass.rememberLiquidBackdropState
 import com.lumina.cleaner.ui.motion.MotionPhotoPlayer
@@ -260,6 +262,9 @@ fun DeckCard(
     onInteractiveDraw: (() -> Unit)? = null
 ) {
     val interactiveDraw by rememberUpdatedState(onInteractiveDraw)
+    val renderPolicy = LocalDeckRenderPolicy.current
+    val isSimpleMode = renderPolicy.style == MotionStyle.SIMPLE
+    val allowDepthBlur = renderPolicy.allowDepthBlur
     val latestTrashGlow by rememberUpdatedState(trashGlowAlpha)
     val resolvedTrashGlow = remember {
         derivedStateOf(structuralEqualityPolicy()) { latestTrashGlow().coerceIn(0f, 1f) }
@@ -295,7 +300,7 @@ fun DeckCard(
             )
         }
     }
-    val blurCache = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) remember {
+    val blurCache = if (allowDepthBlur && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) remember {
         DeckBlurCache { px ->
             android.graphics.RenderEffect.createBlurEffect(
                 px, px, android.graphics.Shader.TileMode.CLAMP
@@ -389,15 +394,17 @@ fun DeckCard(
     }
 
     // 仅在卡片处于静止/交互态且需要渲染液态玻璃徽标时启用局部采样源；漩涡期间跳过嵌套离屏重录，消除双重 AGSL 尖峰
-    val cardBackdrop = if (hasGlassBadges) rememberLiquidBackdropState() else null
+    val cardBackdrop = if (renderPolicy.allowGlass && hasGlassBadges) rememberLiquidBackdropState() else null
     val activeBadgeBackdrop = if (enableBadgeBackdrop) cardBackdrop else null
 
     val cardFrameModifier = modifier
         .fillMaxWidth()
         .aspectRatio(cardAspectRatio)
-        .then(if (reuseMovingLayer) MovingCardLayer else Modifier)
+        .then(if (reuseMovingLayer && !isSimpleMode) MovingCardLayer else Modifier)
         .then(
-            if (MundruPerfTrace.skipVortexCardShadow) {
+            if (isSimpleMode) {
+                Modifier
+            } else if (MundruPerfTrace.skipVortexCardShadow) {
                 Modifier.graphicsLayer {
                     shadowElevation = if (hideRimStroke()) 0f else 20.dp.toPx()
                     shape = PhotoShape
@@ -416,7 +423,7 @@ fun DeckCard(
             }
         )
         .then(
-            if (!applySmoothOutline) Modifier
+            if (isSimpleMode || !applySmoothOutline) Modifier
             else if (reuseMovingLayer) SmoothPhotoOutlineMask
             else Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                 .then(SmoothPhotoOutlineMask)
@@ -499,34 +506,53 @@ fun DeckCard(
                     // 常态下以单层半透微光斜角玻璃相框包边（深浅照片皆立体通透，绝无双圈感）
                     val glow = resolvedTrashGlow.value
                     val glassAlpha = (1f - glow * 1.15f).coerceIn(0f, 1f)
-                    if (!hideRimStroke() && glassAlpha > 0.01f) {
-                        drawRoundRect(
-                            color = sealColor.copy(alpha = sealColor.alpha * glassAlpha),
-                            topLeft = sealTopLeft,
-                            size = sealSize,
-                            cornerRadius = sealCorner,
-                            style = sealStroke
-                        )
-                        drawRoundRect(
-                            brush = rimBrush,
-                            topLeft = rimTopLeft,
-                            size = rimSize,
-                            cornerRadius = rimCorner,
-                            alpha = glassAlpha,
-                            style = rimStroke
-                        )
-                    }
-                    if (glow > 0.01f) {
-                        drawRect(
-                            brush = trashWashBrush,
-                            alpha = glow
-                        )
-                        drawRoundRect(
-                            brush = trashRimBrush,
-                            cornerRadius = outerCorner,
-                            alpha = glow,
-                            style = trashStroke
-                        )
+                    if (isSimpleMode) {
+                        if (glow > 0.01f) {
+                            drawRoundRect(
+                                color = TrashVermilion,
+                                cornerRadius = outerCorner,
+                                alpha = glow,
+                                style = trashStroke
+                            )
+                        } else {
+                            drawRoundRect(
+                                color = sealColor,
+                                topLeft = sealTopLeft,
+                                size = sealSize,
+                                cornerRadius = sealCorner,
+                                style = Stroke(width = 1.dp.toPx())
+                            )
+                        }
+                    } else {
+                        if (!hideRimStroke() && glassAlpha > 0.01f) {
+                            drawRoundRect(
+                                color = sealColor.copy(alpha = sealColor.alpha * glassAlpha),
+                                topLeft = sealTopLeft,
+                                size = sealSize,
+                                cornerRadius = sealCorner,
+                                style = sealStroke
+                            )
+                            drawRoundRect(
+                                brush = rimBrush,
+                                topLeft = rimTopLeft,
+                                size = rimSize,
+                                cornerRadius = rimCorner,
+                                alpha = glassAlpha,
+                                style = rimStroke
+                            )
+                        }
+                        if (glow > 0.01f) {
+                            drawRect(
+                                brush = trashWashBrush,
+                                alpha = glow
+                            )
+                            drawRoundRect(
+                                brush = trashRimBrush,
+                                cornerRadius = outerCorner,
+                                alpha = glow,
+                                style = trashStroke
+                            )
+                        }
                     }
                 }
             }

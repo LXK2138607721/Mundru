@@ -6,6 +6,7 @@ import androidx.annotation.RequiresApi
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -23,13 +24,31 @@ internal class DeckFrameRateController(
     private val reasons = HashMap<Any, Int>()
     private var pendingReset: Job? = null
     private var high = false
+    private var requestsEnabled = true
+
+    @Synchronized
+    fun setRequestsEnabled(enabled: Boolean) {
+        if (requestsEnabled == enabled) return
+        requestsEnabled = enabled
+        if (!enabled) {
+            pendingReset?.cancel()
+            pendingReset = null
+            if (high) {
+                high = false
+                setHighRefreshRate(false)
+            }
+        } else if (reasons.isNotEmpty() && !high) {
+            high = true
+            setHighRefreshRate(true)
+        }
+    }
 
     @Synchronized
     fun acquireHighRefreshRate(reasonToken: Any) {
         pendingReset?.cancel()
         pendingReset = null
         reasons[reasonToken] = (reasons[reasonToken] ?: 0) + 1
-        if (!high) {
+        if (requestsEnabled && !high) {
             high = true
             setHighRefreshRate(true)
         }
@@ -39,7 +58,7 @@ internal class DeckFrameRateController(
     fun releaseHighRefreshRate(reasonToken: Any) {
         val count = reasons[reasonToken] ?: return
         if (count == 1) reasons.remove(reasonToken) else reasons[reasonToken] = count - 1
-        if (reasons.isEmpty()) {
+        if (reasons.isEmpty() && requestsEnabled && high) {
             pendingReset = scope.launch {
                 delay(120)
                 synchronized(this@DeckFrameRateController) {
@@ -91,6 +110,10 @@ internal fun ProvideDeckFrameRateController(content: @Composable () -> Unit) {
         if (Build.VERSION.SDK_INT >= 35) {
             DeckFrameRateController(scope) { high -> setRequestedFrameRate(view, high) }
         } else null
+    }
+    val allowHighRefresh = LocalDeckRenderPolicy.current.highRefresh
+    LaunchedEffect(controller, allowHighRefresh) {
+        controller?.setRequestsEnabled(allowHighRefresh)
     }
     DisposableEffect(controller) {
         onDispose { controller?.close() }

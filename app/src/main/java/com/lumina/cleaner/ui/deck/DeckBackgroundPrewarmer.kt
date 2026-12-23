@@ -29,6 +29,8 @@ import com.lumina.cleaner.domain.motion.MotionPhotoParser
 import com.lumina.cleaner.domain.sampling.PerceptualHash
 import com.lumina.cleaner.domain.sampling.SamplingEngine
 import com.lumina.cleaner.domain.sampling.hasKnownFileSize
+import com.lumina.cleaner.ui.glass.DeckRenderPolicy
+import com.lumina.cleaner.ui.glass.MotionStyle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -117,15 +119,17 @@ internal class DeckEnrichmentController(
         scope: CoroutineScope,
         batch: List<PhotoItem>,
         activePhotos: List<PhotoItem>,
-        dHashMap: Map<Long, Long>
+        dHashMap: Map<Long, Long>,
+        allowBatchScan: Boolean = true
     ) {
         val photoDao = photoDaoProvider()
         enrichBatchJob?.cancel()
+        dHashIndexJob?.cancel()
         enrichBatchJob = scope.launch(Dispatchers.IO) {
             val scratch = MotionPhotoParser.allocateScratchBuffer()
             val parsedIds = HashSet<Long>(batch.size * 2)
 
-            // 阶段 A：用户停留在当前首图 >=450ms 时优先识别当前顶卡角标（兼顾快滑零开销与慢看即时出标）
+            // 阶段 A：用户停留在当前首图 >=450ms 时优先识别当前顶卡角标（低功耗仍保留前卡必要识别）
             waitForDeckIdle(DeckIdleWorkPolicy.FRONT_METADATA_IDLE_MS)
             if (!isActive) return@launch
             val currentFront = withContext(Dispatchers.Main) { currentFrontPhotoProvider() }
@@ -160,6 +164,8 @@ internal class DeckEnrichmentController(
                     }
                 }
             }
+
+            if (!allowBatchScan) return@launch
 
             // 阶段 B：仅在完全停止连续滑卡 >=1.4s 后，逐张温和补齐本批剩余未解析照片，单事务批量落库
             val pendingPatches = ArrayList<MotionHdrUpdate>(batch.size)
@@ -215,6 +221,10 @@ internal class DeckEnrichmentController(
             }
         }
 
+        if (!allowBatchScan) {
+            dHashIndexJob = null
+            return
+        }
         dHashIndexJob?.cancel()
         dHashIndexJob = scope.launch(Dispatchers.IO) {
             waitForDeckIdle(DeckIdleWorkPolicy.DHASH_INDEX_IDLE_MS)
@@ -278,19 +288,20 @@ internal fun DeckBackgroundPrewarmEffects(
     libraryRepository: LibrarySyncRepository,
     samplingEngine: SamplingEngine,
     deckFastThumbCache: DeckFastThumbCache,
-    enrichmentController: DeckEnrichmentController
+    enrichmentController: DeckEnrichmentController,
+    renderPolicy: DeckRenderPolicy
 ) {
     // 每进程冷启首屏落地后静默预热一次景深模糊与 AGSL 漩涡着色器管线（绝不抢占冷启前 100ms 首图解码）
-    LaunchedEffect(isLoading) {
-        if (!isLoading) {
+    LaunchedEffect(isLoading, renderPolicy.allowDepthBlur, renderPolicy.allowVortexShader) {
+        if (!isLoading && (renderPolicy.allowDepthBlur || renderPolicy.allowVortexShader)) {
             val app = context.applicationContext
             val density = context.resources.displayMetrics.density
             withContext(Dispatchers.Default) {
                 delay(140L)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (renderPolicy.allowDepthBlur && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     DeckShaderWarmup.prepare(app, density) { isActive }
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (renderPolicy.allowVortexShader && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     DeckShaderWarmup.prepareVortexShader(app)
                 }
             }
@@ -299,8 +310,9 @@ internal fun DeckBackgroundPrewarmEffects(
 
     // 展开模式菜单期间（手指正瞄准「大图专清」的 ~300-600ms 黄金窗口），静默串联预解码前 3 张最大体积未冷却照片进显存，
     // 确保冷启动切入「大图专清」时第 1 张清晰画面与第 2、3 张模糊景深卡同屏秒出、零黑卡过渡。
-    LaunchedEffect(showModeSelector, currentLibrarySnapshot, currentMode, deckImageWidthPx) {
+    LaunchedEffect(showModeSelector, currentLibrarySnapshot, currentMode, deckImageWidthPx, renderPolicy.style) {
         enrichmentController.cancelMenuPrewarm()
+        if (renderPolicy.style == MotionStyle.SIMPLE) return@LaunchedEffect
         val snapshot = currentLibrarySnapshot ?: return@LaunchedEffect
         if (!showModeSelector || currentMode == SamplingMode.LARGE_PHOTO_CLEANUP || snapshot.photos.isEmpty()) return@LaunchedEffect
         val imageLoader = Coil.imageLoader(context)
@@ -354,7 +366,8 @@ internal fun DeckBackgroundPrewarmEffects(
     val latestSession by rememberUpdatedState(sessionState)
     val latestVortex by rememberUpdatedState(isVortexActiveProvider)
     // Trashing the first card changes the head ID, not the lifetime of the worker.
-    val lookaheadEnabled = sessionState.canRunLookahead(isLoading, activeScreen)
+    val lookaheadEnabled = renderPolicy.style != MotionStyle.SIMPLE &&
+        sessionState.canRunLookahead(isLoading, activeScreen)
     LaunchedEffect(lookaheadEnabled, deckImageWidthPx) {
         if (!lookaheadEnabled) return@LaunchedEffect
         val imageLoader = Coil.imageLoader(context)
@@ -388,8 +401,8 @@ internal fun DeckBackgroundPrewarmEffects(
 
     // 首屏静置后温和单纤程预热「大图专清」重型 PNG 进私有缩略缓存，
     // 严格受空闲门控约束：一旦用户开始快速连滑立即退让，绝不与滑卡争抢 CPU / IO。
-    LaunchedEffect(allLibraryPhotos, isLoading, deckImageWidthPx) {
-        if (isLoading || allLibraryPhotos.isEmpty()) return@LaunchedEffect
+    LaunchedEffect(allLibraryPhotos, isLoading, deckImageWidthPx, renderPolicy.style) {
+        if (renderPolicy.style == MotionStyle.SIMPLE || isLoading || allLibraryPhotos.isEmpty()) return@LaunchedEffect
         delay(900L)
         val imageLoader = Coil.imageLoader(context)
         withContext(Dispatchers.IO) {
@@ -430,6 +443,7 @@ internal suspend fun warmColdStartCards(
     batch: List<PhotoItem>,
     widthPx: Int,
     isCurrent: () -> Boolean,
+    warmCardCount: Int = 3,
     onFrontReady: () -> Unit
 ) = coroutineScope {
     val loader = Coil.imageLoader(context)
@@ -439,7 +453,8 @@ internal suspend fun warmColdStartCards(
         prepareDeckTexture(front, result as? SuccessResult)
     }
     if (isCurrent()) onFrontReady()
-    for (photo in batch.drop(1).take(2)) {
+    val rearCount = (warmCardCount - 1).coerceAtLeast(0)
+    for (photo in batch.drop(1).take(rearCount)) {
         if (!isCurrent()) break
         launch {
             if (isCurrent()) {

@@ -31,6 +31,7 @@ import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Policy
 import androidx.compose.material.icons.rounded.Security
@@ -113,6 +114,8 @@ fun SettingsScreen(
     onSwipeHapticsEnabledChange: (Boolean) -> Unit,
     backgroundBlurEnabled: Boolean = true,
     onBackgroundBlurEnabledChange: (Boolean) -> Unit = {},
+    lowPowerMode: Boolean = false,
+    onLowPowerModeChange: (Boolean) -> Unit = {},
     showManageMediaEntry: Boolean = false,
     canManageMedia: Boolean = false,
     onOpenManageMediaSettings: () -> Unit = {},
@@ -326,6 +329,51 @@ fun SettingsScreen(
                                 }
                             },
                             labelProvider = { "$it 张" }
+                        )
+                    }
+
+                    SettingsInsetDivider(isDark = isDark)
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            SettingsIconBadge(
+                                icon = Icons.Rounded.Bolt,
+                                tint = if (lowPowerMode) accentAmber else accentNeutral,
+                                isDark = isDark
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.padding(end = 12.dp)) {
+                                Text(
+                                    text = "低功耗模式",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "简化动效与背景，减少预加载和高刷新率请求",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        LiquidToggleSwitch(
+                            checked = lowPowerMode,
+                            onCheckedChange = { checked ->
+                                onLowPowerModeChange(checked)
+                                HapticFeedback.click(context)
+                            },
+                            isDark = isDark
                         )
                     }
                 }

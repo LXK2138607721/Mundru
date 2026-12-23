@@ -73,6 +73,8 @@ import com.lumina.cleaner.domain.album.ColdStartDeckLoad
 import com.lumina.cleaner.ui.album.AlbumBottomSheet
 import com.lumina.cleaner.ui.album.QuarterBottomSheet
 import com.lumina.cleaner.ui.glass.LiquidVortexState
+import com.lumina.cleaner.ui.glass.LocalDeckRenderPolicy
+import com.lumina.cleaner.ui.glass.MotionStyle
 import com.lumina.cleaner.ui.glass.liquidBackdropSource
 import com.lumina.cleaner.ui.glass.liquidStaticTopBackdropSource
 import com.lumina.cleaner.ui.glass.liquidVortexEffect
@@ -145,13 +147,17 @@ internal fun MainDeckStage(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val renderPolicy = LocalDeckRenderPolicy.current
+    val allowAmbient = renderPolicy.allowAmbient
     val backdropState = rememberLiquidBackdropState(shareTopBlur = true)
     val wasMainCoveredRef = remember { booleanArrayOf(false) }
+    val prevAllowGlassRef = remember { booleanArrayOf(renderPolicy.allowGlass) }
     SideEffect {
-        if (wasMainCoveredRef[0] && !isMainCovered) {
+        if ((wasMainCoveredRef[0] && !isMainCovered) || (!prevAllowGlassRef[0] && renderPolicy.allowGlass)) {
             backdropState.markNeedsResumeRefresh()
         }
         wasMainCoveredRef[0] = isMainCovered
+        prevAllowGlassRef[0] = renderPolicy.allowGlass
     }
 
     Box(
@@ -168,8 +174,8 @@ internal fun MainDeckStage(
         val isTrashPullActiveForStaticTop = remember(trashPullState) {
             derivedStateOf { trashPullState.floatValue > 0.005f }
         }
-        val ambientBlurEffect = remember {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val ambientBlurEffect = remember(allowAmbient) {
+            if (allowAmbient && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 android.graphics.RenderEffect.createBlurEffect(
                     8f, 8f, android.graphics.Shader.TileMode.CLAMP
                 ).asComposeRenderEffect()
@@ -177,13 +183,25 @@ internal fun MainDeckStage(
         }
         val currentPhoto = sessionState.currentPhoto
         val startupPhotoUnavailable = currentPhoto != null && currentPhoto.id in startupLoad?.placeholderIds.orEmpty()
-        LaunchedEffect(vortexState.isActive) {
-            if (!vortexState.isActive && pendingAmbientSyncRef[0]) {
+        LaunchedEffect(allowAmbient) {
+            if (allowAmbient) {
+                ambientSyncNonceState.floatValue += 1f
+            } else {
+                isAmbientAnimatingState.value = false
+                pendingAmbientSyncRef[0] = false
+            }
+        }
+        LaunchedEffect(vortexState.isActive, allowAmbient) {
+            if (allowAmbient && !vortexState.isActive && pendingAmbientSyncRef[0]) {
                 pendingAmbientSyncRef[0] = false
                 ambientSyncNonceState.floatValue += 1f
             }
         }
-        LaunchedEffect(currentPhoto?.id, vortexState.isActive, startupPhotoUnavailable) {
+        LaunchedEffect(currentPhoto?.id, vortexState.isActive, startupPhotoUnavailable, allowAmbient) {
+            if (!allowAmbient) {
+                isAmbientAnimatingState.value = false
+                return@LaunchedEffect
+            }
             val currentAmbient = stableAmbientPhotoState.value
             if (currentPhoto != null && !startupPhotoUnavailable && (!vortexState.isActive || currentAmbient == null)) {
                 if (currentAmbient?.id == currentPhoto.id) {
@@ -240,13 +258,14 @@ internal fun MainDeckStage(
             )
         }
         val mainLiveBackdropUpdates: () -> Boolean = {
-            !isPageTransitioning &&
+            renderPolicy.allowGlass &&
+                !isPageTransitioning &&
                 !isMainCovered &&
                 !vortexState.isActive &&
                 (isAmbientAnimatingState.value || trashPullState.floatValue > 0.005f)
         }
         val preferStaticTopStrips: () -> Boolean = {
-            DeckIdleWorkPolicy.shouldPreferStaticTopStrips(
+            renderPolicy.allowGlass && DeckIdleWorkPolicy.shouldPreferStaticTopStrips(
                 isMainCovered = isMainCovered,
                 isVortexActive = vortexState.isActive,
                 isModeMenuOpen = showModeSelector,
@@ -260,7 +279,7 @@ internal fun MainDeckStage(
                 .liquidBackdropSource(
                     state = backdropState,
                     centeredProgress = centeredProgress,
-                    enabled = !vortexState.isActive && !isMainCovered,
+                    enabled = renderPolicy.allowGlass && !vortexState.isActive && !isMainCovered,
                     pauseRecording = {
                         isPageTransitioning || DeckIdleWorkPolicy.shouldPauseBackdropRecording(
                             isHorizontalSwipeOnly = horizontalOnlySwipeState.value,
@@ -277,25 +296,27 @@ internal fun MainDeckStage(
                 .background(bgColor)
         ) {
             // Blur the thumbnail in a small layer before scaling it into the stage.
-            AmbientAuraLayer(
-                stableAmbientPhotoState = stableAmbientPhotoState,
-                ambientSyncNonceState = ambientSyncNonceState,
-                pendingAmbientSyncRef = pendingAmbientSyncRef,
-                backdropState = backdropState,
-                bgColor = bgColor,
-                isDarkTheme = isDarkTheme,
-                isLoading = isLoading,
-                vortexActive = vortexState.isActive,
-                isMainCovered = isMainCovered,
-                deckImageWidthPx = deckImageWidthPx,
-                ambientBlurEffect = ambientBlurEffect,
-                preferStaticTopStrips = preferStaticTopStrips,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(340.dp)
-                    .align(Alignment.TopCenter)
-                    .clipToBounds()
-            )
+            if (allowAmbient) {
+                AmbientAuraLayer(
+                    stableAmbientPhotoState = stableAmbientPhotoState,
+                    ambientSyncNonceState = ambientSyncNonceState,
+                    pendingAmbientSyncRef = pendingAmbientSyncRef,
+                    backdropState = backdropState,
+                    bgColor = bgColor,
+                    isDarkTheme = isDarkTheme,
+                    isLoading = isLoading,
+                    vortexActive = vortexState.isActive,
+                    isMainCovered = isMainCovered,
+                    deckImageWidthPx = deckImageWidthPx,
+                    ambientBlurEffect = ambientBlurEffect,
+                    preferStaticTopStrips = preferStaticTopStrips,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(340.dp)
+                        .align(Alignment.TopCenter)
+                        .clipToBounds()
+                )
+            }
 
             Column(
                 modifier = Modifier

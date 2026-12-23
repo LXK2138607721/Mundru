@@ -2,7 +2,12 @@ package com.lumina.cleaner
 
 import com.lumina.cleaner.ui.deck.CardGraphTrial
 import com.lumina.cleaner.ui.glass.DeckGlassTrial
+import androidx.compose.runtime.CompositionLocalProvider
+import com.lumina.cleaner.ui.glass.LocalDeckRenderPolicy
+import com.lumina.cleaner.ui.glass.PREF_KEY_LOW_POWER_MODE
 import com.lumina.cleaner.ui.glass.ProvideDeckFrameRateController
+import com.lumina.cleaner.ui.glass.rememberDevicePerformanceTier
+import com.lumina.cleaner.ui.glass.resolveDeckRenderPolicy
 import android.Manifest
 import android.content.Context
 import android.content.Intent
@@ -172,6 +177,7 @@ class MainActivity : ComponentActivity() {
         isBackgroundBlurEnabled = prefs.getBoolean("background_blur_enabled", true)
         applySecurityFlags(isBackgroundBlurEnabled)
         val initialThemeMode = AppThemeMode.fromCode(prefs.getInt("theme_mode", AppThemeMode.FOLLOW_SYSTEM.code))
+        val initialLowPowerMode = prefs.getBoolean(PREF_KEY_LOW_POWER_MODE, false)
         val hasCompletedOnboardingInit = prefs.getBoolean("has_completed_onboarding", false)
 
         // 窗口级防闪白预着色：在首帧渲染前即刻对齐当前保存的主题背景色，根治暗色模式冷启动与转场闪白
@@ -193,8 +199,20 @@ class MainActivity : ComponentActivity() {
             var themeMode by remember {
                 mutableStateOf(initialThemeMode)
             }
+            var lowPowerMode by remember {
+                mutableStateOf(initialLowPowerMode)
+            }
+            val perfTier = rememberDevicePerformanceTier()
+            val renderPolicy = remember(lowPowerMode, perfTier) {
+                resolveDeckRenderPolicy(
+                    lowPower = lowPowerMode,
+                    tier = perfTier,
+                    sdk = Build.VERSION.SDK_INT
+                )
+            }
 
             MundruTheme(themeMode = themeMode) {
+                CompositionLocalProvider(LocalDeckRenderPolicy provides renderPolicy) {
                 var hasCompletedOnboarding by remember {
                     mutableStateOf(prefs.getBoolean("has_completed_onboarding", false))
                 }
@@ -307,6 +325,11 @@ class MainActivity : ComponentActivity() {
                                     themeMode = newMode
                                     prefs.edit().putInt("theme_mode", newMode.code).apply()
                                 },
+                                lowPowerMode = lowPowerMode,
+                                onLowPowerModeChange = { enabled ->
+                                    lowPowerMode = enabled
+                                    prefs.edit().putBoolean(PREF_KEY_LOW_POWER_MODE, enabled).apply()
+                                },
                                 onShowTutorial = { showTutorial = true },
                                 tutorialSlideProgress = { tutorialSlideState.value }
                             )
@@ -362,6 +385,7 @@ class MainActivity : ComponentActivity() {
                     )
                 }
                     }
+                }
                 }
             }
         }

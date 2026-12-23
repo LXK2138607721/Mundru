@@ -7,6 +7,8 @@ import android.os.Build
 import androidx.annotation.RequiresApi
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -69,7 +71,8 @@ class LiquidBackdropState internal constructor(
     internal val blurredProgressStripLayer: GraphicsLayer?,
     internal val staticTopLayer: GraphicsLayer? = null,
     internal val staticTopBlurLayer: GraphicsLayer? = null,
-    internal val staticProgressBlurLayer: GraphicsLayer? = null
+    internal val staticProgressBlurLayer: GraphicsLayer? = null,
+    internal val glassEnabled: Boolean = true
 ) {
     internal val glassGraph = if (Build.VERSION.SDK_INT >= 33 && blurredTopStripLayer != null &&
         (BuildConfig.DECK_GLASS_GRAPH || BuildConfig.DECK_GLASS_COMPARE)
@@ -145,8 +148,9 @@ class LiquidBackdropState internal constructor(
 
 @Composable
 fun rememberLiquidBackdropState(shareTopBlur: Boolean = false): LiquidBackdropState {
+    val allowGlass = LocalDeckRenderPolicy.current.allowGlass
     val graphicsLayer = rememberGraphicsLayer()
-    val useStrips = shareTopBlur && Build.VERSION.SDK_INT >= 33 &&
+    val useStrips = allowGlass && shareTopBlur && Build.VERSION.SDK_INT >= 33 &&
         rememberDevicePerformanceTier() != DevicePerformanceTier.LOW
     val topStrip = if (useStrips) rememberGraphicsLayer() else null
     val progressStrip = if (useStrips) rememberGraphicsLayer() else null
@@ -155,11 +159,13 @@ fun rememberLiquidBackdropState(shareTopBlur: Boolean = false): LiquidBackdropSt
     val staticProgressBlur = if (useStrips) rememberGraphicsLayer() else null
     return remember(
         graphicsLayer, topStrip, progressStrip,
-        staticTop, staticTopBlur, staticProgressBlur
+        staticTop, staticTopBlur, staticProgressBlur,
+        allowGlass
     ) {
         LiquidBackdropState(
             graphicsLayer, topStrip, progressStrip,
-            staticTop, staticTopBlur, staticProgressBlur
+            staticTop, staticTopBlur, staticProgressBlur,
+            glassEnabled = allowGlass
         )
     }
 }
@@ -216,7 +222,7 @@ internal fun Modifier.liquidStaticTopBackdropSource(
 ): Modifier = this.drawWithContent {
     @Suppress("UNUSED_VARIABLE")
     val keyRead = invalidationKey
-    val active = enabled && state.staticTopLayer != null && shouldRecord()
+    val active = enabled && state.glassEnabled && state.staticTopLayer != null && shouldRecord()
     if (active) {
         val targetSize = IntSize(
             size.width.roundToInt().coerceAtLeast(1),
@@ -262,7 +268,7 @@ fun Modifier.liquidBackdropSource(
         }
     }
     .drawWithContent {
-        if (enabled) {
+        if (enabled && state.glassEnabled) {
             val resumeRefresh = state.resumeRefreshPending
             val wantStatic = preferStaticBlurStrips?.invoke() == true &&
                 state.staticTopLayer != null &&
@@ -493,6 +499,29 @@ fun LiquidGlassSurface(
     content: @Composable BoxScope.() -> Unit
 ) {
     val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
+    val allowGlass = LocalDeckRenderPolicy.current.allowGlass
+    if (!allowGlass) {
+        val simpleFill = remember(isDark) {
+            if (isDark) Color(0xFF1F2126) else Color(0xFFFFFFFF)
+        }
+        val simpleBorder = remember(isDark) {
+            if (isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.10f)
+        }
+        Box(
+            modifier = modifier
+                .clip(shape)
+                .background(simpleFill, shape)
+                .border(width = 1.dp, color = simpleBorder, shape = shape)
+                .then(
+                    if (onClick != null) {
+                        Modifier.clickable(onClick = onClick)
+                    } else Modifier
+                ),
+            contentAlignment = contentAlignment,
+            content = content
+        )
+        return
+    }
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
 
