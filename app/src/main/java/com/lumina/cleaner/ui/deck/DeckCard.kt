@@ -2,6 +2,7 @@ package com.lumina.cleaner.ui.deck
 
 import android.content.Context
 import android.graphics.drawable.Animatable
+import android.graphics.drawable.BitmapDrawable
 import android.os.Build
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -199,12 +200,14 @@ internal fun buildDeckCardImageRequest(
 }
 
 // Cache the moving face *and its shadow* in local coordinates. The two opposite insets
-// leave the measured size and hit box unchanged and give the shadow room in the texture.
-private val MovingCardLayer = Modifier.layout { measurable, constraints ->
+// leave the measured size and hit box unchanged and give the shadow room in the texture and right-edge curl.
+private fun movingCardLayer(bypassOffscreen: () -> Boolean): Modifier = Modifier.layout { measurable, constraints ->
     val gutter = 48.dp.roundToPx()
     val layer = measurable.measure(constraints.offset(gutter * 2, gutter * 2))
     layout(layer.width - gutter * 2, layer.height - gutter * 2) { layer.place(-gutter, -gutter) }
-}.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+}.graphicsLayer {
+    compositingStrategy = if (bypassOffscreen()) CompositingStrategy.Auto else CompositingStrategy.Offscreen
+}
     .then(
         if (BuildConfig.TRACE_DECK_RENDERING) {
             Modifier.drawWithContent {
@@ -214,8 +217,11 @@ private val MovingCardLayer = Modifier.layout { measurable, constraints ->
     )
     .padding(48.dp)
 
-/** 先在相片纸外框本地坐标中生成透明边缘，再对整个轮廓旋转、缩放和平移。 */
-private fun Modifier.smoothPhotoOutlineMask(outerRadiusProvider: () -> Float): Modifier =
+/** 先在相片纸外框本地坐标中生成透明边缘，再对整个轮廓旋转、缩放和平移。折角激活时跳过平面裁剪。 */
+private fun Modifier.smoothPhotoOutlineMask(
+    skipMask: () -> Boolean = { false },
+    outerRadiusProvider: () -> Float
+): Modifier =
     drawWithCache {
         val inset = minOf(1.25f, size.minDimension / 2f)
         val initialRadius = outerRadiusProvider()
@@ -260,6 +266,7 @@ private fun Modifier.smoothPhotoOutlineMask(outerRadiusProvider: () -> Float): M
                 }
             }
             drawContent()
+            if (skipMask()) return@onDrawWithContent
             MundruPerfTrace.deckRenderSection("card-outline-mask", size.width, size.height) {
                 if (Build.VERSION.SDK_INT >= 29 && clearPaint != null) {
                     drawContext.canvas.nativeCanvas.drawDoubleRoundRect(
@@ -303,11 +310,18 @@ fun DeckCard(
     lockGeometry: Boolean = false,
     paperFrameAlphaProvider: () -> Float = { 1f },
     geometrySlot: DeckCardGeometrySlot? = null,
+    curlEnabled: Boolean = false,
+    curlAmountProvider: () -> Float = { 0f },
+    curlInvalidStateProvider: () -> Boolean = { false },
+    onCurlDrawDiagnostic: ((eligible: Boolean, active: Boolean, reasonName: String) -> Unit)? = null,
     onImageLoaded: ((succeeded: Boolean) -> Unit)? = null,
     onInteractiveDraw: (() -> Unit)? = null
 ) {
     val interactiveDraw by rememberUpdatedState(onInteractiveDraw)
     val latestPaperFrameAlpha by rememberUpdatedState(paperFrameAlphaProvider)
+    val latestCurlAmount by rememberUpdatedState(curlAmountProvider)
+    val latestCurlInvalidState by rememberUpdatedState(curlInvalidStateProvider)
+    val latestOnCurlDiagnostic by rememberUpdatedState(onCurlDrawDiagnostic)
     val renderPolicy = LocalDeckRenderPolicy.current
     val isSimpleMode = renderPolicy.style == MotionStyle.SIMPLE
     val allowDepthBlur = renderPolicy.allowDepthBlur
@@ -404,6 +418,52 @@ fun DeckCard(
         }
     }
     val ready = remember(readyBitmap) { readyBitmap?.asImageBitmap() }
+    val bitmapSlot = remember(photo.id, cardCacheKey) { DeckCardBitmapSlot() }
+    if (readyBitmap != null && bitmapSlot.bitmap !== readyBitmap) {
+        bitmapSlot.update(readyBitmap, cardCacheKey, isAnimated = false)
+    }
+    DisposableEffect(bitmapSlot) {
+        onDispose { bitmapSlot.clear() }
+    }
+    val curlRenderer = if (curlEnabled && !isSimpleMode && renderPolicy.allowCurl) {
+        remember(photo.id) { PaperCurlRenderer() }
+    } else null
+    DisposableEffect(curlRenderer) {
+        onDispose { curlRenderer?.release() }
+    }
+    val lastCurlDiagRef = remember(photo.id) { arrayOfNulls<CurlFallbackReason>(1) }
+    val lastCurlActiveRef = remember(photo.id) { booleanArrayOf(false) }
+
+    fun evaluateCurlReason(canvasHardwareAccelerated: Boolean): CurlFallbackReason {
+        if (!curlEnabled || curlRenderer == null) return CurlFallbackReason.LOW_POWER_POLICY
+        val bmp = bitmapSlot.bitmap
+        val isHdrGainmap = if (bmp != null && Build.VERSION.SDK_INT >= 34 && !bmp.isRecycled) {
+            bmp.hasGainmap()
+        } else false
+        val input = CurlInput(
+            hasBitmap = bmp != null,
+            bitmapWidth = bmp?.width ?: 0,
+            bitmapHeight = bmp?.height ?: 0,
+            isBitmapRecycled = bmp?.isRecycled ?: true,
+            isAnimatedDrawable = animatedFace || bitmapSlot.isAnimated,
+            isCanvasHardwareAccelerated = canvasHardwareAccelerated,
+            isHardwareBitmap = bmp?.config == android.graphics.Bitmap.Config.HARDWARE,
+            isHardwareMeshAllowed = true,
+            bitmapMatchesCacheKey = bitmapSlot.cacheKey == cardCacheKey,
+            isHdrBitmap = isHdrGainmap,
+            isViewing = false,
+            isVortexActive = isVortexActive,
+            isTrashArcActive = false,
+            isReturning = false,
+            isUpOrDownActive = latestCurlInvalidState()
+        )
+        return PaperCurlModel.curlFallbackReason(photo, input, renderPolicy)
+    }
+
+    fun isCurlVisualActive(): Boolean {
+        if (curlRenderer == null || latestCurlAmount() <= PaperCurlModel.ACTIVE_EPSILON) return false
+        return evaluateCurlReason(canvasHardwareAccelerated = true) == CurlFallbackReason.NONE
+    }
 
     // 点击播放单次标志
     var badgeImageReady by remember(photo.id, cardImageRequest) { mutableStateOf(false) }
@@ -579,14 +639,15 @@ fun DeckCard(
     val cardFrameModifier = modifier
         .then(paperLayoutModifier)
         .then(trashGlowOverlayModifier)
-        .then(if (reuseMovingLayer && !isSimpleMode) MovingCardLayer else Modifier)
+        .then(if (reuseMovingLayer && !isSimpleMode) movingCardLayer { isCurlVisualActive() } else Modifier)
         .then(
             if (isSimpleMode) {
                 Modifier
             } else if (MundruPerfTrace.skipVortexCardShadow) {
                 Modifier.graphicsLayer {
                     val frameAlpha = latestPaperFrameAlpha().coerceIn(0f, 1f)
-                    shadowElevation = if (hideRimStroke() || frameAlpha <= 0.01f) 0f else 20.dp.toPx() * frameAlpha
+                    val curled = isCurlVisualActive()
+                    shadowElevation = if (curled || hideRimStroke() || frameAlpha <= 0.01f) 0f else 20.dp.toPx() * frameAlpha
                     shape = dynamicOuterShape
                     clip = false
                     ambientShadowColor = Color.Black.copy(alpha = 0.06f * frameAlpha)
@@ -595,7 +656,8 @@ fun DeckCard(
             } else {
                 Modifier.graphicsLayer {
                     val frameAlpha = latestPaperFrameAlpha().coerceIn(0f, 1f)
-                    shadowElevation = if (frameAlpha <= 0.01f) 0f else 20.dp.toPx() * frameAlpha
+                    val curled = isCurlVisualActive()
+                    shadowElevation = if (curled || frameAlpha <= 0.01f) 0f else 20.dp.toPx() * frameAlpha
                     shape = dynamicOuterShape
                     clip = false
                     ambientShadowColor = Color.Black.copy(alpha = 0.06f * frameAlpha)
@@ -605,11 +667,15 @@ fun DeckCard(
         )
         .then(
             if (isSimpleMode || !applySmoothOutline) Modifier
-            else if (reuseMovingLayer) Modifier.smoothPhotoOutlineMask {
-                activeGeomSlot.geometry?.outerRadiusPx ?: defaultOuterRadiusPx
-            }
+            else if (reuseMovingLayer) Modifier.drawWithContent {
+                drawContent()
+            }.then(
+                Modifier.smoothPhotoOutlineMask(skipMask = { isCurlVisualActive() }) {
+                    activeGeomSlot.geometry?.outerRadiusPx ?: defaultOuterRadiusPx
+                }
+            )
             else Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                .smoothPhotoOutlineMask {
+                .smoothPhotoOutlineMask(skipMask = { isCurlVisualActive() }) {
                     activeGeomSlot.geometry?.outerRadiusPx ?: defaultOuterRadiusPx
                 }
         )
@@ -686,6 +752,38 @@ fun DeckCard(
 
                 onDrawWithContent {
                     val frameAlpha = latestPaperFrameAlpha().coerceIn(0f, 1f)
+                    val curlAmt = if (curlRenderer != null) latestCurlAmount().coerceIn(0f, 1f) else 0f
+                    val nativeCanvas = drawContext.canvas.nativeCanvas
+                    val geomNow = activeGeomSlot.geometry
+                    if (curlRenderer != null && curlAmt > PaperCurlModel.ACTIVE_EPSILON && geomNow != null) {
+                        val reason = evaluateCurlReason(nativeCanvas.isHardwareAccelerated)
+                        val eligible = reason == CurlFallbackReason.NONE
+                        if (lastCurlDiagRef[0] != reason || lastCurlActiveRef[0] != eligible) {
+                            lastCurlDiagRef[0] = reason
+                            lastCurlActiveRef[0] = eligible
+                            latestOnCurlDiagnostic?.invoke(eligible, eligible, reason.name)
+                        }
+                        val bmp = bitmapSlot.bitmap
+                        if (eligible && bmp != null && !bmp.isRecycled) {
+                            curlRenderer.draw(
+                                canvas = nativeCanvas,
+                                bitmap = bmp,
+                                geometry = geomNow,
+                                paperColors = paperColors,
+                                amount = curlAmt,
+                                density = density.density,
+                                frameAlpha = frameAlpha,
+                                hideRimStroke = hideRimStroke()
+                            )
+                            // Draw content only for the rigid BottomStart file-size pill (photo box fades out under curl).
+                            drawContent()
+                            return@onDrawWithContent
+                        }
+                    } else if (lastCurlActiveRef[0]) {
+                        lastCurlActiveRef[0] = false
+                        lastCurlDiagRef[0] = CurlFallbackReason.NONE
+                    }
+
                     if (frameAlpha > 0.01f) {
                         drawRoundRect(
                             color = paperColors.surface,
@@ -744,14 +842,17 @@ fun DeckCard(
                 Box(
                     modifier = Modifier
                         .graphicsLayer {
-                            clip = true
+                            clip = !isCurlVisualActive()
                             shape = dynamicInnerShape
                         }
                 ) {
-                    // 底层静态图片 + 实况层（作为角标液态玻璃的兄弟采样底层；漩涡期间暂停离屏复录）
+                    // 底层静态图片 + 实况层（作为角标液态玻璃的兄弟采样底层；折角网格激活时隐藏平面照片避免重绘双影）
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
+                            .graphicsLayer {
+                                alpha = if (isCurlVisualActive()) 0f else 1f
+                            }
                             .then(
                                 if (showLoadingSurface) {
                                     Modifier.background(
@@ -791,6 +892,12 @@ fun DeckCard(
                                     val anim = drawable as? Animatable
                                     animatedFace = anim != null
                                     animatableDrawable = anim
+                                    val bmp = (drawable as? BitmapDrawable)?.bitmap
+                                    if (anim == null && bmp != null && !bmp.isRecycled) {
+                                        bitmapSlot.update(bmp, cardCacheKey, isAnimated = false)
+                                    } else {
+                                        bitmapSlot.update(null, cardCacheKey, isAnimated = anim != null)
+                                    }
                                     if (anim != null) {
                                         if (latestShouldPlayAnim) {
                                             if (!anim.isRunning) anim.start()
@@ -1032,11 +1139,7 @@ fun DeckCard(
         }
     }
 
-    Surface(
-        shape = dynamicOuterShape,
-        color = Color.Transparent,
-        modifier = cardFrameModifier
-    ) {
+    Box(modifier = cardFrameModifier) {
         cardInnerContent()
     }
 }

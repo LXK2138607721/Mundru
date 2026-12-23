@@ -239,4 +239,38 @@ class DeckStageMotionControllerTest {
         assertEquals(setOf(sameHeadId), controller.motionPool.keys)
         controller.dispose()
     }
+
+    @Test
+    fun `startExitingLeftGlide preserves Y, Z and curl release state seamlessly until completion or cancel`() = runBlocking(TestFrameClock()) {
+        val controller = DeckStageMotionController(this, null)
+        val rel = PaperCurlReleaseState(
+            startAmount = 0.45f,
+            startX = -220f,
+            startY = 18f,
+            startRotationZ = -7.7f,
+            targetX = -1120f,
+            vx = -1200f,
+            vy = 0f,
+            density = 3.25f
+        )
+        controller.startExitingLeftGlide(
+            photoId = 55L,
+            fromOffsetX = -420f,
+            hiddenBaseOffset = -1096f,
+            fromOffsetY = 14f,
+            fromRotZ = -11f,
+            curlRelease = rel
+        )
+        assertEquals(55L, controller.exitingLeftPhotoId)
+        assertEquals(14f, controller.exitingLeftStartY, 0.001f)
+        assertEquals(-11f, controller.exitingLeftStartRotZ, 0.001f)
+        assertSame(rel, controller.exitingLeftRelease)
+
+        controller.cancelExitingLeftGlide()
+        assertNull(controller.exitingLeftPhotoId)
+        assertNull(controller.exitingLeftRelease)
+        assertEquals(0f, controller.exitingLeftStartY, 0.001f)
+        assertEquals(0f, controller.exitingLeftStartRotZ, 0.001f)
+        controller.dispose()
+    }
 }

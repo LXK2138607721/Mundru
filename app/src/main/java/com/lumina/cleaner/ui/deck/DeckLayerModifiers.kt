@@ -263,11 +263,17 @@ internal fun Modifier.deckRoleLayerTransform(
                 activeFrontMotion.currentOffsetX <= 0f
             ) {
                 val exX = if (controller.exitingLeftSnappedRef[0]) controller.exitingLeftOffsetX.value else controller.exitingLeftFallbackXRef[0]
+                val rel = controller.exitingLeftRelease
+                val fracRem = if (rel != null) 1f - PaperCurlModel.exitProgress(exX, rel) else 1f
                 scaleX = 1f
                 scaleY = 1f
                 translationX = exX
-                translationY = 0f
-                rotationZ = if (simpleMode) 0f else exX * 0.035f
+                translationY = if (simpleMode) 0f else controller.exitingLeftStartY * fracRem
+                rotationZ = if (simpleMode) 0f else if (rel != null) {
+                    rel.startRotationZ * fracRem + (exX * 0.035f) * (1f - fracRem)
+                } else {
+                    exX * 0.035f
+                }
                 alpha = 1f
                 shadowElevation = 0f
             } else if ((role == DeckRole.PREVIOUS && promotedRoleOffset == 0) ||

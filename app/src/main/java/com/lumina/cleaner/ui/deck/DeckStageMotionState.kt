@@ -55,6 +55,10 @@ internal class DeckCardMotionState(val photoId: Long) {
     var downEligible: Boolean = false
     var downRawDx: Float = 0f
     var downRawDy: Float = 0f
+    val curlAmount = mutableFloatStateOf(0f)
+    var curlDirectionWeight: Float = 0f
+    var curlActiveLocked: Boolean = false
+    var curlReleaseState by mutableStateOf<PaperCurlReleaseState?>(null)
 
     fun resetDownGestureState() {
         downPull.floatValue = 0f
@@ -65,6 +69,13 @@ internal class DeckCardMotionState(val photoId: Long) {
         downEligible = false
         downRawDx = 0f
         downRawDy = 0f
+    }
+
+    fun resetCurlState() {
+        curlAmount.floatValue = 0f
+        curlDirectionWeight = 0f
+        curlActiveLocked = false
+        curlReleaseState = null
     }
 }
 
@@ -89,6 +100,12 @@ internal class DeckStageMotionController(
     val exitingLeftOffsetX = Animatable(0f)
     val exitingLeftSnappedRef = booleanArrayOf(true)
     val exitingLeftFallbackXRef = floatArrayOf(0f)
+    var exitingLeftStartY: Float = 0f
+        private set
+    var exitingLeftStartRotZ: Float = 0f
+        private set
+    var exitingLeftRelease: PaperCurlReleaseState? = null
+        private set
     private var exitingLeftJob: Job? = null
 
     var settlingReturnPhotoId by mutableStateOf<Long?>(null)
@@ -116,13 +133,26 @@ internal class DeckStageMotionController(
         exitingLeftJob = null
         exitingLeftPhotoId = null
         exitingLeftSnappedRef[0] = true
+        exitingLeftStartY = 0f
+        exitingLeftStartRotZ = 0f
+        exitingLeftRelease = null
     }
 
-    fun startExitingLeftGlide(photoId: Long, fromOffsetX: Float, hiddenBaseOffset: Float) {
+    fun startExitingLeftGlide(
+        photoId: Long,
+        fromOffsetX: Float,
+        hiddenBaseOffset: Float,
+        fromOffsetY: Float = 0f,
+        fromRotZ: Float = fromOffsetX * 0.035f,
+        curlRelease: PaperCurlReleaseState? = null
+    ) {
         exitingLeftJob?.cancel()
         exitingLeftPhotoId = photoId
         exitingLeftFallbackXRef[0] = fromOffsetX
         exitingLeftSnappedRef[0] = false
+        exitingLeftStartY = fromOffsetY
+        exitingLeftStartRotZ = fromRotZ
+        exitingLeftRelease = curlRelease
         val targetOff = hiddenBaseOffset - 24f
         val durationMs = DeckDepthModel.computeInterruptedLeftExitDurationMs(fromOffsetX, targetOff)
         exitingLeftJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -135,6 +165,9 @@ internal class DeckStageMotionController(
                 )
                 if (exitingLeftPhotoId == photoId) {
                     exitingLeftPhotoId = null
+                    exitingLeftRelease = null
+                    exitingLeftStartY = 0f
+                    exitingLeftStartRotZ = 0f
                 }
             } catch (_: CancellationException) {
             }
@@ -231,7 +264,10 @@ internal class DeckStageMotionController(
         cancelSettlingReturn()
         cancelIncomingReturnSettle()
         coordinator.clearPendingHandoff()
-        motionPool.values.forEach { it.resetDownGestureState() }
+        motionPool.values.forEach {
+            it.resetDownGestureState()
+            it.resetCurlState()
+        }
     }
 
     fun onBatchHeadChanged() {
@@ -247,7 +283,10 @@ internal class DeckStageMotionController(
         cancelIncomingReturnSettle()
         coordinator.clearPendingHandoff()
         motionPool.keys.retainAll { id -> id == currentPhotoId }
-        motionPool[currentPhotoId]?.resetDownGestureState()
+        motionPool[currentPhotoId]?.let {
+            it.resetDownGestureState()
+            it.resetCurlState()
+        }
     }
 
     fun syncWithDeck(
@@ -288,6 +327,7 @@ internal class DeckStageMotionController(
         if (resetNeeded) {
             motion.hasTriggeredThresholdHaptic = false
             motion.resetDownGestureState()
+            motion.resetCurlState()
             trashPullState?.floatValue = 0f
             trashThresholdState?.value = false
             setHorizontalSwipePause(coordinator, active = false, immediate = false)
@@ -299,6 +339,9 @@ internal class DeckStageMotionController(
         horizontalPauseSettleJob = null
         exitingLeftJob?.cancel()
         exitingLeftJob = null
+        exitingLeftRelease = null
+        exitingLeftStartY = 0f
+        exitingLeftStartRotZ = 0f
         settlingReturnJob?.cancel()
         settlingReturnJob = null
         incomingReturnJob?.cancel()

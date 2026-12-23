@@ -106,7 +106,9 @@ fun CardStack(
     val latestFrameRate by rememberUpdatedState(frameRate)
     val renderPolicy = LocalDeckRenderPolicy.current
     val isSimpleMode = renderPolicy.style == MotionStyle.SIMPLE
+    val curlFeatureEnabled = BuildConfig.PAPER_CURL_ENABLED && !isSimpleMode && renderPolicy.allowCurl
     val latestRenderPolicy by rememberUpdatedState(renderPolicy)
+    val latestCurlFeatureEnabled by rememberUpdatedState(curlFeatureEnabled)
     val coroutineScope = rememberCoroutineScope()
     val configuration = LocalConfiguration.current
     val density = LocalDensity.current
@@ -281,10 +283,16 @@ fun CardStack(
                         if (flushed.direction == ReleaseAction.COMMIT_LEFT &&
                             oldOffsetX > -(latestScreenW - latestPadPx) + 24f
                         ) {
+                            val oldOffsetY = oldMotion?.currentOffsetY ?: 0f
+                            val oldRotZ = oldOffsetX * 0.035f
+                            val oldCurlRel = oldMotion?.curlReleaseState
                             motionController.startExitingLeftGlide(
-                                flushed.fromPhotoId,
-                                oldOffsetX,
-                                latestHiddenBaseOffset
+                                photoId = flushed.fromPhotoId,
+                                fromOffsetX = oldOffsetX,
+                                hiddenBaseOffset = latestHiddenBaseOffset,
+                                fromOffsetY = oldOffsetY,
+                                fromRotZ = oldRotZ,
+                                curlRelease = oldCurlRel
                             )
                         } else if (flushed.direction == ReleaseAction.COMMIT_RIGHT &&
                             oldReturnStart != null &&
@@ -472,6 +480,16 @@ fun CardStack(
                         activeMotion.downRawDy = rawDy
                         activeMotion.downArm.value = downArm
                         activeMotion.downPull.floatValue = downPull
+
+                        val upPullForCurl = if (downWasEverArmed) 0f else DeckTrashArcModel.dragTrashPull(newX, newY, vThresh)
+                        if (latestCurlFeatureEnabled) {
+                            val dirW = PaperCurlModel.dragDirectionWeight(newX, newY, maxOf(upPullForCurl, downPull))
+                            activeMotion.curlDirectionWeight = dirW
+                            activeMotion.curlReleaseState = null
+                            activeMotion.curlAmount.floatValue = PaperCurlModel.dragCurl(-newX, cardWidthPx, dirW)
+                        } else if (activeMotion.curlAmount.floatValue != 0f) {
+                            activeMotion.resetCurlState()
+                        }
 
                         coordinator.onDragUpdate(
                             newX = newX,
@@ -700,6 +718,7 @@ fun CardStack(
                         when (action) {
                             ReleaseAction.COMMIT_RIGHT -> {
                                 activeMotion.resetDownGestureState()
+                                activeMotion.resetCurlState()
                                 trashPullState?.floatValue = 0f
                                 trashThresholdState?.value = false
                                 motionController.setHorizontalSwipePause(coordinator, active = true)
@@ -731,6 +750,7 @@ fun CardStack(
                             ReleaseAction.BOUNCE_RIGHT_FIRST -> {
                                 activeMotion.hasTriggeredThresholdHaptic = false
                                 activeMotion.resetDownGestureState()
+                                activeMotion.resetCurlState()
                                 trashPullState?.floatValue = 0f
                                 trashThresholdState?.value = false
                                 HapticFeedback.tick(context)
@@ -756,11 +776,26 @@ fun CardStack(
                                 val (nextTarget, nextHasPrev) = resolveTargetAfterCommit(
                                     latestPhotos, activePhoto.id, ReleaseAction.COMMIT_LEFT
                                 )
+                                val targetOffX = -(latestScreenW + latestPadPx + 24f)
+                                if (latestCurlFeatureEnabled) {
+                                    activeMotion.curlReleaseState = PaperCurlReleaseState(
+                                        startAmount = activeMotion.curlAmount.floatValue,
+                                        startX = dx,
+                                        startY = activeMotion.currentOffsetY,
+                                        startRotationZ = dx * 0.035f,
+                                        targetX = targetOffX,
+                                        vx = vx.coerceAtMost(0f),
+                                        vy = vy,
+                                        density = latestDensity
+                                    )
+                                } else {
+                                    activeMotion.resetCurlState()
+                                }
                                 coordinator.commitSwipe(
                                     commitSpring = commitSpring,
                                     animDepthProgress = activeMotion.depthProgress,
                                     animOffset = activeMotion.offsetX,
-                                    targetOffset = -(latestScreenW + latestPadPx + 24f),
+                                    targetOffset = targetOffX,
                                     targetDepthP = 1f,
                                     startOffset = dx,
                                     depthSpring = depthRiseSpring,
@@ -776,6 +811,7 @@ fun CardStack(
                                 )
                             }
                             ReleaseAction.COMMIT_UP -> {
+                                activeMotion.resetCurlState()
                                 val launchMode = decision.launch ?: TrashLaunchMode.UP_FLICK
                                 if (launchMode == TrashLaunchMode.UP_FLICK) {
                                     HapticFeedback.tick(context)
@@ -1116,6 +1152,51 @@ fun CardStack(
                     lockGeometry = lockCardGeometry,
                     paperFrameAlphaProvider = cardPaperAlphaProvider,
                     geometrySlot = cardGeometrySlot,
+                    curlEnabled = curlFeatureEnabled && (isVisualFront || isExitingLeft),
+                    curlAmountProvider = if (!curlFeatureEnabled) {
+                        { 0f }
+                    } else if (isExitingLeft) {
+                        {
+                            val rel = motionController.exitingLeftRelease
+                            if (rel != null) {
+                                val exX = if (motionController.exitingLeftSnappedRef[0]) {
+                                    motionController.exitingLeftOffsetX.value
+                                } else {
+                                    motionController.exitingLeftFallbackXRef[0]
+                                }
+                                PaperCurlModel.exitCurlAtX(exX, rel)
+                            } else 0f
+                        }
+                    } else if (isVisualFront) {
+                        {
+                            val rel = activeFrontMotion.curlReleaseState
+                            when {
+                                activeFrontMotion.returnStart != null || activeFrontMotion.trashArcStart != null -> 0f
+                                rel != null -> PaperCurlModel.exitCurlAtX(activeFrontMotion.currentOffsetX, rel)
+                                else -> PaperCurlModel.dragCurl(
+                                    leftDisplacementPx = -activeFrontMotion.currentOffsetX,
+                                    cardWidthPx = cardWidthPx,
+                                    directionWeight = activeFrontMotion.curlDirectionWeight
+                                )
+                            }
+                        }
+                    } else {
+                        { 0f }
+                    },
+                    curlInvalidStateProvider = {
+                        !isExitingLeft && (
+                            isViewingThisCard ||
+                                isVortexActive ||
+                                activeFrontMotion.returnStart != null ||
+                                activeFrontMotion.trashArcStart != null ||
+                                activeFrontMotion.downPull.floatValue > 0.005f
+                            )
+                    },
+                    onCurlDrawDiagnostic = if (BuildConfig.PAPER_CURL_ENABLED) {
+                        { eligible, active, reasonName ->
+                            android.util.Log.i("MundruCurl", "eligible=$eligible active=$active reason=$reasonName")
+                        }
+                    } else null,
                     onImageLoaded = onPhotoLoadedCallback,
                     onInteractiveDraw = onInteractiveDrawCallback?.takeIf {
                         isFront && gesturesEnabled && !isVortexActive && photo.id !in startupPlaceholderIds
