@@ -30,11 +30,13 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lumina.cleaner.ui.deck.DeckTrashArcModel
+import com.lumina.cleaner.ui.deck.TrashTargetAnchor
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
@@ -56,9 +58,10 @@ fun LiquidTrashPill(
     trashPullState: MutableFloatState,
     trashThresholdState: MutableState<Boolean>,
     impactTrigger: Int,
-    onCenterPositioned: (Offset) -> Unit,
+    onCenterPositioned: (Offset) -> Unit = {},
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    onAnchorPositioned: ((TrashTargetAnchor) -> Unit)? = null,
     staticBackdropCache: Boolean = false,
     backdropCacheKey: Any? = null,
     useSharedBlurredStrip: Boolean = false,
@@ -68,6 +71,30 @@ fun LiquidTrashPill(
     val impactScaleX = remember { Animatable(1f) }
     val impactScaleY = remember { Animatable(1f) }
     val rippleProgress = remember { Animatable(1f) }
+    val pillCenterRef = remember { arrayOfNulls<Offset>(1) }
+    val rowSizeRef = remember { intArrayOf(0, 0) }
+    val iconPosInRowRef = remember { floatArrayOf(0f, 0f, 0f, 0f) }
+
+    fun emitTrashAnchor() {
+        val center = pillCenterRef[0] ?: return
+        val rw = rowSizeRef[0]
+        val rh = rowSizeRef[1]
+        val ix = iconPosInRowRef[0]
+        val iy = iconPosInRowRef[1]
+        val iw = iconPosInRowRef[2]
+        val ih = iconPosInRowRef[3]
+        val ox = if (rw > 0 && iw > 0f) (ix + iw * 0.5f) - rw * 0.5f else 0f
+        val oy = if (rh > 0 && ih > 0f) (iy + ih * 0.5f) - rh * 0.5f else 0f
+        onCenterPositioned(center)
+        onAnchorPositioned?.invoke(
+            TrashTargetAnchor(
+                pillCenterX = center.x,
+                pillCenterY = center.y,
+                iconOffsetX = ox,
+                iconOffsetY = oy
+            )
+        )
+    }
 
     fun pullLidAngle(): Float =
         DeckTrashArcModel.lidOpenDegrees(trashPullState.floatValue, trashThresholdState.value)
@@ -126,7 +153,8 @@ fun LiquidTrashPill(
     Box(
         modifier = modifier
             .onGloballyPositioned { coords ->
-                onCenterPositioned(coords.boundsInRoot().center)
+                pillCenterRef[0] = coords.boundsInRoot().center
+                emitTrashAnchor()
             }
             .drawBehind {
                 val p = rippleProgress.value
@@ -181,19 +209,36 @@ fun LiquidTrashPill(
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier.padding(
-                    horizontal = if (trashCount > 0) 11.dp else 10.dp,
-                    vertical = 9.dp
-                )
+                modifier = Modifier
+                    .padding(
+                        horizontal = if (trashCount > 0) 11.dp else 10.dp,
+                        vertical = 9.dp
+                    )
+                    .onGloballyPositioned { coords ->
+                        rowSizeRef[0] = coords.size.width
+                        rowSizeRef[1] = coords.size.height
+                        emitTrashAnchor()
+                    }
             ) {
-                AnimatedTrashIcon(
-                    tint = iconTint,
-                    lidOpenDegrees = { pullLidAngle().takeIf { it > 0f } ?: lidAngle.value },
-                    tintOnDraw = {
-                        if (trashThresholdState.value || trashPullState.floatValue > 0.25f) TrashVermilion else iconTint
-                    },
-                    size = 20.dp
-                )
+                Box(
+                    modifier = Modifier.onGloballyPositioned { coords ->
+                        val pos = coords.positionInParent()
+                        iconPosInRowRef[0] = pos.x
+                        iconPosInRowRef[1] = pos.y
+                        iconPosInRowRef[2] = coords.size.width.toFloat()
+                        iconPosInRowRef[3] = coords.size.height.toFloat()
+                        emitTrashAnchor()
+                    }
+                ) {
+                    AnimatedTrashIcon(
+                        tint = iconTint,
+                        lidOpenDegrees = { pullLidAngle().takeIf { it > 0f } ?: lidAngle.value },
+                        tintOnDraw = {
+                            if (trashThresholdState.value || trashPullState.floatValue > 0.25f) TrashVermilion else iconTint
+                        },
+                        size = 20.dp
+                    )
+                }
                 if (trashCount > 0) {
                     RollingCounter(
                         count = trashCount,

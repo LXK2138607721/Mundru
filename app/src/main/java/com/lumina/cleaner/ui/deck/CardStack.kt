@@ -78,6 +78,7 @@ fun CardStack(
     onDoubleClickPhoto: (PhotoItem, Offset, DeckViewerSource?) -> Unit = { photo, _, source -> onClickPhoto(photo, source) },
     showFileSize: Boolean = false,
     trashTargetInRootProvider: () -> Offset? = { null },
+    trashAnchorProvider: (() -> TrashTargetAnchor?)? = null,
     trashPullState: MutableFloatState? = null,
     trashThresholdState: MutableState<Boolean>? = null,
     onTrashArcImpact: () -> Unit = {},
@@ -147,6 +148,7 @@ fun CardStack(
     val latestMotion by rememberUpdatedState(motion)
     val latestFrontBoundsRef by rememberUpdatedState(frontRestingBoundsRef)
     val latestTrashTargetProvider by rememberUpdatedState(trashTargetInRootProvider)
+    val latestTrashAnchorProvider by rememberUpdatedState(trashAnchorProvider)
     val latestOnSwipeLeft by rememberUpdatedState(onSwipeLeft)
     val latestOnSwipeRight by rememberUpdatedState(onSwipeRight)
     val latestOnSwipeUp by rememberUpdatedState(onSwipeUp)
@@ -680,12 +682,16 @@ fun CardStack(
                                 }
                                 val cardCenter = validBounds?.outerInRoot?.center
                                     ?: Offset(latestScreenW * 0.5f, latestScreenH * 0.5f)
-                                val targetCenter = latestTrashTargetProvider()
-                                    ?: Offset(latestScreenW * 0.88f, latestScreenH * 0.08f)
-
                                 val pull = DeckTrashArcModel.dragTrashPull(dx, dy, vThresh)
                                 val startScale = DeckTrashArcModel.dragScale(pull)
                                 val startRot = (dx * 0.02f) + pull * 4.5f
+                                val startRotX = DeckTrashArcModel.dragTiltXDegrees(pull)
+
+                                val targetCenter = latestTrashAnchorProvider?.invoke()
+                                    ?.resolveAtPull(pull, latestDensity)
+                                    ?.let { Offset(it.first, it.second) }
+                                    ?: latestTrashTargetProvider()
+                                    ?: Offset(latestScreenW * 0.88f, latestScreenH * 0.08f)
 
                                 val arc = DeckTrashArcModel.capture(
                                     startX = dx,
@@ -696,7 +702,9 @@ fun CardStack(
                                     vy = vy,
                                     startScale = startScale,
                                     startRotationZ = startRot,
-                                    density = latestDensity
+                                    density = latestDensity,
+                                    rawDx = dx,
+                                    startRotationX = startRotX
                                 )
                                 val simpleNow = latestRenderPolicy.style == MotionStyle.SIMPLE
                                 val arcDurationMs = if (simpleNow) 150 else arc.durationMillis
@@ -956,7 +964,7 @@ fun CardStack(
                     cacheVortexBlur = !isSimpleMode && visualSlot == 1 && isVortexActive && photo.canReuseDeckBitmap(),
                     depthLayer = if (Build.VERSION.SDK_INT >= 31) groupedCard?.depth(visualSlot >= 2) else null,
                     cacheMovingCard = !isSimpleMode && !isViewingThisCard &&
-                        ((isFront && motion.returnStart == null && motion.trashArcStart == null) || isExitingLeft),
+                        ((isFront && motion.returnStart == null) || isExitingLeft),
                     deferImage = role == DeckRole.FOURTH && promotedRoleOffset == 0 && (isVortexActive || !gesturesEnabled),
                     showLoadingSurface = photo.id in startupPlaceholderIds,
                     lockGeometry = lockCardGeometry,

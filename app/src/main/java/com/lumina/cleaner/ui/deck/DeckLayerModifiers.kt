@@ -73,6 +73,7 @@ internal fun GraphicsLayerScope.applyFrontMotionTransform(
             translationY = if (simpleMode) 0f else frame.y
             rotationZ = if (simpleMode) 0f else frame.rotation
             rotationX = 0f
+            rotationY = 0f
             alpha = 1f
         }
         trashing != null -> {
@@ -84,6 +85,7 @@ internal fun GraphicsLayerScope.applyFrontMotionTransform(
                 translationY = trashing.startY - (180f * densityPx * p)
                 rotationZ = 0f
                 rotationX = 0f
+                rotationY = 0f
                 alpha = (1f - p).coerceIn(0f, 1f)
             } else {
                 val frame = DeckTrashArcModel.frameAt(targetMotion.trashArcProgress.value, trashing, densityPx)
@@ -91,8 +93,10 @@ internal fun GraphicsLayerScope.applyFrontMotionTransform(
                 scaleY = frame.scaleY
                 translationX = frame.x + incomingExtraX * (1f - targetMotion.trashArcProgress.value)
                 translationY = frame.y
+                cameraDistance = 14f * densityPx
                 rotationZ = frame.rotationZ
-                rotationX = 0f
+                rotationX = frame.rotationX
+                rotationY = frame.rotationY
                 alpha = frame.alpha
             }
         }
@@ -109,6 +113,7 @@ internal fun GraphicsLayerScope.applyFrontMotionTransform(
                 translationY = targetMotion.currentOffsetY
                 rotationZ = 0f
                 rotationX = 0f
+                rotationY = 0f
                 alpha = 1f
             } else {
                 val bloom = vortexBloomProgress().coerceIn(0f, 1f)
@@ -121,6 +126,7 @@ internal fun GraphicsLayerScope.applyFrontMotionTransform(
                     translationY = targetMotion.currentOffsetY
                     rotationZ = if (MundruPerfTrace.alignVortexCards) 0f else -4f * (1f - bloom)
                     rotationX = 0f
+                    rotationY = 0f
                     alpha = (bloom / 0.28f).coerceIn(0f, 1f)
                 } else {
                     scaleX = 1f
@@ -129,6 +135,7 @@ internal fun GraphicsLayerScope.applyFrontMotionTransform(
                     translationY = targetMotion.currentOffsetY
                     cameraDistance = 14f * densityPx
                     rotationX = DeckTrashArcModel.dragTiltXDegrees(pull)
+                    rotationY = 0f
                     rotationZ = when {
                         pull > 0.05f -> (targetMotion.currentOffsetX * 0.02f) + pull * 4.5f
                         targetMotion.currentOffsetX < 0f -> targetMotion.currentOffsetX * 0.035f
@@ -235,6 +242,8 @@ internal fun Modifier.deckRoleLayerTransform(
             }
         }
         visualSlot < 0 -> {
+            rotationX = 0f
+            rotationY = 0f
             if (controller.exitingLeftPhotoId == photo.id &&
                 activeFrontMotion.returnStart == null &&
                 activeFrontMotion.currentOffsetX <= 0f
@@ -279,9 +288,13 @@ internal fun Modifier.deckRoleLayerTransform(
                 shadowElevation = 0f
             }
         }
-        else -> applyRearDepthTransform(
-            visualSlot, photo.id, promotedRoleOffset, currentPhotoId, activeFrontMotion, controller, density, bloom
-        )
+        else -> {
+            rotationX = 0f
+            rotationY = 0f
+            applyRearDepthTransform(
+                visualSlot, photo.id, promotedRoleOffset, currentPhotoId, activeFrontMotion, controller, density, bloom
+            )
+        }
     }
     compositingStrategy = if (flattenVortexCards && latestVortexActiveProvider() &&
         visualSlot in 1..2 && bloom < 1f && alpha < 1f

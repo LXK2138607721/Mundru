@@ -66,6 +66,7 @@ import com.lumina.cleaner.ui.deck.DeckIdleWorkPolicy
 import com.lumina.cleaner.ui.deck.DeckSessionState
 import com.lumina.cleaner.ui.deck.DeckViewerSource
 import com.lumina.cleaner.ui.deck.MainDeckStage
+import com.lumina.cleaner.ui.deck.TrashTargetAnchor
 import com.lumina.cleaner.ui.deck.deckCardMemoryCacheKey
 import com.lumina.cleaner.ui.deck.deckCardTargetWidthPx
 import com.lumina.cleaner.ui.glass.LocalDeckRenderPolicy
@@ -231,8 +232,8 @@ internal fun MainScreenHost(
     // AGSL 液态光学漩涡换批转场控制器
     val vortexState = rememberLiquidVortexState()
 
-    // 三段式上滑回收与顶部液态玻璃垃圾桶实时联动状态（Draw-Phase 零重组驱动，非状态坐标引用杜绝视差平移逐帧重组）
-    val trashTargetRef = remember { arrayOfNulls<Offset>(1) }
+    // 三段式上滑回收与顶部液态玻璃垃圾桶实时联动状态（Draw-Phase 零重组驱动，非状态锚点引用杜绝视差平移逐帧重组）
+    val trashAnchorRef = remember { arrayOfNulls<TrashTargetAnchor>(1) }
     val trashPullState = remember { mutableFloatStateOf(0f) }
     val trashThresholdState = remember { mutableStateOf(false) }
     var trashImpactTrigger by remember { mutableIntStateOf(0) }
@@ -688,7 +689,7 @@ internal fun MainScreenHost(
                 stableAmbientPhotoState = stableAmbientPhotoState,
                 lastAmbientSwitchMsRef = lastAmbientSwitchMsRef,
                 vortexState = vortexState,
-                trashTargetRef = trashTargetRef,
+                trashAnchorRef = trashAnchorRef,
                 trashPullState = trashPullState,
                 trashThresholdState = trashThresholdState,
                 trashImpactTrigger = trashImpactTrigger,

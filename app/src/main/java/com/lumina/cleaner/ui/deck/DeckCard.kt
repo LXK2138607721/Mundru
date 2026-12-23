@@ -495,8 +495,90 @@ fun DeckCard(
         }
     }
 
+    val trashGlowOverlayModifier = Modifier.drawWithCache {
+        val w = size.width.coerceAtLeast(1f)
+        val h = size.height.coerceAtLeast(1f)
+        val geom = activeGeomSlot.geometry
+        val insetPx = (geom?.insetPx ?: (DEFAULT_PAPER_INSET_DP * density.density).roundToInt()).toFloat()
+            .coerceIn(0f, minOf(w, h) * 0.45f)
+        val cornerPx = (geom?.outerRadiusPx ?: PhotoCornerRadius.toPx()).coerceIn(0f, minOf(w, h) * 0.5f)
+        val innerW = (w - insetPx * 2f).coerceAtLeast(1f)
+        val innerH = (h - insetPx * 2f).coerceAtLeast(1f)
+        val innerCornerPx = (geom?.innerRadiusPx ?: (cornerPx - insetPx)).coerceIn(0f, minOf(innerW, innerH) * 0.5f)
+        val outerCorner = CornerRadius(cornerPx, cornerPx)
+        val innerCorner = CornerRadius(innerCornerPx, innerCornerPx)
+
+        val trashStrokeWidth = 2.6.dp.toPx()
+        val trashInset = trashStrokeWidth * 0.5f
+        val trashCorner = CornerRadius((cornerPx - trashInset).coerceAtLeast(0f))
+        val trashTopLeft = Offset(trashInset, trashInset)
+        val trashSize = Size((w - trashInset * 2f).coerceAtLeast(1f), (h - trashInset * 2f).coerceAtLeast(1f))
+        val trashStroke = Stroke(width = trashStrokeWidth)
+        val trashWashBrush = Brush.verticalGradient(
+            colors = listOf(
+                paperColors.trashHighlight.copy(alpha = 0.28f),
+                Color.Transparent
+            ),
+            startY = 0f,
+            endY = h * 0.36f
+        )
+        val trashRimBrush = Brush.verticalGradient(
+            colors = listOf(
+                paperColors.trashHighlight.copy(alpha = 0.92f),
+                paperColors.trashHighlight.copy(alpha = 0.42f)
+            )
+        )
+        val paperRingPath = Path().apply {
+            fillType = PathFillType.EvenOdd
+            addRoundRect(RoundRect(0f, 0f, w, h, outerCorner))
+            addRoundRect(
+                RoundRect(
+                    left = insetPx,
+                    top = insetPx,
+                    right = insetPx + innerW,
+                    bottom = insetPx + innerH,
+                    cornerRadius = innerCorner
+                )
+            )
+        }
+
+        onDrawWithContent {
+            drawContent()
+            val glow = resolvedTrashGlow.value
+            if (glow <= 0.01f) return@onDrawWithContent
+            val frameAlpha = latestPaperFrameAlpha().coerceIn(0f, 1f)
+            if (frameAlpha <= 0.01f) return@onDrawWithContent
+            if (isSimpleMode) {
+                drawRoundRect(
+                    color = paperColors.trashHighlight,
+                    topLeft = trashTopLeft,
+                    size = trashSize,
+                    cornerRadius = trashCorner,
+                    alpha = glow * frameAlpha,
+                    style = trashStroke
+                )
+            } else {
+                clipPath(paperRingPath) {
+                    drawRect(
+                        brush = trashWashBrush,
+                        alpha = glow * frameAlpha
+                    )
+                }
+                drawRoundRect(
+                    brush = trashRimBrush,
+                    topLeft = trashTopLeft,
+                    size = trashSize,
+                    cornerRadius = trashCorner,
+                    alpha = glow * frameAlpha,
+                    style = trashStroke
+                )
+            }
+        }
+    }
+
     val cardFrameModifier = modifier
         .then(paperLayoutModifier)
+        .then(trashGlowOverlayModifier)
         .then(if (reuseMovingLayer && !isSimpleMode) MovingCardLayer else Modifier)
         .then(
             if (isSimpleMode) {
@@ -602,40 +684,6 @@ fun DeckCard(
                 )
                 val rimStroke = Stroke(width = 1.dp.toPx())
 
-                val trashStrokeWidth = 2.6.dp.toPx()
-                val trashInset = trashStrokeWidth * 0.5f
-                val trashCorner = CornerRadius((cornerPx - trashInset).coerceAtLeast(0f))
-                val trashTopLeft = Offset(trashInset, trashInset)
-                val trashSize = Size((w - trashInset * 2f).coerceAtLeast(1f), (h - trashInset * 2f).coerceAtLeast(1f))
-                val trashStroke = Stroke(width = trashStrokeWidth)
-                val trashWashBrush = Brush.verticalGradient(
-                    colors = listOf(
-                        paperColors.trashHighlight.copy(alpha = 0.28f),
-                        Color.Transparent
-                    ),
-                    startY = 0f,
-                    endY = h * 0.36f
-                )
-                val trashRimBrush = Brush.verticalGradient(
-                    colors = listOf(
-                        paperColors.trashHighlight.copy(alpha = 0.92f),
-                        paperColors.trashHighlight.copy(alpha = 0.42f)
-                    )
-                )
-                val paperRingPath = Path().apply {
-                    fillType = PathFillType.EvenOdd
-                    addRoundRect(RoundRect(0f, 0f, w, h, outerCorner))
-                    addRoundRect(
-                        RoundRect(
-                            left = innerLeft,
-                            top = innerTop,
-                            right = innerLeft + innerW,
-                            bottom = innerTop + innerH,
-                            cornerRadius = innerCorner
-                        )
-                    )
-                }
-
                 onDrawWithContent {
                     val frameAlpha = latestPaperFrameAlpha().coerceIn(0f, 1f)
                     if (frameAlpha > 0.01f) {
@@ -648,8 +696,6 @@ fun DeckCard(
                     drawContent()
                     interactiveDraw?.let { if (badgeImageReady) it() }
 
-                    val glow = resolvedTrashGlow.value
-                    val edgeAlpha = ((1f - glow * 1.15f).coerceIn(0f, 1f)) * frameAlpha
                     if (frameAlpha > 0.01f) {
                         drawRoundRect(
                             color = paperColors.innerMatBorder,
@@ -661,16 +707,7 @@ fun DeckCard(
                         )
                     }
                     if (isSimpleMode) {
-                        if (glow > 0.01f) {
-                            drawRoundRect(
-                                color = paperColors.trashHighlight,
-                                topLeft = trashTopLeft,
-                                size = trashSize,
-                                cornerRadius = trashCorner,
-                                alpha = glow * frameAlpha,
-                                style = trashStroke
-                            )
-                        } else if (frameAlpha > 0.01f) {
+                        if (frameAlpha > 0.01f) {
                             drawRoundRect(
                                 color = paperColors.outerBorder,
                                 topLeft = borderTopLeft,
@@ -680,41 +717,23 @@ fun DeckCard(
                                 style = borderStroke
                             )
                         }
-                    } else {
-                        if (!hideRimStroke() && edgeAlpha > 0.01f) {
-                            drawRoundRect(
-                                color = paperColors.outerBorder,
-                                topLeft = borderTopLeft,
-                                size = borderSize,
-                                cornerRadius = borderCorner,
-                                alpha = edgeAlpha,
-                                style = borderStroke
-                            )
-                            drawRoundRect(
-                                brush = rimBrush,
-                                topLeft = rimTopLeft,
-                                size = rimSize,
-                                cornerRadius = rimCorner,
-                                alpha = edgeAlpha,
-                                style = rimStroke
-                            )
-                        }
-                        if (glow > 0.01f && frameAlpha > 0.01f) {
-                            clipPath(paperRingPath) {
-                                drawRect(
-                                    brush = trashWashBrush,
-                                    alpha = glow * frameAlpha
-                                )
-                            }
-                            drawRoundRect(
-                                brush = trashRimBrush,
-                                topLeft = trashTopLeft,
-                                size = trashSize,
-                                cornerRadius = trashCorner,
-                                alpha = glow * frameAlpha,
-                                style = trashStroke
-                            )
-                        }
+                    } else if (!hideRimStroke() && frameAlpha > 0.01f) {
+                        drawRoundRect(
+                            color = paperColors.outerBorder,
+                            topLeft = borderTopLeft,
+                            size = borderSize,
+                            cornerRadius = borderCorner,
+                            alpha = frameAlpha,
+                            style = borderStroke
+                        )
+                        drawRoundRect(
+                            brush = rimBrush,
+                            topLeft = rimTopLeft,
+                            size = rimSize,
+                            cornerRadius = rimCorner,
+                            alpha = frameAlpha,
+                            style = rimStroke
+                        )
                     }
                 }
             }
