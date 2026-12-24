@@ -53,6 +53,7 @@ import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.CompositingStrategy as LayerCompositingStrategy
+import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
@@ -150,6 +151,8 @@ class DeckCardGeometrySlot {
 }
 
 private class BakedDepthBlurState {
+    var sourceLayer: GraphicsLayer? = null
+    var bakedLayer: GraphicsLayer? = null
     var sourceBitmap: Bitmap? = null
     var targetWidth: Int = -1
     var targetHeight: Int = -1
@@ -157,6 +160,12 @@ private class BakedDepthBlurState {
     var isDarkTheme: Boolean = false
     var baked: Boolean = false
 }
+
+internal fun PhotoItem.isOpaquePaperPhoto(): Boolean =
+    displayName.endsWith(".jpg", ignoreCase = true) ||
+        displayName.endsWith(".jpeg", ignoreCase = true) ||
+        displayName.endsWith(".heic", ignoreCase = true) ||
+        displayName.endsWith(".heif", ignoreCase = true)
 
 /**
  * 卡片内照片区显示画幅计算：
@@ -416,7 +425,10 @@ fun DeckCard(
     val tinyBlurBakedLayer = if (mayNeedDepthBlur && allowDepthBlur && !isSimpleMode && depthLayer == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         rememberGraphicsLayer()
     } else null
-    val bakedBlurState = remember(photo.id, cardCacheKey) { BakedDepthBlurState() }
+    // 烘焙状态严格绑定实际图层实例：跨层往返（如 NEXT→FRONT→PREVIOUS→FRONT→NEXT）或切换低功耗重建图层时自动重置并重录，杜绝空相纸
+    val bakedBlurState = remember(photo.id, cardCacheKey, tinyBlurSourceLayer, tinyBlurBakedLayer) {
+        BakedDepthBlurState()
+    }
     val staticQuarterBlurEffect = if (mayNeedDepthBlur && allowDepthBlur && !isSimpleMode && depthLayer == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         remember(density.density) {
             val qPx = (14f * density.density * 0.25f).coerceAtLeast(1.5f)
@@ -651,12 +663,16 @@ fun DeckCard(
                 val dstW = (size.width * 0.25f).roundToInt().coerceIn(32, 320)
                 val dstH = (size.height * 0.25f).roundToInt().coerceIn(32, 560)
                 val epoch = latestBlurResumeEpoch()
+                val layerSizeMismatch = tinyBlurBakedLayer.size.width != dstW || tinyBlurBakedLayer.size.height != dstH
                 if (!bakedBlurState.baked ||
+                    bakedBlurState.sourceLayer !== tinyBlurSourceLayer ||
+                    bakedBlurState.bakedLayer !== tinyBlurBakedLayer ||
                     bakedBlurState.sourceBitmap !== bmp ||
                     bakedBlurState.targetWidth != dstW ||
                     bakedBlurState.targetHeight != dstH ||
                     bakedBlurState.resumeEpoch != epoch ||
-                    bakedBlurState.isDarkTheme != isDarkTheme
+                    bakedBlurState.isDarkTheme != isDarkTheme ||
+                    layerSizeMismatch
                 ) {
                     val crop = computeCenterCropMapping(
                         sourceWidth = bmp.width.toFloat(),
@@ -686,6 +702,8 @@ fun DeckCard(
                     tinyBlurBakedLayer.record(size = IntSize(dstW, dstH)) {
                         drawLayer(tinyBlurSourceLayer)
                     }
+                    bakedBlurState.sourceLayer = tinyBlurSourceLayer
+                    bakedBlurState.bakedLayer = tinyBlurBakedLayer
                     bakedBlurState.sourceBitmap = bmp
                     bakedBlurState.targetWidth = dstW
                     bakedBlurState.targetHeight = dstH
@@ -693,17 +711,22 @@ fun DeckCard(
                     bakedBlurState.isDarkTheme = isDarkTheme
                     bakedBlurState.baked = true
                 }
-                val opaqueBlur = blurAlpha >= 0.985f
+                val bakedReady = bakedBlurState.baked &&
+                    tinyBlurBakedLayer.size.width == dstW &&
+                    tinyBlurBakedLayer.size.height == dstH
+                val opaqueBlur = bakedReady && blurAlpha >= 0.985f
                 if (!opaqueBlur) {
                     drawContent()
                 }
-                tinyBlurBakedLayer.alpha = if (opaqueBlur) 1f else blurAlpha
-                scale(
-                    scaleX = size.width / dstW.toFloat(),
-                    scaleY = size.height / dstH.toFloat(),
-                    pivot = Offset.Zero
-                ) {
-                    drawLayer(tinyBlurBakedLayer)
+                if (bakedReady) {
+                    tinyBlurBakedLayer.alpha = if (opaqueBlur) 1f else blurAlpha
+                    scale(
+                        scaleX = size.width / dstW.toFloat(),
+                        scaleY = size.height / dstH.toFloat(),
+                        pivot = Offset.Zero
+                    ) {
+                        drawLayer(tinyBlurBakedLayer)
+                    }
                 }
             }
         }
@@ -748,10 +771,7 @@ fun DeckCard(
     // 满血保留所有可见卡片的实体相纸工艺（哑光纵向色调、内凹微阴影、四边斜面高光与底影、后排柔和外投影，晋升零跳变）
     val drawFineCraft = !isSimpleMode
     val useFullCraftGradients = !isSimpleMode && (isFront || enableTrashGlow)
-    val isOpaquePhotoFormat = photo.displayName.endsWith(".jpg", ignoreCase = true) ||
-        photo.displayName.endsWith(".jpeg", ignoreCase = true) ||
-        photo.displayName.endsWith(".heic", ignoreCase = true) ||
-        photo.displayName.endsWith(".heif", ignoreCase = true)
+    val isOpaquePhotoFormat = photo.isOpaquePaperPhoto()
     val effectiveSoftShadowDp = if (isSimpleMode || cardShadowElevationDp > 0.01f) 0f else rearSoftShadowDp.coerceAtLeast(0f)
 
     val contentBoxModifier = Modifier.fillMaxSize()

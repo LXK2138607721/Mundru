@@ -27,6 +27,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.positionChanged
@@ -36,8 +37,10 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import com.lumina.cleaner.core.model.PhotoDisplayAspectCache
 import com.lumina.cleaner.core.model.PhotoItem
 import com.lumina.cleaner.core.util.HapticFeedback
 import com.lumina.cleaner.core.util.MundruPerfTrace
@@ -184,6 +187,8 @@ fun CardStack(
         { flattenVortexCards && latestVortexActive }
     }
     val latestGesturesEnabled by rememberUpdatedState(gesturesEnabled)
+    val latestWindowFocused by rememberUpdatedState(LocalWindowInfo.current.isWindowFocused)
+    val latestStartupPlaceholderIds by rememberUpdatedState(startupPlaceholderIds)
 
     DeckStageLifecycleEffects(
         controller = motionController,
@@ -269,7 +274,7 @@ fun CardStack(
 
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = true)
-                    if (latestVortexActive || !latestGesturesEnabled) return@awaitEachGesture
+                    if (latestVortexActive || !latestGesturesEnabled || !latestWindowFocused) return@awaitEachGesture
                     val downTimeMs = down.uptimeMillis
                     val downPos = down.position
 
@@ -399,7 +404,7 @@ fun CardStack(
                     var upUptimeMs = downTimeMs
                     var upConsumedByChild = false
                     var gestureCanceled = false
-                    val isPlaceholderPhoto = activePhoto.id in startupPlaceholderIds
+                    val isPlaceholderPhoto = activePhoto.id in latestStartupPlaceholderIds
                     val downBoundsSnapshot = if (wasFlushed) {
                         null
                     } else {
@@ -407,14 +412,27 @@ fun CardStack(
                             it.photoId == activePhoto.id && it.batchGeneration == activeBatchGen
                         }
                     }
-                    val stageOriginInRoot = stageLayoutRef[0]?.localToRoot(Offset.Zero)
-                    val downRootPos = stageLayoutRef[0]?.localToRoot(downPos)
+                    val stageLayout = stageLayoutRef[0]
+                    val stageOriginInRoot = stageLayout?.localToRoot(Offset.Zero)
+                    val downRootPos = stageLayout?.localToRoot(downPos)
+                    val knownActiveRatio = PhotoDisplayAspectCache.get(activePhoto.id)
+                        ?: activePhoto.aspectRatio.takeIf { activePhoto.width > 0 && activePhoto.height > 0 && it.isFinite() && it > 0f }
+                    var downOriginCheck = DownSlingGestureModel.checkDownOriginAgainstCard(
+                        downPosInStage = downPos,
+                        downRootPos = downRootPos,
+                        matchedRestingBounds = downBoundsSnapshot,
+                        stageWidthPx = stageLayout?.size?.width ?: 0,
+                        stageHeightPx = stageLayout?.size?.height ?: 0,
+                        horizontalPadPx = latestPadPx,
+                        knownAspectRatio = knownActiveRatio,
+                        density = latestDensity
+                    )
                     var downEligible = !isPlaceholderPhoto &&
                         latestGesturesEnabled &&
                         !latestVortexActive &&
+                        latestWindowFocused &&
                         !down.isConsumed &&
-                        (downBoundsSnapshot == null || downRootPos == null ||
-                            downBoundsSnapshot.outerInRoot.inflate(16f).contains(downRootPos))
+                        downOriginCheck == DownOriginCheck.ELIGIBLE
                     var downArm = DownArm.IDLE
                     var downWasEverArmed = false
                     var horizontalLocked = false
@@ -455,6 +473,25 @@ fun CardStack(
                         }
 
                         val prevArm = downArm
+                        if (downOriginCheck == DownOriginCheck.PENDING_BOUNDS && downRootPos != null && !horizontalLocked && !upLocked) {
+                            val freshBounds = latestFrontBoundsRef[0]?.takeIf {
+                                it.photoId == activePhoto.id && it.batchGeneration == activeBatchGen
+                            }
+                            if (freshBounds != null) {
+                                downOriginCheck = if (freshBounds.outerInRoot.inflate(16f).contains(downRootPos)) {
+                                    DownOriginCheck.ELIGIBLE
+                                } else {
+                                    DownOriginCheck.OUTSIDE
+                                }
+                                downEligible = downOriginCheck == DownOriginCheck.ELIGIBLE &&
+                                    activePhoto.id !in latestStartupPlaceholderIds &&
+                                    latestGesturesEnabled &&
+                                    !latestVortexActive &&
+                                    latestWindowFocused
+                            }
+                        } else if (downEligible && activePhoto.id in latestStartupPlaceholderIds) {
+                            downEligible = false
+                        }
                         val downBlocked = !downEligible || horizontalLocked || upLocked
                         downArm = DownSlingGestureModel.nextDownArm(prevArm, rawDx, rawDy, downThresholdNow, downBlocked)
                         if (downArm == DownArm.ARMED) {
@@ -469,13 +506,14 @@ fun CardStack(
                         val effDx = if (!activeHasPrev && (curX + stepDx) > 0f) stepDx * 0.28f else stepDx
                         val newX = curX + effDx
                         val newY = coordinator.dragLogicalY + stepDy
-                        val visualY = if (newY > 0f && isDownActive) {
-                            val damped = DownSlingGestureModel.dampedDownY(newY, downThresholdNow)
-                            val blend = DownSlingGestureModel.downConeBlendWeight(rawDx, rawDy)
-                            newY + (damped - newY) * blend
-                        } else {
-                            newY
-                        }
+                        val visualY = DownSlingGestureModel.visualDownY(
+                            newY = newY,
+                            rawDx = rawDx,
+                            rawDy = rawDy,
+                            threshold = downThresholdNow,
+                            downEligible = downEligible,
+                            upLocked = upLocked
+                        )
                         if (newX > 0f && motionController.exitingLeftPhotoId != null) {
                             motionController.cancelExitingLeftGlide()
                         }
@@ -548,7 +586,7 @@ fun CardStack(
                     try {
                         while (true) {
                             val event = awaitPointerEvent()
-                            if (latestVortexActive || !latestGesturesEnabled) {
+                            if (latestVortexActive || !latestGesturesEnabled || !latestWindowFocused) {
                                 downEligible = false
                                 gestureCanceled = true
                                 break
@@ -569,13 +607,19 @@ fun CardStack(
                                 lastChangePos = change.position
                                 upUptimeMs = change.uptimeMillis
                                 upConsumedByChild = change.isConsumed
+                                if (change.isConsumed || event.type != PointerEventType.Release) {
+                                    // Android ACTION_CANCEL / 系统手势接管 / 子控件消费终止：一律送入取消放弃路径，绝不提交任何动作
+                                    downEligible = false
+                                    gestureCanceled = true
+                                }
                                 break
                             }
 
-                            if (change.isConsumed && !isDragActive) {
-                                // 子级徽标（如 LIVE/HDR）已接管事件，立即放手绝不干扰
+                            if (change.isConsumed) {
+                                // 子级徽标或外层系统在拖拽前/中接管事件，立即放弃并清零待提交态
                                 downEligible = false
                                 upConsumedByChild = true
+                                gestureCanceled = true
                                 longPressJob?.cancel()
                                 break
                             }
@@ -647,7 +691,13 @@ fun CardStack(
                         val vThresh = latestVThreshold
                         val softSpring = spring<Float>(dampingRatio = 0.68f, stiffness = 380f)
 
-                        if (gestureCanceled || !latestGesturesEnabled || latestVortexActive) {
+                        val isCanceledNow = gestureCanceled ||
+                            upConsumedByChild ||
+                            !latestGesturesEnabled ||
+                            latestVortexActive ||
+                            !latestWindowFocused ||
+                            activePhoto.id in latestStartupPlaceholderIds
+                        if (isCanceledNow) {
                             activeMotion.hasTriggeredThresholdHaptic = false
                             activeMotion.resetDownGestureState()
                             trashPullState?.floatValue = 0f
@@ -692,8 +742,8 @@ fun CardStack(
                                 downThreshold = downThresholdNow,
                                 hasPreviousPhoto = activeHasPrev,
                                 density = latestDensity,
-                                canceled = false,
-                                downEligible = downEligible,
+                                canceled = gestureCanceled || upConsumedByChild,
+                                downEligible = downEligible && activePhoto.id !in latestStartupPlaceholderIds,
                                 horizontalLocked = horizontalLocked,
                                 downWasEverArmed = downWasEverArmed
                             ),

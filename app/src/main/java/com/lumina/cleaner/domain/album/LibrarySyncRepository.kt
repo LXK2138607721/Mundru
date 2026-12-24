@@ -126,7 +126,11 @@ internal class LibrarySyncRepository(
         batchPrewarmJob = null
     }
 
-    fun persistPhotoAction(onFailure: () -> Unit = {}, write: suspend () -> Unit) {
+    fun persistPhotoAction(
+        failureMessage: String = "无法写入相册整理记录，请重试",
+        onFailure: () -> Unit = {},
+        write: suspend () -> Unit
+    ) {
         // 任何强顺序数据库动作（回收/恢复/同步/批量写入）前先刷出缓冲中的左滑审阅，严格维持 FIFO 顺序
         photoMutationEpoch.incrementAndGet()
         reviewCoalescer.flushNow()
@@ -137,7 +141,7 @@ internal class LibrarySyncRepository(
                 throw e
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    onShowMessage("无法写入相册整理记录，请重试")
+                    onShowMessage(failureMessage)
                     onFailure()
                 }
                 throw e

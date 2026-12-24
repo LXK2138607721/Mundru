@@ -1,8 +1,10 @@
 package com.lumina.cleaner.ui.deck
 
 import androidx.compose.runtime.Immutable
+import androidx.compose.ui.geometry.Offset
 import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.roundToInt
 
 /**
  * 下拉反弹入桶上膛状态机。
@@ -16,6 +18,12 @@ enum class DownArm {
     PULLING,
     ARMED,
     DISARMED
+}
+
+internal enum class DownOriginCheck {
+    ELIGIBLE,
+    OUTSIDE,
+    PENDING_BOUNDS
 }
 
 @Immutable
@@ -149,6 +157,66 @@ object DownSlingGestureModel {
         if (!rawDx.isFinite() || !rawDy.isFinite() || rawDy <= 0f) return 0f
         val ratio = abs(rawDx) / rawDy
         return 1f - DeckTrashArcModel.smoothRange(ENTRY_CONE_RATIO, DeckDepthModel.HORIZONTAL_DIRECTION_RATIO, ratio)
+    }
+
+    /**
+     * 连续无跳变的下拉视觉纵位移：
+     * 仅依赖平滑锥权 [downConeBlendWeight] 在 0.42..0.60 之间 C1 连续过渡至原始 newY，
+     * 避免在 0.42/0.50 状态机边界发生单帧位移跳变（入桶判定仍严格遵循 [nextDownArm]）。
+     */
+    fun visualDownY(
+        newY: Float,
+        rawDx: Float,
+        rawDy: Float,
+        threshold: Float,
+        downEligible: Boolean,
+        upLocked: Boolean
+    ): Float {
+        if (!newY.isFinite() || newY <= 0f || !downEligible || upLocked) return safeFinite(newY)
+        val blend = downConeBlendWeight(rawDx, rawDy)
+        if (blend <= 0f) return newY
+        val damped = dampedDownY(newY, threshold)
+        return newY + (damped - newY) * blend
+    }
+
+    /**
+     * 按当前新首卡 ID/批次精确核验下拉起手点是否位于新卡纸面内：
+     * - 稳态直接命中实测 [matchedRestingBounds]；
+     * - 抢滑交接尚未落位 [matchedRestingBounds] 时，按当前新卡自身已知比例调用 [measurePaper] 计算舞台局部纸框，
+     *   绝不沿用上一张卡矩形；
+     * - 舞台尺寸或照片比例均未知时返回 [DownOriginCheck.PENDING_BOUNDS]（fail-closed，等待实测就绪后再放行）。
+     */
+    internal fun checkDownOriginAgainstCard(
+        downPosInStage: Offset,
+        downRootPos: Offset?,
+        matchedRestingBounds: DeckFrontCardBounds?,
+        stageWidthPx: Int,
+        stageHeightPx: Int,
+        horizontalPadPx: Float,
+        knownAspectRatio: Float?,
+        density: Float,
+        inflatePx: Float = 16f
+    ): DownOriginCheck {
+        if (matchedRestingBounds != null && downRootPos != null) {
+            return if (matchedRestingBounds.outerInRoot.inflate(inflatePx).contains(downRootPos)) {
+                DownOriginCheck.ELIGIBLE
+            } else {
+                DownOriginCheck.OUTSIDE
+            }
+        }
+        val pad = if (horizontalPadPx.isFinite() && horizontalPadPx >= 0f) horizontalPadPx else 0f
+        val validRatio = knownAspectRatio?.takeIf { it.isFinite() && it > 0f }
+        if (stageWidthPx > 0 && stageHeightPx > 0 && validRatio != null) {
+            val availW = (stageWidthPx - (pad * 2f).roundToInt()).coerceAtLeast(1)
+            val geom = measurePaper(availW, stageHeightPx, validRatio, density)
+            val outerInStage = geom.outer.translate(pad, 0f)
+            return if (outerInStage.inflate(inflatePx).contains(downPosInStage)) {
+                DownOriginCheck.ELIGIBLE
+            } else {
+                DownOriginCheck.OUTSIDE
+            }
+        }
+        return DownOriginCheck.PENDING_BOUNDS
     }
 
     /** 计算下拉方向连续蓄力拉力 q ∈ [0, 1] */

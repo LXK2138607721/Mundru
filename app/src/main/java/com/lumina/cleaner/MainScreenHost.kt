@@ -195,17 +195,25 @@ internal fun MainScreenHost(
     var showQuarterSheet by remember { mutableStateOf(false) }
     var showBatchEmptySheet by remember { mutableStateOf(false) }
     var availableQuarters by remember { mutableStateOf<List<QuarterBucket>>(emptyList()) }
+    var availableQuartersZoneId by remember { mutableStateOf<String?>(null) }
     val quarterSheetRequestRef = remember { intArrayOf(0) }
     val latestTrashIds by rememberUpdatedState(trashPhotoIds)
     val latestActiveScreen by rememberUpdatedState(activeScreen)
 
-    fun syncQuarterZoneIfNeeded() {
-        val currentBucket = selectedQuarterBucket ?: return
+    val latestQuarterSheetOpen by rememberUpdatedState(showQuarterSheet)
+
+    fun syncQuarterZoneIfNeeded(): Boolean {
+        val currentBucket = selectedQuarterBucket
+        if (currentBucket == null && !latestQuarterSheetOpen) return false
         val nowZone = ZoneId.systemDefault()
         if (quarterZoneId != nowZone.id) {
             quarterZoneId = nowZone.id
-            selectedQuarterBucket = currentBucket.recomputeForZone(nowZone)
+            if (currentBucket != null) {
+                selectedQuarterBucket = currentBucket.recomputeForZone(nowZone)
+            }
+            return true
         }
+        return false
     }
 
     DisposableEffect(activity) {
@@ -291,8 +299,16 @@ internal fun MainScreenHost(
         )
     }
 
-    fun persistPhotoAction(onFailure: () -> Unit = {}, write: suspend () -> Unit) {
-        libraryRepository.persistPhotoAction(onFailure = onFailure, write = write)
+    fun persistPhotoAction(
+        failureMessage: String = "无法写入相册整理记录，请重试",
+        onFailure: () -> Unit = {},
+        write: suspend () -> Unit
+    ) {
+        libraryRepository.persistPhotoAction(
+            failureMessage = failureMessage,
+            onFailure = onFailure,
+            write = write
+        )
     }
 
     fun openQuarterSheet(delayBeforeShowMs: Long) {
@@ -321,8 +337,9 @@ internal fun MainScreenHost(
             ) {
                 return@launch
             }
-            val quarters = withContext(Dispatchers.Default) {
-                samplingEngine.extractQuarterBuckets(activePhotos, capturedZone)
+            var activeZone = capturedZone
+            var quarters = withContext(Dispatchers.Default) {
+                samplingEngine.extractQuarterBuckets(activePhotos, activeZone)
             }
             if (quarterSheetRequestRef[0] != requestId ||
                 !latestHasPermission ||
@@ -343,8 +360,38 @@ internal fun MainScreenHost(
                     return@launch
                 }
             }
+            val publishZone = ZoneId.systemDefault()
+            if (publishZone.id != activeZone.id) {
+                activeZone = publishZone
+                quarterZoneId = publishZone.id
+                quarters = withContext(Dispatchers.Default) {
+                    samplingEngine.extractQuarterBuckets(activePhotos, activeZone)
+                }
+                if (quarterSheetRequestRef[0] != requestId ||
+                    !latestHasPermission ||
+                    latestInventoryRevision != capturedRevision ||
+                    latestActiveScreen != ActiveScreen.MAIN ||
+                    latestTrashIds.toSet() != capturedTrashIds
+                ) {
+                    return@launch
+                }
+            }
+            quarterZoneId = activeZone.id
+            availableQuartersZoneId = activeZone.id
             availableQuarters = quarters
             showQuarterSheet = true
+        }
+    }
+
+    LaunchedEffect(showQuarterSheet, quarterZoneId) {
+        if (showQuarterSheet) {
+            val nowZone = ZoneId.systemDefault()
+            if (quarterZoneId != nowZone.id) {
+                quarterZoneId = nowZone.id
+            }
+            if (availableQuartersZoneId != nowZone.id) {
+                openQuarterSheet(delayBeforeShowMs = 0L)
+            }
         }
     }
 
@@ -544,7 +591,13 @@ internal fun MainScreenHost(
                 }
                 isLoading = false
 
-                enrichmentController.launchBackgroundEnrichment(coroutineScope, result.batch, result.activePhotos, result.dHashMap)
+                enrichmentController.launchBackgroundEnrichment(
+                    scope = coroutineScope,
+                    batch = result.batch,
+                    activePhotos = result.activePhotos,
+                    dHashMap = result.dHashMap,
+                    allowBatchScan = latestRenderPolicy.style != MotionStyle.SIMPLE
+                )
             }
         }
     }
@@ -600,14 +653,26 @@ internal fun MainScreenHost(
         coldStartDeckLoad?.shrinkPlaceholdersTo(sessionState.visibleDeck, renderPolicy.warmCardCount)
     }
 
-    LaunchedEffect(sessionState.currentPhoto?.id, renderPolicy.style) {
-        if (renderPolicy.style == MotionStyle.SIMPLE && !isLoading && sessionState.currentPhoto != null) {
+    val prevEnrichStyleRef = remember { arrayOf(renderPolicy.style) }
+    LaunchedEffect(sessionState.currentPhoto?.id, sessionState.batchGeneration, renderPolicy.style, isLoading) {
+        val prevStyle = prevEnrichStyleRef[0]
+        prevEnrichStyleRef[0] = renderPolicy.style
+        if (isLoading || sessionState.currentPhoto == null) return@LaunchedEffect
+        if (renderPolicy.style == MotionStyle.SIMPLE) {
             enrichmentController.launchBackgroundEnrichment(
                 scope = coroutineScope,
                 batch = sessionState.visibleDeck,
                 activePhotos = allLibraryPhotos,
                 dHashMap = emptyMap(),
                 allowBatchScan = false
+            )
+        } else if (prevStyle == MotionStyle.SIMPLE) {
+            enrichmentController.launchBackgroundEnrichment(
+                scope = coroutineScope,
+                batch = sessionState.visibleDeck,
+                activePhotos = allLibraryPhotos,
+                dHashMap = emptyMap(),
+                allowBatchScan = true
             )
         }
     }
@@ -734,12 +799,20 @@ internal fun MainScreenHost(
                 },
                 onSwipeUp = { photo ->
                     if (viewingPhoto != null || activeScreen != ActiveScreen.MAIN || showModeSelector) return@MainDeckStage
-                    if (sessionState.visibleDeck.none { it.id == photo.id }) return@MainDeckStage
+                    val originalIndex = sessionState.visibleDeck.indexOfFirst { it.id == photo.id }
+                    if (originalIndex < 0) return@MainDeckStage
+                    val originalBatchGeneration = sessionState.batchGeneration
                     markDeckInteraction()
                     startupLoad?.markAdvanced(photo.id)
                     sessionState = sessionState.trashPhoto(photo)
                     persistPhotoAction(
+                        failureMessage = "移入回收站失败，已恢复照片",
                         onFailure = {
+                            sessionState = sessionState.restoreFailedTrash(
+                                photo = photo,
+                                expectedBatchGeneration = originalBatchGeneration,
+                                originalIndex = originalIndex
+                            )
                             syncLibrarySilentlyInBackground(pruneUpcomingDeck = false)
                         }
                     ) {
@@ -802,8 +875,10 @@ internal fun MainScreenHost(
                 onSelectQuarter = { quarterBucket ->
                     showQuarterSheet = false
                     quarterSheetRequestRef[0]++
+                    val nowZone = ZoneId.systemDefault()
+                    quarterZoneId = nowZone.id
                     currentMode = SamplingMode.QUARTER_CLEANUP
-                    selectedQuarterBucket = quarterBucket
+                    selectedQuarterBucket = quarterBucket?.recomputeForZone(nowZone)
                     selectedAlbumBucket = null
                     reloadBatch(SamplingMode.QUARTER_CLEANUP)
                 },

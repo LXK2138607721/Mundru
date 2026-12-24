@@ -143,4 +143,15 @@ class DeckCardCacheTest {
         assertEquals((targetW / (9f / 16f)).roundToInt(), specTall.height)
         assertEquals(specTall.cacheKey, deckCardMemoryCacheKey(tall17, targetW))
     }
+
+    @Test
+    fun `opaque paper photo classification excludes alpha-capable formats from ModulateAlpha`() {
+        assertTrue(photo.copy(displayName = "IMG_01.jpg").isOpaquePaperPhoto())
+        assertTrue(photo.copy(displayName = "IMG_02.JPEG").isOpaquePaperPhoto())
+        assertTrue(photo.copy(displayName = "IMG_03.heic").isOpaquePaperPhoto())
+        assertTrue(photo.copy(displayName = "IMG_04.HEIF").isOpaquePaperPhoto())
+        assertFalse(photo.copy(displayName = "STICKER.png").isOpaquePaperPhoto())
+        assertFalse(photo.copy(displayName = "ANIM.webp").isOpaquePaperPhoto())
+        assertFalse(photo.copy(displayName = "LOOP.gif").isOpaquePaperPhoto())
+    }
 }

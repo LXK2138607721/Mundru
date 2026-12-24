@@ -34,7 +34,7 @@ internal object PhotoViewerTransitionGeometry {
     ): PhotoViewerStartGeometry {
         val vw = viewportWidth.coerceAtLeast(1f)
         val vh = viewportHeight.coerceAtLeast(1f)
-        val safeRatio = imageAspectRatio.takeIf { it.isFinite() && it > 0f }?.coerceIn(0.15f, 6f) ?: (3f / 4f)
+        val safeRatio = imageAspectRatio.takeIf { it.isFinite() && it > 0f }?.coerceIn(0.05f, 20f) ?: (3f / 4f)
         val fitW = if (vw / vh > safeRatio) vh * safeRatio else vw
         val fitH = fitW / safeRatio
 
@@ -53,7 +53,7 @@ internal object PhotoViewerTransitionGeometry {
 
         val scaleW = sourceWidth / fitW
         val scaleH = sourceHeight / fitH
-        val startScale = max(scaleW, scaleH).coerceIn(0.15f, 4.0f)
+        val startScale = max(scaleW, scaleH).coerceIn(0.05f, 16.0f)
         val startX = (sourceLeft + sourceWidth * 0.5f) - vw * 0.5f
         val startY = (sourceTop + sourceHeight * 0.5f) - vh * 0.5f
         val localClipW = (sourceWidth / startScale).coerceIn(1f, fitW)

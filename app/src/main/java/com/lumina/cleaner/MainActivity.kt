@@ -507,7 +507,9 @@ class MainActivity : ComponentActivity() {
         permissionLauncher.launch(perms)
         // The system permission window is in a different process. Use that time instead of
         // competing with first-time indexing after the user grants access.
-        if (firstAccess && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && permissionWarmup == null) {
+        val lowPowerEnabled = getSharedPreferences("mundru_prefs", Context.MODE_PRIVATE)
+            .getBoolean(PREF_KEY_LOW_POWER_MODE, false)
+        if (firstAccess && !lowPowerEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && permissionWarmup == null) {
             val app = applicationContext
             val density = resources.displayMetrics.density
             permissionWarmup = lifecycleScope.launch(Dispatchers.Default) {

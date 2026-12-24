@@ -219,4 +219,42 @@ class DeckSessionStateTest {
         assertEquals(p3, state.currentPhoto)
         assertEquals(listOf(p3, p4), state.visibleDeck)
     }
+
+    @Test
+    fun `restoreFailedTrash rolls back cleanly on same batch and preserves subsequent swipes`() {
+        val p1 = photo(1, 100L)
+        val p2 = photo(2, 200L)
+        val p3 = photo(3, 300L)
+        val p4 = photo(4, 400L)
+
+        // 场景1：原地回滚当前项
+        var state = DeckSessionState.startBatch(listOf(p1, p2, p3, p4), batchGeneration = 7)
+        state = state.keepPhoto(p1.id) // currentIndex = 1 (p2)
+        val origIdx = state.visibleDeck.indexOfFirst { it.id == p2.id }
+        state = state.trashPhoto(p2) // visibleDeck = [p1, p3, p4], currentIndex = 1 (p3)
+        assertEquals(1, state.trashedInBatchCount)
+        assertEquals(200L, state.trashedBytesInBatch)
+
+        val restoredSame = state.restoreFailedTrash(p2, expectedBatchGeneration = 7, originalIndex = origIdx)
+        assertEquals(listOf(p1, p2, p3, p4), restoredSame.visibleDeck)
+        assertEquals(1, restoredSame.currentIndex)
+        assertEquals(p2, restoredSame.currentPhoto)
+        assertEquals(0, restoredSame.trashedInBatchCount)
+        assertEquals(0L, restoredSame.trashedBytesInBatch)
+        // 幂等性：重复恢复同一张照片无副作用
+        assertEquals(restoredSame, restoredSame.restoreFailedTrash(p2, expectedBatchGeneration = 7, originalIndex = origIdx))
+
+        // 场景2：失败回调到达前用户已经继续左滑到 p4，恢复 p2 到原位不应打断当前卡片 p4
+        val advanced = state.keepPhoto(p3.id) // visibleDeck = [p1, p3, p4], currentIndex = 2 (p4)
+        val restoredAfterAdvance = advanced.restoreFailedTrash(p2, expectedBatchGeneration = 7, originalIndex = origIdx)
+        assertEquals(listOf(p1, p2, p3, p4), restoredAfterAdvance.visibleDeck)
+        assertEquals(3, restoredAfterAdvance.currentIndex)
+        assertEquals(p4, restoredAfterAdvance.currentPhoto)
+        assertEquals(0, restoredAfterAdvance.trashedInBatchCount)
+        assertEquals(0L, restoredAfterAdvance.trashedBytesInBatch)
+
+        // 场景3：已切换至新批次（batchGeneration 变化），过期回滚必须忽略
+        val nextBatch = DeckSessionState.startBatch(listOf(p3, p4), batchGeneration = 8)
+        assertEquals(nextBatch, nextBatch.restoreFailedTrash(p2, expectedBatchGeneration = 7, originalIndex = origIdx))
+    }
 }

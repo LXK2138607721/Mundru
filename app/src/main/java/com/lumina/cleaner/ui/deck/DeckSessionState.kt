@@ -66,6 +66,34 @@ data class DeckSessionState(
         )
     }
 
+    /**
+     * 当移入回收站数据库事务失败时按批次与照片 ID 精准补偿：
+     * - 若用户已切入新批次或该照片已在牌堆中，幂等跳过绝不污染新批次；
+     * - 若用户在失败回调到达前已继续向后滑卡，在原位补回照片并同步右移 [currentIndex]，绝不覆盖或打断后续滑动；
+     * - 同步回退本轮回收计数与体积统计。
+     */
+    fun restoreFailedTrash(
+        photo: PhotoItem,
+        expectedBatchGeneration: Int,
+        originalIndex: Int
+    ): DeckSessionState {
+        if (batchGeneration != expectedBatchGeneration) return this
+        if (visibleDeck.any { it.id == photo.id }) return this
+        val insertPos = originalIndex.coerceIn(0, visibleDeck.size)
+        val updated = visibleDeck.toMutableList().apply { add(insertPos, photo) }
+        val nextIndex = if (insertPos < currentIndex) {
+            (currentIndex + 1).coerceAtMost(updated.size)
+        } else {
+            currentIndex.coerceAtMost(updated.size)
+        }
+        return copy(
+            visibleDeck = updated,
+            currentIndex = nextIndex,
+            trashedInBatchCount = (trashedInBatchCount - 1).coerceAtLeast(0),
+            trashedBytesInBatch = (trashedBytesInBatch - photo.size).coerceAtLeast(0L)
+        )
+    }
+
     /** 右滑返回上一张已保留的照片（绝不复活已回收照片） */
     fun returnToPrevious(): DeckSessionState {
         if (currentIndex <= 0) return this

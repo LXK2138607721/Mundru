@@ -287,12 +287,12 @@ internal fun Modifier.deckRoleLayerTransform(
                     val progress = activeFrontMotion.returnProgress.value
                     translationX = DeckReturnModel.previousX(progress, hiddenBaseOffset + returning.x, returning.vx)
                     alpha = DeckReturnModel.previousAlpha(progress, returning)
-                    shadowElevation = with(density) { DeckReturnModel.previousShadowDp(progress, returning).dp.toPx() }
+                    shadowElevation = if (simpleMode) 0f else with(density) { DeckReturnModel.previousShadowDp(progress, returning).dp.toPx() }
                 } else {
                     translationX = hiddenBaseOffset + activeFrontMotion.currentOffsetX
                     val isSwipingRight = activeFrontMotion.currentOffsetX > 0f
                     alpha = if (isSwipingRight) 1f else 0.001f
-                    shadowElevation = if (isSwipingRight) with(density) { 16.dp.toPx() } else 0f
+                    shadowElevation = if (!simpleMode && isSwipingRight) with(density) { 16.dp.toPx() } else 0f
                 }
                 ambientShadowColor = Color.Black.copy(alpha = 0.08f)
                 spotShadowColor = Color.Black.copy(alpha = 0.18f)
@@ -301,7 +301,7 @@ internal fun Modifier.deckRoleLayerTransform(
             } else if (promotedRoleOffset == 1 && role == DeckRole.FRONT && activeFrontMotion.currentOffsetX > 0f) {
                 translationX = hiddenBaseOffset + activeFrontMotion.currentOffsetX
                 alpha = 1f
-                shadowElevation = with(density) { 16.dp.toPx() }
+                shadowElevation = if (simpleMode) 0f else with(density) { 16.dp.toPx() }
                 ambientShadowColor = Color.Black.copy(alpha = 0.08f)
                 spotShadowColor = Color.Black.copy(alpha = 0.18f)
                 shape = CardCornerShape
@@ -321,7 +321,9 @@ internal fun Modifier.deckRoleLayerTransform(
             )
         }
     }
-    compositingStrategy = if (!simpleMode && (
+    // 仅在不透明照片格式（4 边条、外投影与烘焙内图几何互不重叠）使用 ModulateAlpha，透明 PNG/WebP 保持 Auto 整层合成防叠色
+    val allowModulateAlpha = !simpleMode && photo.isOpaquePaperPhoto()
+    compositingStrategy = if (allowModulateAlpha && (
         (visualSlot == 3 && alpha > 0.001f && alpha < 0.999f) ||
             (visualSlot in 1..2 && (flattenVortexCards || latestVortexActiveProvider()) &&
                 bloom < 1f && alpha > 0.001f && alpha < 0.999f)

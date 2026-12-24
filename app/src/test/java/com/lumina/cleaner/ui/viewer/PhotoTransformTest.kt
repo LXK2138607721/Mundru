@@ -109,4 +109,34 @@ class PhotoTransformTest {
         assertEquals(1016f, tallGeom.startLocalClipWidth * tallGeom.startScale, 0.5f)
         assertEquals(1806f, tallGeom.startLocalClipHeight * tallGeom.startScale, 0.5f)
     }
+
+    @Test fun `viewer transition covers exact source frame on extreme 10 by 1 and 1 by 10 panoramas`() {
+        val ultraWide = PhotoViewerTransitionGeometry.compute(
+            viewportWidth = 1224f,
+            viewportHeight = 2664f,
+            imageAspectRatio = 10f,
+            sourceLeft = 111f,
+            sourceTop = 1000f,
+            sourceWidth = 1002f,
+            sourceHeight = 564f,
+            hasSourceBounds = true
+        )
+        assertTrue("Expected startScale > 4.0 for 10:1 panorama, got ${ultraWide.startScale}", ultraWide.startScale > 4.0f)
+        assertEquals(1002f, ultraWide.startLocalClipWidth * ultraWide.startScale, 1.0f)
+        assertEquals(564f, ultraWide.startLocalClipHeight * ultraWide.startScale, 1.0f)
+
+        val ultraTall = PhotoViewerTransitionGeometry.compute(
+            viewportWidth = 1224f,
+            viewportHeight = 2664f,
+            imageAspectRatio = 0.1f,
+            sourceLeft = 111f,
+            sourceTop = 400f,
+            sourceWidth = 1002f,
+            sourceHeight = 1781f,
+            hasSourceBounds = true
+        )
+        assertTrue("Expected startScale > 3.5 for 1:10 long screenshot, got ${ultraTall.startScale}", ultraTall.startScale > 3.5f)
+        assertEquals(1002f, ultraTall.startLocalClipWidth * ultraTall.startScale, 1.0f)
+        assertEquals(1781f, ultraTall.startLocalClipHeight * ultraTall.startScale, 1.0f)
+    }
 }

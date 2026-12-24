@@ -1,5 +1,6 @@
 package com.lumina.cleaner.ui.deck
 
+import androidx.compose.ui.geometry.Offset
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -351,5 +352,123 @@ class DownSlingGestureTest {
         assertEquals(1f, wIn, 0.001f)
         assertTrue(wMid in 0.05f..0.95f)
         assertEquals(0f, wOut, 0.001f)
+    }
+
+    @Test
+    fun `canceled gesture across down, up, left and right strictly bounces`() {
+        val d = 3.25f
+        val dThresh = 100f * d
+        val hThresh = 50f * d
+        val vThresh = 55f * d
+        val samples = listOf(
+            ReleaseSample(0f, dThresh * 1.4f, 0f, dThresh * 1.4f, 0f, 800f * d, hThresh, vThresh, dThresh, true, d, canceled = true, downWasEverArmed = true) to DownArm.ARMED,
+            ReleaseSample(0f, -vThresh * 1.8f, 0f, -vThresh * 1.8f, 0f, -1500f * d, hThresh, vThresh, dThresh, true, d, canceled = true, downWasEverArmed = false) to DownArm.IDLE,
+            ReleaseSample(-hThresh * 2.5f, 0f, -hThresh * 2.5f, 0f, -1200f * d, 0f, hThresh, vThresh, dThresh, true, d, canceled = true, horizontalLocked = true) to DownArm.DISARMED,
+            ReleaseSample(hThresh * 2.5f, 0f, hThresh * 2.5f, 0f, 1200f * d, 0f, hThresh, vThresh, dThresh, true, d, canceled = true, horizontalLocked = true) to DownArm.DISARMED
+        )
+        for ((sample, arm) in samples) {
+            val decision = DownSlingGestureModel.resolveRelease(sample, arm)
+            assertEquals("Canceled gesture must always BOUNCE", ReleaseAction.BOUNCE, decision.action)
+            assertNull(decision.launch)
+        }
+    }
+
+    @Test
+    fun `handoff origin check validates against incoming card paper rect and fails closed when unknown`() {
+        val density = 3.25f
+        val stageW = 1224
+        val stageH = 2664
+        val horizontalPadPx = 24f * density
+        val centerX = stageW / 2f
+        val centerY = stageH / 2f
+        val outsidePos = Offset(centerX, centerY - 900f)
+        val centerPos = Offset(centerX, centerY)
+
+        // Incoming 16:9 wide card after a 9:16 tall card (matchedRestingBounds == null during handoff):
+        // Touch at y = centerY - 900f is inside the old tall card, but OUTSIDE the incoming wide card.
+        assertEquals(
+            DownOriginCheck.OUTSIDE,
+            DownSlingGestureModel.checkDownOriginAgainstCard(
+                downPosInStage = outsidePos,
+                downRootPos = outsidePos,
+                matchedRestingBounds = null,
+                stageWidthPx = stageW,
+                stageHeightPx = stageH,
+                horizontalPadPx = horizontalPadPx,
+                knownAspectRatio = 16f / 9f,
+                density = density
+            )
+        )
+        // Legitimate fast down-pull inside the incoming wide card MUST remain ELIGIBLE during handoff!
+        assertEquals(
+            DownOriginCheck.ELIGIBLE,
+            DownSlingGestureModel.checkDownOriginAgainstCard(
+                downPosInStage = centerPos,
+                downRootPos = centerPos,
+                matchedRestingBounds = null,
+                stageWidthPx = stageW,
+                stageHeightPx = stageH,
+                horizontalPadPx = horizontalPadPx,
+                knownAspectRatio = 16f / 9f,
+                density = density
+            )
+        )
+        // Unknown incoming ratio or unlaid-out stage MUST fail closed to PENDING_BOUNDS.
+        assertEquals(
+            DownOriginCheck.PENDING_BOUNDS,
+            DownSlingGestureModel.checkDownOriginAgainstCard(
+                downPosInStage = centerPos,
+                downRootPos = centerPos,
+                matchedRestingBounds = null,
+                stageWidthPx = stageW,
+                stageHeightPx = stageH,
+                horizontalPadPx = horizontalPadPx,
+                knownAspectRatio = null,
+                density = density
+            )
+        )
+        assertEquals(
+            DownOriginCheck.PENDING_BOUNDS,
+            DownSlingGestureModel.checkDownOriginAgainstCard(
+                downPosInStage = centerPos,
+                downRootPos = centerPos,
+                matchedRestingBounds = null,
+                stageWidthPx = 0,
+                stageHeightPx = stageH,
+                horizontalPadPx = horizontalPadPx,
+                knownAspectRatio = 16f / 9f,
+                density = density
+            )
+        )
+    }
+
+    @Test
+    fun `visualDownY stays C0 continuous across 0_42, 0_50 and 0_60 angle boundaries`() {
+        val thresh = 300f
+        val rawDy = 300f
+        var prevY = DownSlingGestureModel.visualDownY(
+            newY = rawDy,
+            rawDx = 0f,
+            rawDy = rawDy,
+            threshold = thresh,
+            downEligible = true,
+            upLocked = false
+        )
+        assertEquals(DownSlingGestureModel.dampedDownY(rawDy, thresh), prevY, 0.01f)
+        var maxJump = 0f
+        for (dxPx in 1..300) {
+            val curY = DownSlingGestureModel.visualDownY(
+                newY = rawDy,
+                rawDx = dxPx.toFloat(),
+                rawDy = rawDy,
+                threshold = thresh,
+                downEligible = true,
+                upLocked = false
+            )
+            maxJump = maxOf(maxJump, abs(curY - prevY))
+            prevY = curY
+        }
+        assertTrue("Expected smooth visualDownY without step jump, maxJump=$maxJump", maxJump <= 2.5f)
+        assertEquals(rawDy, prevY, 0.01f)
     }
 }
