@@ -637,4 +637,230 @@ class DownSlingGestureTest {
         )
         assertEquals(ReleaseAction.BOUNCE, releaseAfterEscape.action)
     }
+
+    @Test
+    fun `120Hz dense first-card repeated pull-down and retract with thumb arc and cumulative right drift always re-arms and slingshots`() {
+        val d = 3.25f
+        // Honor real stage geometry: D = 80dp (0.78D = 62.4dp -> hold cone half-width at 0.78D was only 31.2dp!)
+        val dThresh = DownSlingGestureModel.downThresholdPx(680f * d, d)
+        assertEquals(80f * d, dThresh, 0.01f)
+        val hThresh = 49f * d
+        val vThresh = 53f * d
+        val touchSlop = 8f * d
+
+        val tracker = DownPullCycleTracker()
+        var curX = 0f
+        var curY = 0f
+        var enteredArmedCount = 0
+        var prevVisualY = 0f
+        var maxVisualJumpPx = 0f
+
+        fun moveLinear(targetXDp: Float, targetYDp: Float, steps: Int) {
+            val startX = curX
+            val startY = curY
+            val endX = targetXDp * d
+            val endY = targetYDp * d
+            for (i in 1..steps) {
+                val t = i.toFloat() / steps
+                val nx = startX + (endX - startX) * t
+                val ny = startY + (endY - startY) * t
+                val sdx = nx - curX
+                val sdy = ny - curY
+                curX = nx
+                curY = ny
+                val prevArm = tracker.downArm
+                val arm = tracker.update(
+                    rawDx = curX,
+                    rawDy = curY,
+                    stepDx = sdx,
+                    stepDy = sdy,
+                    threshold = dThresh,
+                    touchSlop = touchSlop,
+                    density = d,
+                    downEligible = true,
+                    hasPreviousPhoto = false
+                )
+                if (prevArm != DownArm.ARMED && arm == DownArm.ARMED) {
+                    enteredArmedCount++
+                }
+                val visY = DownSlingGestureModel.visualDownY(
+                    newY = curY,
+                    rawDx = tracker.visualEffectiveDx(curX),
+                    rawDy = curY,
+                    threshold = dThresh,
+                    downEligible = true,
+                    upLocked = tracker.upLocked,
+                    dampingCap = tracker.downDampingCap
+                )
+                if (i > 1) {
+                    maxVisualJumpPx = maxOf(maxVisualJumpPx, abs(visY - prevVisualY))
+                }
+                prevVisualY = visY
+            }
+        }
+
+        // Cycle 1: The exact 120Hz killer — deep pull to (38dp, 165dp) then straight-up retract passing 72dp, 68dp, 64dp!
+        moveLinear(38f, 165f, steps = 40)
+        assertEquals(DownArm.ARMED, tracker.downArm)
+        assertEquals(1, enteredArmedCount)
+        moveLinear(38f, 0f, steps = 45)
+        assertFalse("Straight vertical retract must never horizontal-lock", tracker.horizontalLocked)
+        assertTrue("Straight vertical retract must never permanently DISARM", tracker.downArm != DownArm.DISARMED)
+
+        // Cycles 2..12: realistic right-handed thumb arc + cumulative rightward drift (+8dp/cycle -> +104dp total!)
+        // Includes full reset to -8dp AND partial reset to +34dp
+        var baseX = 38f
+        for (cycle in 2..12) {
+            val peakX = baseX + 18f
+            val peakY = 150f + (cycle % 3) * 20f
+            moveLinear(peakX, peakY, steps = 38)
+            assertEquals("Cycle $cycle must reach ARMED", DownArm.ARMED, tracker.downArm)
+            assertEquals("Cycle $cycle must fire haptic edge", cycle, enteredArmedCount)
+
+            // Retract along a slight outward thumb arc before settling near origin (cumulative +6dp right drift)
+            val midArcX = peakX + 5f
+            moveLinear(midArcX, 70f, steps = 25)
+            val resetY = if (cycle % 4 == 0) 34f else if (cycle % 3 == 0) -8f else 2f
+            baseX += 6f
+            moveLinear(baseX, resetY, steps = 20)
+
+            assertFalse("Cycle $cycle must not false-lock horizontal", tracker.horizontalLocked)
+            assertTrue("Cycle $cycle must not enter permanent DISARMED", tracker.downArm != DownArm.DISARMED)
+            assertEquals(1f, tracker.downDampingCap, 0.001f)
+        }
+
+        // Final cycle (Cycle 13): pull down past D and release on 1st card -> MUST commit DOWN_SLINGSHOT!
+        moveLinear(baseX + 10f, 125f, steps = 30)
+        assertEquals(DownArm.ARMED, tracker.downArm)
+        assertEquals(13, enteredArmedCount)
+        val decision = DownSlingGestureModel.resolveRelease(
+            ReleaseSample(
+                rawDx = curX,
+                rawDy = curY,
+                logicalDx = curX * 0.28f,
+                logicalDy = curY,
+                vx = 0f,
+                vy = 0f,
+                hThreshold = hThresh,
+                vThreshold = vThresh,
+                downThreshold = dThresh,
+                hasPreviousPhoto = false,
+                density = d,
+                downEligible = true,
+                horizontalLocked = tracker.horizontalLocked,
+                downWasEverArmed = tracker.downWasEverArmed,
+                downCycleAnchorX = tracker.cycleAnchorX
+            ),
+            arm = tracker.downArm
+        )
+        assertEquals(ReleaseAction.COMMIT_UP, decision.action)
+        assertEquals(TrashLaunchMode.DOWN_SLINGSHOT, decision.launch)
+        assertTrue("Visual Y should stay smooth across all 13 cycles, maxJumpPx=$maxVisualJumpPx", maxVisualJumpPx <= 12f * d)
+    }
+
+    @Test
+    fun `120Hz tracker preserves curved return to origin while locking post-arm horizontal, diagonal up-left and armed lateral escape`() {
+        val d = 3.25f
+        val dThresh = 80f * d
+        val hThresh = 49f * d
+        val vThresh = 53f * d
+        val touchSlop = 8f * d
+
+        fun runPath(
+            pointsDp: List<Pair<Float, Float>>,
+            hasPreviousPhoto: Boolean,
+            stepsPerSeg: Int = 25
+        ): Pair<DownPullCycleTracker, Pair<Float, Float>> {
+            val tracker = DownPullCycleTracker()
+            var cx = 0f
+            var cy = 0f
+            for ((txDp, tyDp) in pointsDp) {
+                val sx = cx
+                val sy = cy
+                val ex = txDp * d
+                val ey = tyDp * d
+                for (i in 1..stepsPerSeg) {
+                    val t = i.toFloat() / stepsPerSeg
+                    val nx = sx + (ex - sx) * t
+                    val ny = sy + (ey - sy) * t
+                    tracker.update(
+                        rawDx = nx,
+                        rawDy = ny,
+                        stepDx = nx - cx,
+                        stepDy = ny - cy,
+                        threshold = dThresh,
+                        touchSlop = touchSlop,
+                        density = d,
+                        downEligible = true,
+                        hasPreviousPhoto = hasPreviousPhoto
+                    )
+                    cx = nx
+                    cy = ny
+                }
+            }
+            return tracker to (cx to cy)
+        }
+
+        // 1. Deep pull with +52dp swing then curved arc all the way back to (-4dp, -6dp), then re-pull -> re-arms!
+        val (curved, curvedEnd) = runPath(
+            listOf(52f to 190f, 32f to 110f, 12f to 45f, -4f to -6f, -2f to 115f),
+            hasPreviousPhoto = false
+        )
+        assertFalse(curved.horizontalLocked)
+        assertEquals(DownArm.ARMED, curved.downArm)
+        val curvedRelease = DownSlingGestureModel.resolveRelease(
+            ReleaseSample(
+                curvedEnd.first, curvedEnd.second, curvedEnd.first, curvedEnd.second,
+                0f, 0f, hThresh, vThresh, dThresh, false, d,
+                downEligible = true, horizontalLocked = curved.horizontalLocked,
+                downWasEverArmed = curved.downWasEverArmed, downCycleAnchorX = curved.cycleAnchorX
+            ),
+            curved.downArm
+        )
+        assertEquals(ReleaseAction.COMMIT_UP, curvedRelease.action)
+        assertEquals(TrashLaunchMode.DOWN_SLINGSHOT, curvedRelease.launch)
+
+        // 2. Armed -> retract to origin -> deliberate horizontal left swipe (-58dp, 2dp) -> locked permanently!
+        val (leftAfterArm, _) = runPath(
+            listOf(0f to 160f, 0f to 0f, -58f to 2f, 0f to 160f),
+            hasPreviousPhoto = false
+        )
+        assertTrue(leftAfterArm.horizontalLocked)
+        assertEquals(DownArm.DISARMED, leftAfterArm.downArm)
+        assertEquals(0f, leftAfterArm.downDampingCap, 0.001f)
+
+        // 3. Armed -> retract to origin -> diagonal up-left swipe (-62dp, -35dp) -> locked permanently!
+        val (diagUpLeft, _) = runPath(
+            listOf(0f to 160f, 0f to 0f, -62f to -35f, 0f to 160f),
+            hasPreviousPhoto = true
+        )
+        assertTrue(diagUpLeft.horizontalLocked)
+        assertEquals(DownArm.DISARMED, diagUpLeft.downArm)
+
+        // 4. Armed -> deliberate sideways escape at constant depth (0, 110dp) -> (60dp, 106dp) -> permanently DISARMED!
+        val (lateralEscape, _) = runPath(
+            listOf(0f to 110f, 60f to 106f, 0f to 150f),
+            hasPreviousPhoto = true
+        )
+        assertEquals(DownArm.DISARMED, lateralEscape.downArm)
+        assertEquals(0f, lateralEscape.downDampingCap, 0.001f)
+
+        // 5. Pre-arm first card diagonal (90dp, 110dp) at 120Hz -> strictly locked, zero false trash!
+        val (firstDiag, firstEnd) = runPath(
+            listOf(90f to 110f),
+            hasPreviousPhoto = false
+        )
+        assertTrue(firstDiag.horizontalLocked)
+        assertEquals(DownArm.DISARMED, firstDiag.downArm)
+        val diagRelease = DownSlingGestureModel.resolveRelease(
+            ReleaseSample(
+                firstEnd.first, firstEnd.second, firstEnd.first * 0.28f, firstEnd.second,
+                0f, 0f, hThresh, vThresh, dThresh, false, d,
+                downEligible = true, horizontalLocked = firstDiag.horizontalLocked,
+                downWasEverArmed = firstDiag.downWasEverArmed, downCycleAnchorX = firstDiag.cycleAnchorX
+            ),
+            firstDiag.downArm
+        )
+        assertTrue(diagRelease.action != ReleaseAction.COMMIT_UP)
+    }
 }

@@ -435,11 +435,7 @@ fun CardStack(
                         latestWindowFocused &&
                         !down.isConsumed &&
                         downOriginCheck == DownOriginCheck.ELIGIBLE
-                    var downArm = DownArm.IDLE
-                    var downWasEverArmed = false
-                    var horizontalLocked = false
-                    var upLocked = false
-                    var downDampingCap = 1f
+                    val downTracker = DownPullCycleTracker()
                     var downThresholdNow = DownSlingGestureModel.downThresholdPx(
                         viewportHeightPx = stageHeightRef[0],
                         density = latestDensity
@@ -466,23 +462,11 @@ fun CardStack(
 
                         val dNow = latestDensity
                         downThresholdNow = DownSlingGestureModel.downThresholdPx(stageHeightRef[0], dNow)
-                        if (!horizontalLocked && DownSlingGestureModel.isHorizontalLockTriggered(
-                                rawDx = rawDx,
-                                rawDy = rawDy,
-                                density = dNow,
-                                downWasEverArmed = downWasEverArmed
-                            )
+                        if (downOriginCheck == DownOriginCheck.PENDING_BOUNDS &&
+                            downRootPos != null &&
+                            !downTracker.horizontalLocked &&
+                            !downTracker.upLocked
                         ) {
-                            horizontalLocked = true
-                        }
-                        if (!upLocked && !downWasEverArmed && rawDy < -touchSlop &&
-                            abs(rawDy) >= abs(rawDx) * DeckDepthModel.VERTICAL_UP_DIRECTION_RATIO
-                        ) {
-                            upLocked = true
-                        }
-
-                        val prevArm = downArm
-                        if (downOriginCheck == DownOriginCheck.PENDING_BOUNDS && downRootPos != null && !horizontalLocked && !upLocked) {
                             val freshBounds = latestFrontBoundsRef[0]?.takeIf {
                                 it.photoId == activePhoto.id && it.batchGeneration == activeBatchGen
                             }
@@ -501,21 +485,26 @@ fun CardStack(
                         } else if (downEligible && activePhoto.id in latestStartupPlaceholderIds) {
                             downEligible = false
                         }
-                        val downBlocked = !downEligible || horizontalLocked || upLocked
-                        downArm = DownSlingGestureModel.nextDownArm(prevArm, rawDx, rawDy, downThresholdNow, downBlocked)
-                        if (downArm == DownArm.ARMED) {
-                            downWasEverArmed = true
-                        }
-                        val isDownActive = !downBlocked && (downArm == DownArm.PULLING || downArm == DownArm.ARMED)
-                        val downPull = DownSlingGestureModel.downDragPull(rawDx, rawDy, downThresholdNow, isDownActive)
-                        downDampingCap = DownSlingGestureModel.nextDownDampingCap(
-                            previousCap = downDampingCap,
+                        val prevArm = downTracker.downArm
+                        val downArm = downTracker.update(
                             rawDx = rawDx,
                             rawDy = rawDy,
-                            stepDistancePx = kotlin.math.hypot(stepDx, stepDy),
+                            stepDx = stepDx,
+                            stepDy = stepDy,
                             threshold = downThresholdNow,
-                            downDisabled = downBlocked || downArm == DownArm.DISARMED
+                            touchSlop = touchSlop,
+                            density = dNow,
+                            downEligible = downEligible,
+                            hasPreviousPhoto = activeHasPrev
                         )
+                        val horizontalLocked = downTracker.horizontalLocked
+                        val upLocked = downTracker.upLocked
+                        val downWasEverArmed = downTracker.downWasEverArmed
+                        val downBlocked = !downEligible || horizontalLocked || upLocked
+                        val isDownActive = !downBlocked && (downArm == DownArm.PULLING || downArm == DownArm.ARMED)
+                        val downEffDx = downTracker.effectiveDx(rawDx)
+                        val downVisualDx = downTracker.visualEffectiveDx(rawDx)
+                        val downPull = DownSlingGestureModel.downDragPull(downEffDx, rawDy, downThresholdNow, isDownActive)
 
                         val hThresh = latestHThreshold
                         val vThresh = latestVThreshold
@@ -525,12 +514,12 @@ fun CardStack(
                         val newY = coordinator.dragLogicalY + stepDy
                         val visualY = DownSlingGestureModel.visualDownY(
                             newY = newY,
-                            rawDx = rawDx,
+                            rawDx = downVisualDx,
                             rawDy = rawDy,
                             threshold = downThresholdNow,
                             downEligible = downEligible,
                             upLocked = upLocked,
-                            dampingCap = downDampingCap
+                            dampingCap = downTracker.downDampingCap
                         )
                         if (newX > 0f && motionController.exitingLeftPhotoId != null) {
                             motionController.cancelExitingLeftGlide()
@@ -540,7 +529,7 @@ fun CardStack(
                         activeMotion.downHorizontalLocked = horizontalLocked
                         activeMotion.downUpLocked = upLocked
                         activeMotion.downWasEverArmed = downWasEverArmed
-                        activeMotion.downRawDx = rawDx
+                        activeMotion.downRawDx = downEffDx
                         activeMotion.downRawDy = rawDy
                         activeMotion.downArm.value = downArm
                         activeMotion.downPull.floatValue = downPull
@@ -762,10 +751,11 @@ fun CardStack(
                                 density = latestDensity,
                                 canceled = gestureCanceled || upConsumedByChild,
                                 downEligible = downEligible && activePhoto.id !in latestStartupPlaceholderIds,
-                                horizontalLocked = horizontalLocked,
-                                downWasEverArmed = downWasEverArmed
+                                horizontalLocked = downTracker.horizontalLocked,
+                                downWasEverArmed = downTracker.downWasEverArmed,
+                                downCycleAnchorX = downTracker.cycleAnchorX
                             ),
-                            arm = downArm
+                            arm = downTracker.downArm
                         )
                         val action = decision.action
 
@@ -898,9 +888,13 @@ fun CardStack(
                                         scaleY = sc,
                                         rotationX = DownSlingGestureModel.downDragTiltXDegrees(pull),
                                         rotationY = 0f,
-                                        rotationZ = DownSlingGestureModel.downDragRotationZDegrees(finalRawDx, downThresholdNow, pull),
+                                        rotationZ = DownSlingGestureModel.downDragRotationZDegrees(
+                                            downTracker.effectiveDx(finalRawDx),
+                                            downThresholdNow,
+                                            pull
+                                        ),
                                         pull = pull,
-                                        rawDx = finalRawDx
+                                        rawDx = downTracker.effectiveDx(finalRawDx)
                                     )
                                 } else {
                                     val sc = DeckTrashArcModel.dragScale(pull)

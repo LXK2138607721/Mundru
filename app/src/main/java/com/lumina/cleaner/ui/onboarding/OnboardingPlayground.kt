@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.lumina.cleaner.core.util.HapticFeedback
 import com.lumina.cleaner.ui.deck.DeckDepthModel
+import com.lumina.cleaner.ui.deck.DownPullCycleTracker
 import com.lumina.cleaner.ui.deck.DeckTrashArcModel
 import com.lumina.cleaner.ui.deck.DownArm
 import com.lumina.cleaner.ui.deck.DownSlingGestureModel
@@ -185,10 +186,7 @@ internal fun OnboardingPlayground(
                         velocityTracker.addPosition(down.uptimeMillis, down.position)
                         var dragging = false
                         var thresholdTicked = false
-                        var horizontalLocked = false
-                        var upLocked = false
-                        var downWasEverArmed = false
-                        var downArm = DownArm.IDLE
+                        val downTracker = DownPullCycleTracker()
                         var rawDx = 0f
                         var rawDy = 0f
                         var logicalX = 0f
@@ -228,44 +226,45 @@ internal fun OnboardingPlayground(
                                 }
                                 if (dragging) {
                                     change.consume()
-                                    if (!horizontalLocked && DownSlingGestureModel.isHorizontalLockTriggered(
-                                            rawDx = rawDx,
-                                            rawDy = rawDy,
-                                            density = density.density,
-                                            downWasEverArmed = downWasEverArmed
-                                        )
-                                    ) {
-                                        horizontalLocked = true
-                                    }
-                                    if (!upLocked && !downWasEverArmed && rawDy < -slop &&
-                                        abs(rawDy) >= abs(rawDx) * DeckDepthModel.VERTICAL_UP_DIRECTION_RATIO
-                                    ) {
-                                        upLocked = true
-                                    }
-                                    val prevArm = downArm
-                                    val downBlocked = horizontalLocked || upLocked
-                                    downArm = DownSlingGestureModel.nextDownArm(prevArm, rawDx, rawDy, downThresholdPx, downBlocked)
-                                    if (downArm == DownArm.ARMED) downWasEverArmed = true
+                                    val prevArm = downTracker.downArm
+                                    val downArm = downTracker.update(
+                                        rawDx = rawDx,
+                                        rawDy = rawDy,
+                                        stepDx = delta.x,
+                                        stepDy = delta.y,
+                                        threshold = downThresholdPx,
+                                        touchSlop = slop,
+                                        density = density.density,
+                                        downEligible = true,
+                                        hasPreviousPhoto = true
+                                    )
+                                    val downBlocked = downTracker.horizontalLocked || downTracker.upLocked
                                     val isDownActive = !downBlocked && (downArm == DownArm.PULLING || downArm == DownArm.ARMED)
-                                    val downPullNow = DownSlingGestureModel.downDragPull(rawDx, rawDy, downThresholdPx, isDownActive)
+                                    val downEffDx = downTracker.effectiveDx(rawDx)
+                                    val downVisualDx = downTracker.visualEffectiveDx(rawDx)
+                                    val downPullNow = DownSlingGestureModel.downDragPull(downEffDx, rawDy, downThresholdPx, isDownActive)
 
                                     val lockedUp = activeDragAxis == DemoDragAxis.VERTICAL_UP
                                     val newX = logicalX
                                     val newY = if (logicalY > 0f && isDownActive) {
                                         val damped = DownSlingGestureModel.dampedDownY(logicalY, downThresholdPx)
-                                        val w = DownSlingGestureModel.downConeBlendWeight(rawDx, rawDy)
+                                        val w = minOf(
+                                            DownSlingGestureModel.downConeBlendWeight(downVisualDx, rawDy),
+                                            downTracker.downDampingCap
+                                        )
                                         logicalY + (damped - logicalY) * w
                                     } else if (logicalY > 0f) {
                                         logicalY * 0.20f
                                     } else {
                                         logicalY
                                     }
-                                    val isUpDom = !downWasEverArmed && (lockedUp || (newY < -10f && abs(newY) >= abs(newX) * 0.72f))
+                                    val isUpDom = !downTracker.downWasEverArmed &&
+                                        (lockedUp || (newY < -10f && abs(newY) >= abs(newX) * 0.72f))
                                     val leftPull = if (!lockedUp && !isDownActive && newX < 0f) (-newX / (hThresholdPx * 2.1f)).coerceIn(0f, 1f) else 0f
                                     val upPull = if (isUpDom && newY < 0f) (-newY / (vThresholdPx * 1.6f)).coerceIn(0f, 1f) else 0f
                                     val pullingRightNow = !isUpDom && !isDownActive && newX > 1f
                                     val crossed = if (lockedUp) {
-                                        !downWasEverArmed && newY < -vThresholdPx
+                                        !downTracker.downWasEverArmed && newY < -vThresholdPx
                                     } else {
                                         newX < -hThresholdPx || newX > hThresholdPx ||
                                             (isUpDom && newY < -vThresholdPx) ||
@@ -320,16 +319,17 @@ internal fun OnboardingPlayground(
                                 density = density.density,
                                 canceled = false,
                                 downEligible = true,
-                                horizontalLocked = horizontalLocked,
-                                downWasEverArmed = downWasEverArmed
+                                horizontalLocked = downTracker.horizontalLocked,
+                                downWasEverArmed = downTracker.downWasEverArmed,
+                                downCycleAnchorX = downTracker.cycleAnchorX
                             ),
-                            arm = downArm
+                            arm = downTracker.downArm
                         )
                         val lockedUp = activeDragAxis == DemoDragAxis.VERTICAL_UP
                         val isDownCommit = decision.action == ReleaseAction.COMMIT_UP &&
                             decision.launch == TrashLaunchMode.DOWN_SLINGSHOT
-                        val isUpAxis = !downWasEverArmed && (lockedUp || (dy < -minFlickDispPx && abs(dy) >= abs(dx) * 0.72f))
-                        val isUp = !isDownCommit && !downWasEverArmed && isUpAxis && dy < -minFlickDispPx && (dy < -vThresholdPx || vel.y < -340f)
+                        val isUpAxis = !downTracker.downWasEverArmed && (lockedUp || (dy < -minFlickDispPx && abs(dy) >= abs(dx) * 0.72f))
+                        val isUp = !isDownCommit && !downTracker.downWasEverArmed && isUpAxis && dy < -minFlickDispPx && (dy < -vThresholdPx || vel.y < -340f)
                         val isLeft = !lockedUp && !isUp && !isDownCommit && dx < -minFlickDispPx && (dx < -hThresholdPx || vel.x < -320f)
                         val isRight = !lockedUp && !isUp && !isDownCommit && dx > minFlickDispPx && (dx > hThresholdPx || vel.x > 320f)
 

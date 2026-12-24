@@ -48,7 +48,8 @@ data class ReleaseSample(
     val canceled: Boolean = false,
     val downEligible: Boolean = true,
     val horizontalLocked: Boolean = false,
-    val downWasEverArmed: Boolean = false
+    val downWasEverArmed: Boolean = false,
+    val downCycleAnchorX: Float = 0f
 )
 
 @Immutable
@@ -127,7 +128,8 @@ object DownSlingGestureModel {
         rawDx: Float,
         rawDy: Float,
         threshold: Float,
-        blocked: Boolean
+        blocked: Boolean,
+        allowConeExitReset: Boolean = false
     ): DownArm {
         if (blocked || !threshold.isFinite() || threshold <= 0f || !rawDx.isFinite() || !rawDy.isFinite()) {
             return DownArm.DISARMED
@@ -145,8 +147,12 @@ object DownSlingGestureModel {
                     rawDy <= DISARM_DISTANCE_FRACTION * threshold -> {
                         if (inEntryCone) DownArm.PULLING else DownArm.IDLE
                     }
-                    // 仍停留在保持线外却横向偏出 0.50 保持锥：视为侧滑取消，本指永久禁用
-                    !inHoldCone -> DownArm.DISARMED
+                    // 仍停留在保持线外却离开 0.50 保持锥：
+                    // 若正在从深拉高点竖直回撤复位（allowConeExitReset=true），仅退膛回 IDLE 允许下轮重上膛；
+                    // 否则视为横向侧滑取消，本指永久禁用
+                    !inHoldCone -> {
+                        if (allowConeExitReset) DownArm.IDLE else DownArm.DISARMED
+                    }
                     else -> DownArm.ARMED
                 }
             }
@@ -328,9 +334,10 @@ object DownSlingGestureModel {
         val vyD = safeFinite(sample.vy) / d
         val rawDx = safeFinite(sample.rawDx)
         val rawDy = safeFinite(sample.rawDy)
+        val evalDx = if (sample.downWasEverArmed) rawDx - safeFinite(sample.downCycleAnchorX) else rawDx
         val validThreshold = sample.downThreshold.isFinite() && sample.downThreshold > 0f
         val pastHoldLine = validThreshold && rawDy > DISARM_DISTANCE_FRACTION * sample.downThreshold
-        val insideHoldCone = rawDy > 0f && abs(rawDx) <= HOLD_CONE_RATIO * rawDy
+        val insideHoldCone = rawDy > 0f && abs(evalDx) <= HOLD_CONE_RATIO * rawDy
         val notRetractingUp = vyD > RETRACT_UP_VELOCITY_DP_PER_SEC
 
         return if (sample.downEligible &&
@@ -344,5 +351,210 @@ object DownSlingGestureModel {
         } else {
             ReleaseDecision(ReleaseAction.BOUNCE)
         }
+    }
+}
+
+/**
+ * 单指下拉周期跟踪器（主舞台与手势教学共用）：
+ * - 首轮未上膛前严格使用初始起手点原始位移 (cycleAnchorX = 0)，零放宽首卡斜滑与前置 16dp 横向锁；
+ * - 一旦完成过有效垂直上膛，记录本轮深拉峰值点，精准区分「竖直回撤复位」与「横向侧滑取消 / 原点横滑」：
+ *   1. 从深拉高点沿竖直回撤通道上推时，经过 0.78D..D 窄锥口仅退膛回 IDLE/PULLING，绝不误锁永久 DISARMED 或横向锁；
+ *   2. 竖直回撤至保持线以内且纵位移持续回落时平滑更新本轮基准 cycleAnchorX（横滑或重新下拉即冻结），消除多轮往复累计横偏；
+ *   3. 保持线外侧滑取消、或复位后明确横向滑动 (>= 48dp 且命中 0.60 横向锥) 仍立即永久锁死并平滑退出阻尼。
+ */
+internal class DownPullCycleTracker {
+    var downArm: DownArm = DownArm.IDLE
+        private set
+    var downWasEverArmed: Boolean = false
+        private set
+    var horizontalLocked: Boolean = false
+        private set
+    var upLocked: Boolean = false
+        private set
+    var downDampingCap: Float = 1f
+        private set
+    var cycleAnchorX: Float = 0f
+        private set
+    var visualAnchorX: Float = 0f
+        private set
+
+    private var armedInCurrentCycle: Boolean = false
+    private var armedPeakDx: Float = 0f
+    private var armedPeakDy: Float = 0f
+    private var seenRetractBelowHoldLine: Boolean = false
+    private var retractMinDx: Float = 0f
+    private var retractMinDy: Float = Float.POSITIVE_INFINITY
+
+    fun update(
+        rawDx: Float,
+        rawDy: Float,
+        stepDx: Float,
+        stepDy: Float,
+        threshold: Float,
+        touchSlop: Float,
+        density: Float,
+        downEligible: Boolean,
+        hasPreviousPhoto: Boolean
+    ): DownArm {
+        val d = if (density.isFinite() && density > 0f) density else DeckDepthModel.REFERENCE_GESTURE_DENSITY
+        val safeDx = if (rawDx.isFinite()) rawDx else 0f
+        val safeDy = if (rawDy.isFinite()) rawDy else 0f
+        val safeStepDx = if (stepDx.isFinite()) stepDx else 0f
+        val safeStepDy = if (stepDy.isFinite()) stepDy else 0f
+        val stepDist = kotlin.math.hypot(safeStepDx, safeStepDy)
+        val validThreshold = threshold.isFinite() && threshold > 0f
+
+        val isVerticalRetractFromPeak = if (armedInCurrentCycle && armedPeakDy > 0f) {
+            val retractDy = armedPeakDy - safeDy
+            val lateralFromPeak = abs(safeDx - armedPeakDx)
+            val withinPeakRetractCone = retractDy >= 4f * d &&
+                lateralFromPeak <= maxOf(
+                    DownSlingGestureModel.HORIZONTAL_LOCK_MIN_DP * d,
+                    DownSlingGestureModel.HOLD_CONE_RATIO * retractDy
+                )
+            if (!seenRetractBelowHoldLine) {
+                withinPeakRetractCone
+            } else {
+                // 已撤回至保持线以内：仅当仍继续竖直向上回撤、或停在回撤最低点附近未发生横向逃逸时视为回撤中
+                val lateralFromMin = abs(safeDx - retractMinDx)
+                val movingUpVertically = safeDy < retractMinDy &&
+                    lateralFromMin <= maxOf(
+                        DownSlingGestureModel.HORIZONTAL_LOCK_MIN_DP * d,
+                        DeckDepthModel.HORIZONTAL_DIRECTION_RATIO * (retractMinDy - safeDy)
+                    )
+                val lingeringNearMin = lateralFromMin < DownSlingGestureModel.HORIZONTAL_LOCK_AFTER_ARM_MIN_DP * d &&
+                    safeDy < retractMinDy + 12f * d
+                withinPeakRetractCone && (movingUpVertically || lingeringNearMin)
+            }
+        } else {
+            false
+        }
+
+        if (armedInCurrentCycle && !horizontalLocked && downArm != DownArm.DISARMED && validThreshold) {
+            val holdLine = DownSlingGestureModel.DISARM_DISTANCE_FRACTION * threshold
+            if (!seenRetractBelowHoldLine) {
+                if (safeDy <= holdLine && isVerticalRetractFromPeak) {
+                    seenRetractBelowHoldLine = true
+                    retractMinDy = safeDy
+                    retractMinDx = safeDx
+                    cycleAnchorX = safeDx
+                }
+            } else {
+                val lateralFromMin = abs(safeDx - retractMinDx)
+                if (safeDy < retractMinDy &&
+                    lateralFromMin <= maxOf(
+                        DownSlingGestureModel.HORIZONTAL_LOCK_MIN_DP * d,
+                        DeckDepthModel.HORIZONTAL_DIRECTION_RATIO * (retractMinDy - safeDy)
+                    )
+                ) {
+                    // 持续竖直向上复位：跟踪真实复位起点
+                    retractMinDy = safeDy
+                    retractMinDx = safeDx
+                    cycleAnchorX = safeDx
+                } else if (safeDy >= retractMinDy + 12f * d ||
+                    lateralFromMin >= DownSlingGestureModel.HORIZONTAL_LOCK_AFTER_ARM_MIN_DP * d
+                ) {
+                    // 开始重新下拉或出现明确横向移动：立刻冻结本轮横向基准
+                    armedInCurrentCycle = false
+                    armedPeakDy = 0f
+                    seenRetractBelowHoldLine = false
+                    retractMinDy = Float.POSITIVE_INFINITY
+                }
+            }
+        }
+
+        val effDx = if (downWasEverArmed) safeDx - cycleAnchorX else safeDx
+
+        if (!horizontalLocked) {
+            val triggered = if (!downWasEverArmed) {
+                DownSlingGestureModel.isHorizontalLockTriggered(safeDx, safeDy, d, downWasEverArmed = false)
+            } else if (isVerticalRetractFromPeak) {
+                false
+            } else {
+                val cycleHorizontal = DownSlingGestureModel.isHorizontalLockTriggered(
+                    rawDx = effDx,
+                    rawDy = safeDy,
+                    density = d,
+                    downWasEverArmed = true
+                )
+                val visibleDx = if (!hasPreviousPhoto && safeDx > 0f) safeDx * 0.28f else abs(safeDx)
+                val visibleHorizontal = visibleDx >= DownSlingGestureModel.HORIZONTAL_LOCK_AFTER_ARM_MIN_DP * d &&
+                    abs(safeDx) >= abs(safeDy) * DeckDepthModel.HORIZONTAL_DIRECTION_RATIO
+                cycleHorizontal || visibleHorizontal
+            }
+            if (triggered) {
+                horizontalLocked = true
+            }
+        }
+
+        if (!upLocked && !downWasEverArmed && safeDy < -touchSlop &&
+            abs(safeDy) >= abs(safeDx) * DeckDepthModel.VERTICAL_UP_DIRECTION_RATIO
+        ) {
+            upLocked = true
+        }
+
+        val downBlocked = !downEligible || horizontalLocked || upLocked
+        val prevArm = downArm
+        val nextArm = DownSlingGestureModel.nextDownArm(
+            previous = prevArm,
+            rawDx = effDx,
+            rawDy = safeDy,
+            threshold = threshold,
+            blocked = downBlocked,
+            allowConeExitReset = isVerticalRetractFromPeak
+        )
+        downArm = nextArm
+
+        if (nextArm == DownArm.ARMED) {
+            downWasEverArmed = true
+            if (prevArm != DownArm.ARMED) {
+                armedInCurrentCycle = true
+                armedPeakDx = safeDx
+                armedPeakDy = safeDy
+                seenRetractBelowHoldLine = false
+                retractMinDy = Float.POSITIVE_INFINITY
+            } else if (safeDy >= armedPeakDy) {
+                armedPeakDx = safeDx
+                armedPeakDy = safeDy
+            }
+        } else if (nextArm == DownArm.DISARMED) {
+            armedInCurrentCycle = false
+            armedPeakDy = 0f
+            seenRetractBelowHoldLine = false
+            retractMinDy = Float.POSITIVE_INFINITY
+        }
+
+        downDampingCap = DownSlingGestureModel.nextDownDampingCap(
+            previousCap = downDampingCap,
+            rawDx = effDx,
+            rawDy = safeDy,
+            stepDistancePx = stepDist,
+            threshold = threshold,
+            downDisabled = downBlocked || nextArm == DownArm.DISARMED
+        )
+
+        if (safeDy <= 0f) {
+            visualAnchorX = cycleAnchorX
+        } else {
+            val delta = cycleAnchorX - visualAnchorX
+            val maxStep = maxOf(stepDist * 1.5f, 2f * d)
+            visualAnchorX = if (abs(delta) <= maxStep) {
+                cycleAnchorX
+            } else {
+                visualAnchorX + if (delta > 0f) maxStep else -maxStep
+            }
+        }
+
+        return nextArm
+    }
+
+    fun effectiveDx(rawDx: Float): Float {
+        val safeDx = if (rawDx.isFinite()) rawDx else 0f
+        return if (downWasEverArmed) safeDx - cycleAnchorX else safeDx
+    }
+
+    fun visualEffectiveDx(rawDx: Float): Float {
+        val safeDx = if (rawDx.isFinite()) rawDx else 0f
+        return if (downWasEverArmed) safeDx - visualAnchorX else safeDx
     }
 }
