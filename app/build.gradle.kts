@@ -13,8 +13,8 @@ android {
         applicationId = "com.lumina.cleaner"
         minSdk = 28
         targetSdk = 35
-        versionCode = 10
-        versionName = "1.8.0"
+        versionCode = 11
+        versionName = "1.9.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("boolean", "PERFORMANCE_PROFILE", "false")

@@ -8,20 +8,20 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.1.0-7F52FF?style=flat-square&logo=kotlin&logoColor=white)](#)
 [![Jetpack Compose](https://img.shields.io/badge/Compose-BOM%202024.12.01-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white)](#)
 [![Privacy](https://img.shields.io/badge/Internet%20Permission-0%20(Pure%20Offline)-00C853?style=flat-square)](#)
-[![Package Size](https://img.shields.io/badge/APK%20Size-~3.5%20MB%20(R8%20Minified)-blue?style=flat-square)](#)
+[![Package Size](https://img.shields.io/badge/APK%20Size-~3.6%20MB%20(R8%20Minified)-blue?style=flat-square)](#)
 [![Developer](https://img.shields.io/badge/Developer-Muran-orange?style=flat-square)](#)
 
 </div>
 
 ---
 
-## ✦ 最新版本：v1.8.0
+## ✦ 最新版本：v1.9.0
 
-[下载安装包 Mundru.apk](https://github.com/LXK2138607721/Mundru/releases/download/v1.8.0/Mundru.apk) · [本次更新公告](RELEASE_NOTES_v1.8.0.md)
+[下载安装包 Mundru.apk](https://github.com/LXK2138607721/Mundru/releases/download/v1.9.0/Mundru.apk) · [本次更新公告](RELEASE_NOTES_v1.9.0.md)
 
-120Hz 连滑渲染链路全面升级（1:1 拖拽直驱、GPU 圆角轮廓、静态顶栏分层、触觉异步调度与 Baseline Profile 预编译），彻底修复冷启动首次点击漩涡刷新卡顿（显存峰值大幅下降、消除奇点重建与旋出逐帧重复上传，完整保留原有光学、景深与触觉），并修复浅色模式返回顶栏按钮跳变与补齐手势指南切换动效。
+全新实体相片纸堆叠美学上线（直角实体相纸框、超长/超宽图 `9:16 ~ 16:9` 主体约束、后排自然凌乱错落排布与全卡统一 2D 高斯柔和阴影），新增上滑飞牌旋转入桶与下拉无形弹弓蓄力入桶（完整保留 `1.8.0` 原版左滑手感并支持反复下拉复位稳定重上膛），月份专清升级为季度专清，新增一键切换低功耗模式，同步修复息屏解锁浅色顶栏变色等细节，120Hz 连滑与冷启动综合性能全面优于 `1.8.0`。
 
-**升级说明：** 沿用 1.5.0 正式签名，已安装 1.5.0–1.7.0 的用户可直接覆盖安装；仍在使用 1.0.0–1.4.0 的用户需先卸载旧版再安装（卸载仅清除应用内记录和设置，不会删除手机相册中的照片）。
+**升级说明：** 沿用 1.5.0 正式签名，已安装 1.5.0–1.8.0 的用户可直接覆盖安装；仍在使用 1.0.0–1.4.0 的用户需先卸载旧版再安装（卸载仅清除应用内记录和设置，不会删除手机相册中的照片）。
 
 ---
 
@@ -42,7 +42,8 @@ Mundru 摒弃了一切社交干扰、商业云推销与臃肿算法，回归相�
 
 ### 2. 🖐️ 单手手势流 · 极致操控触感
 - **左滑保留（Keep）**：轻滑翻页，伴随微弱的触觉轻触反馈，顺畅滑入下一张；
-- **上滑暂存（Trash）**：向上推动卡片，触发阻尼阶梯顿挫，精准移入应用内回收站暂存；
+- **上滑飞牌暂存（Trash）**：向上轻推卡片，以自旋飞牌弧线优雅落入右上角回收站暂存；
+- **下拉弹弓暂存（Slingshot Trash）**：向下蓄力拉动卡片，过线触发微震反馈，松手反弹飞入回收站（向上推回即可安全取消，并支持不松手反复下拉复位）；
 - **右滑回溯（Undo）**：向右拖动拉回上一张照片，松手后撤回上一操作；
 - **双击动力学展开（Zoom）**：以点击位置为中心，通过 280ms 物理阻尼曲线平滑放大至 2.5x；
 - **全屏双指捏合（Inspect）**：1.0x ~ 5.0x 自由平移与边界回弹约束，微观对比锐度与对焦；
@@ -61,7 +62,7 @@ Mundru 摒弃了一切社交干扰、商业云推销与臃肿算法，回归相�
 - **随机漫步（Random Walk）**：均衡时间分层抽样 + 24 小时冷却与相似连拍分散，保护期内不重复推送已审阅照片；
 - **时光考古（Time Capsule）**：优先半年前的老照片与“那年今日”；没有半年老照片时，沿用至少 30 天前照片的降级规则；
 - **图集专清（Album Cleanup）**：按照片数量降序自动聚类系统图集，支持对膨胀相册开展靶向专清；
-- **月份专清（Month Cleanup）**：按历史年月时间轴无缝穿梭，专治某年某月的历史堆积；
+- **季度专清（Quarter Cleanup）**：按本地自然季度时间轴无缝穿梭（如 `2026 Q4`），自动隐藏空季度，单分区照片量更充实；
 - **大图专清（Large Photo Cleanup）**：按文件大小优先整理最占空间的照片，卡片直接显示实际体积。
 
 ### 6. 🗑️ 真实物理删除 · 拒绝幽灵残留
@@ -79,11 +80,10 @@ Mundru 摒弃了一切社交干扰、商业云推销与臃肿算法，回归相�
 - 默认开启，防止前台截屏和录屏，并隐藏系统多任务预览。切到后台时显示 Mundru 隐私遮罩。
 - 在设置的「指南与隐私」中关闭「屏幕防窥」即可恢复系统屏幕捕获。
 
-### 9. 🌗 三模式外观与沉浸深黑转场
-- 自由切换「跟随系统」、「白天模式」与「夜间模式」，状态栏与导航栏时间/图标毫秒级自动反色联动；
-- **白天模式**：纯净纸质白基底（`#F9F9FB`）+ 瑞士排版深炭黑；
-- **夜间模式**：深度空灵炭黑（`#0E0E12`）+ 高对比度交互层（`#2C2F38`），图标与副文本高保真呈现；
-- **全链路四重防闪白**：Window 预着色 + Theme 强绑定 + Surface 纯黑地基 + 转场层级控温，彻底根绝夜间切页边缘白边与刺眼闪白。
+### 9. 🌗 实体相纸美学、双模外观与低功耗模式
+- 主舞台所有照片统一包裹直角实体相片纸外框（浅色暖白纸 / 深色石墨纸），超长与超宽图按 `9:16 ~ 16:9` 舒适展示主体，看大图完整还原 100% 原图；后排照片凌乱错落叠放并配合全卡统一 2D 高斯柔和阴影；
+- 自由切换「跟随系统」、「白天模式」与「夜间模式」，状态栏与导航栏时间/图标毫秒级自动反色联动，全链路四重防闪白；
+- 内置「低功耗模式」一键切换开关：关闭重度模糊与流光特效回归极简轻快界面，大幅降低 GPU 与显存开销，同时完整保留全部清理能力、四向手势与屏幕防窥。
 
 ---
 
@@ -92,7 +92,8 @@ Mundru 摒弃了一切社交干扰、商业云推销与臃肿算法，回归相�
 | 动作手势 | 触发行为 | 触感反馈 | 适用场景 |
 | :--- | :--- | :--- | :--- |
 | **卡片向左滑出** | **保留相片**，自动切至下一张 | 轻柔轻击（Light Click） | 确认保留的美好回忆 |
-| **卡片向上滑出** | **暂存回收站**，待后续彻底销毁 | 阻尼重击（Heavy Click） | 模糊、连拍废片、过期截图 |
+| **卡片向上滑出** | **飞牌暂存回收站**，自旋弧线入桶 | 阻尼重击（Heavy Click） | 模糊、连拍废片、过期截图 |
+| **卡片向下拉动** | **弹弓蓄力暂存回收站**，上推可取消 | 阈值微震 + 落桶重击 | 单手大拇指轻松下拉暂存 |
 | **卡片向右滑出** | **撤回回溯**，找回上一张相片 | 回弹微震（Tick） | 误滑抢救、二次比对 |
 | **单击卡片右下** | 翻转查看详细 EXIF 参数 | 极轻点触 | 查看拍摄参数、分辨率与体积 |
 | **长按卡片画面** | 播放实况照片（Motion Photo） | 柔和长振 | 静态照片中重温动态原声实况 |
@@ -107,15 +108,15 @@ Mundru 摒弃了一切社交干扰、商业云推销与臃肿算法，回归相�
 app/src/main/java/com/lumina/cleaner/
 ├── core/
 │   ├── database/          # Room SQLite 存储层 (WAL 模式, PhotoEntity, LocalTrashEntity)
-│   ├── model/             # 核心数据模型 (PhotoItem, AlbumInfo, MonthBucket)
+│   ├── model/             # 核心数据模型 (PhotoItem, AlbumInfo, QuarterBucket)
 │   └── util/              # 原生硬件触觉引擎 (HapticFeedback, 兼容 Android 9~16+)
 ├── domain/
 │   ├── album/             # 图集聚类与管理引擎 (AlbumManager)
 │   ├── motion/            # 原生零依赖实况解析器 (MotionPhotoParser, XMP/MP4 偏移量提取)
-│   └── sampling/          # 四维智能抽样引擎 (SamplingEngine, 24h 严格冷却)
+│   └── sampling/          # 五维智能抽样引擎 (SamplingEngine, QuarterBuckets, 24h 严格冷却)
 ├── ui/
-│   ├── album/             # 图集专清与月份专清抽屉 (AlbumBottomSheet, MonthBottomSheet)
-│   ├── deck/              # 动力学卡片堆叠流 (CardStack, DeckCard, ModePill)
+│   ├── album/             # 图集专清与季度专清抽屉 (AlbumBottomSheet, QuarterBottomSheet)
+│   ├── deck/              # 实体相纸卡片堆叠流、飞牌与弹弓手势模型 (CardStack, DeckCard, DownSlingGestureModel)
 │   ├── motion/            # 原生低延迟实况播放器 (MotionPhotoPlayer, TextureView)
 │   ├── onboarding/        # 首启极简引导中心 (OnboardingScreen, 权限前置引导)
 │   ├── settings/          # 偏好设置、赞赏支持与外观主题 (SettingsScreen)
@@ -132,7 +133,7 @@ app/src/main/java/com/lumina/cleaner/
 | **系统兼容** | minSdk 28 (Android 9.0 ~ Android 16+） | compileSdk 35，覆盖绝大多数主流机型与前沿系统 |
 | **本地数据库** | Room SQLite 2.6.1 (WAL 模式) | 毫秒级全库索引与状态管理 |
 | **图片加载与动图** | Coil 2.7.0 + ImageDecoderDecoder | 原生硬件位图渲染与 GIF 动图原生支持 |
-| **代码混淆与优化** | R8 Full Mode (Shrink Resources + Minify) | 编译输出体积仅约 3.5 MB |
+| **代码混淆与优化** | R8 Full Mode (Shrink Resources + Minify) | 编译输出体积仅约 3.6 MB |
 | **权限清单** | 0 个 `INTERNET` 权限 | 仅声明系统必要相册读取与振动硬件权限 |
 
 ---
