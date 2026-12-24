@@ -228,7 +228,13 @@ internal fun OnboardingPlayground(
                                 }
                                 if (dragging) {
                                     change.consume()
-                                    if (!horizontalLocked && DownSlingGestureModel.isHorizontalLockTriggered(rawDx, rawDy, density.density)) {
+                                    if (!horizontalLocked && DownSlingGestureModel.isHorizontalLockTriggered(
+                                            rawDx = rawDx,
+                                            rawDy = rawDy,
+                                            density = density.density,
+                                            downWasEverArmed = downWasEverArmed
+                                        )
+                                    ) {
                                         horizontalLocked = true
                                     }
                                     if (!upLocked && !downWasEverArmed && rawDy < -slop &&

@@ -8,10 +8,10 @@ import kotlin.math.roundToInt
 
 /**
  * 下拉反弹入桶上膛状态机。
- * - IDLE: 尚未进入有效下拉锥
+ * - IDLE: 尚未进入有效下拉锥（或从 ARMED 竖直撤回原点附近，可再次垂直拉过 D 重新上膛）
  * - PULLING: 在下拉入锥内蓄力但尚未达到阈值 D（或从 ARMED 竖直回落至 <= 0.78D）
- * - ARMED: 已达 D 且仍在锥内，亮起「松手移入回收站」与 44° 桶盖
- * - DISARMED: 已偏出保持锥、退回原点上方、或触发横/上锁，本指生命周期内禁止再次上膛
+ * - ARMED: 已达 D 且仍在锥内，亮起回收站反馈与 44° 桶盖
+ * - DISARMED: 在保持线外偏出保持锥，或触发明确横/上锁，本指生命周期内禁止再次上膛
  */
 enum class DownArm {
     IDLE,
@@ -81,8 +81,10 @@ object DownSlingGestureModel {
     const val THRESHOLD_MIN_DP = 80f
     const val THRESHOLD_MAX_DP = 108f
     const val HORIZONTAL_LOCK_MIN_DP = 16f
+    const val HORIZONTAL_LOCK_AFTER_ARM_MIN_DP = 48f
     const val RETRACT_UP_VELOCITY_DP_PER_SEC = -450f
     const val DAMPING_MAX_MULTIPLIER = 1.45f
+    const val DAMPING_DISABLE_DECAY_FRACTION = 0.35f
     const val DRAG_MAX_SCALE_DROP = 0.075f
     const val DRAG_MAX_TILT_X_DEG = -7f
     const val DRAG_MAX_ROTATION_Z_DEG = 5f
@@ -99,12 +101,24 @@ object DownSlingGestureModel {
         return (h * THRESHOLD_HEIGHT_FRACTION).coerceIn(THRESHOLD_MIN_DP * d, THRESHOLD_MAX_DP * d)
     }
 
-    /** 前置横向锁：横向原始位移 >= 16dp 且命中既有横向锥 (|dx| >= 0.60|dy|) */
-    fun isHorizontalLockTriggered(rawDx: Float, rawDy: Float, density: Float): Boolean {
+    /**
+     * 前置横向锁：
+     * - 未进入过下拉上膛 ([downWasEverArmed] == false)：横向原始位移 >= 16dp 且命中既有横向锥 (|dx| >= 0.60|dy|)，
+     *   严格拦截首卡斜滑与任意横向起手；
+     * - 已经过有效垂直上膛 ([downWasEverArmed] == true)：原点附近复位时容忍自然拇指横偏，
+     *   仅在明确横向滑动 (|dx| >= 48dp 且 |dx| >= 0.60|dy|) 时永久锁死本次手势的下拉能力。
+     */
+    fun isHorizontalLockTriggered(
+        rawDx: Float,
+        rawDy: Float,
+        density: Float,
+        downWasEverArmed: Boolean = false
+    ): Boolean {
         val d = safeDensity(density)
         val absDx = abs(safeFinite(rawDx))
         val absDy = abs(safeFinite(rawDy))
-        return absDx >= HORIZONTAL_LOCK_MIN_DP * d && absDx >= absDy * DeckDepthModel.HORIZONTAL_DIRECTION_RATIO
+        val minHorizontalDp = if (downWasEverArmed) HORIZONTAL_LOCK_AFTER_ARM_MIN_DP else HORIZONTAL_LOCK_MIN_DP
+        return absDx >= minHorizontalDp * d && absDx >= absDy * DeckDepthModel.HORIZONTAL_DIRECTION_RATIO
     }
 
     /** 根据本次原始位移更新下拉上膛回滞状态 */
@@ -126,12 +140,14 @@ object DownSlingGestureModel {
 
         return when (previous) {
             DownArm.ARMED -> {
-                if (!inHoldCone) {
-                    DownArm.DISARMED
-                } else if (rawDy <= DISARM_DISTANCE_FRACTION * threshold) {
-                    DownArm.PULLING
-                } else {
-                    DownArm.ARMED
+                when {
+                    // 先判定是否已竖直撤回至 0.78D 保持线以内（含快速推回原点跨过 dy <= 0），允许后续重新拉过 D 上膛
+                    rawDy <= DISARM_DISTANCE_FRACTION * threshold -> {
+                        if (inEntryCone) DownArm.PULLING else DownArm.IDLE
+                    }
+                    // 仍停留在保持线外却横向偏出 0.50 保持锥：视为侧滑取消，本指永久禁用
+                    !inHoldCone -> DownArm.DISARMED
+                    else -> DownArm.ARMED
                 }
             }
             DownArm.IDLE, DownArm.PULLING -> {
@@ -160,9 +176,40 @@ object DownSlingGestureModel {
     }
 
     /**
+     * 禁用态单调递减阻尼上限：
+     * - 未禁用时维持原上限（通常为 1f）；
+     * - 进入横向锁或 DISARMED 后先截断至当前平滑锥权（0.60 边界与原点上方本就为 0，零跳变），
+     *   再随后续拖拽行程在 0.35D 内平滑衰减至 0 且本指内永不回升，消除“已锁死却仍带橡皮筋阻尼”的错觉。
+     */
+    fun nextDownDampingCap(
+        previousCap: Float,
+        rawDx: Float,
+        rawDy: Float,
+        stepDistancePx: Float,
+        threshold: Float,
+        downDisabled: Boolean
+    ): Float {
+        val prev = if (previousCap.isFinite()) previousCap.coerceIn(0f, 1f) else 1f
+        if (!downDisabled) return prev
+        val capped = minOf(prev, downConeBlendWeight(rawDx, rawDy))
+        if (capped <= 0f) return 0f
+        val decaySpan = if (threshold.isFinite() && threshold > 0f) {
+            threshold * DAMPING_DISABLE_DECAY_FRACTION
+        } else {
+            1f
+        }
+        val step = if (stepDistancePx.isFinite() && stepDistancePx > 0f) {
+            stepDistancePx / decaySpan
+        } else {
+            0f
+        }
+        return (capped - step).coerceIn(0f, 1f)
+    }
+
+    /**
      * 连续无跳变的下拉视觉纵位移：
-     * 仅依赖平滑锥权 [downConeBlendWeight] 在 0.42..0.60 之间 C1 连续过渡至原始 newY，
-     * 避免在 0.42/0.50 状态机边界发生单帧位移跳变（入桶判定仍严格遵循 [nextDownArm]）。
+     * 结合平滑锥权 [downConeBlendWeight] 与禁用态单调上限 [dampingCap] 在 0.42..0.60 及禁用退场阶段
+     * C0/C1 连续过渡至原始 newY，既避免边界单帧跳变，也在横向锁/侧滑禁用后关闭虚假下拉阻尼。
      */
     fun visualDownY(
         newY: Float,
@@ -170,10 +217,13 @@ object DownSlingGestureModel {
         rawDy: Float,
         threshold: Float,
         downEligible: Boolean,
-        upLocked: Boolean
+        upLocked: Boolean,
+        dampingCap: Float = 1f
     ): Float {
         if (!newY.isFinite() || newY <= 0f || !downEligible || upLocked) return safeFinite(newY)
-        val blend = downConeBlendWeight(rawDx, rawDy)
+        val cap = if (dampingCap.isFinite()) dampingCap.coerceIn(0f, 1f) else 0f
+        if (cap <= 0f) return newY
+        val blend = minOf(downConeBlendWeight(rawDx, rawDy), cap)
         if (blend <= 0f) return newY
         val damped = dampedDownY(newY, threshold)
         return newY + (damped - newY) * blend

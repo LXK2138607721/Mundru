@@ -471,4 +471,170 @@ class DownSlingGestureTest {
         assertTrue("Expected smooth visualDownY without step jump, maxJump=$maxJump", maxJump <= 2.5f)
         assertEquals(rawDy, prevY, 0.01f)
     }
+
+    @Test
+    fun `repeated pull-down retract-to-origin with thumb drift re-arms and commits slingshot every cycle`() {
+        for (d in densities) {
+            val dThresh = DownSlingGestureModel.downThresholdPx(820f * d, d)
+            val hThresh = 50f * d
+            val vThresh = 55f * d
+
+            var arm = DownArm.IDLE
+            var downWasEverArmed = false
+            var horizontalLocked = false
+            var dampingCap = 1f
+            var enteredArmedCount = 0
+            var prevDx = 0f
+            var prevDy = 0f
+
+            fun step(rawDx: Float, rawDy: Float) {
+                val stepDist = kotlin.math.hypot(rawDx - prevDx, rawDy - prevDy)
+                prevDx = rawDx
+                prevDy = rawDy
+                if (!horizontalLocked && DownSlingGestureModel.isHorizontalLockTriggered(
+                        rawDx = rawDx,
+                        rawDy = rawDy,
+                        density = d,
+                        downWasEverArmed = downWasEverArmed
+                    )
+                ) {
+                    horizontalLocked = true
+                }
+                val prevArm = arm
+                arm = DownSlingGestureModel.nextDownArm(arm, rawDx, rawDy, dThresh, blocked = horizontalLocked)
+                if (arm == DownArm.ARMED) {
+                    downWasEverArmed = true
+                    if (prevArm != DownArm.ARMED) enteredArmedCount++
+                }
+                dampingCap = DownSlingGestureModel.nextDownDampingCap(
+                    previousCap = dampingCap,
+                    rawDx = rawDx,
+                    rawDy = rawDy,
+                    stepDistancePx = stepDist,
+                    threshold = dThresh,
+                    downDisabled = horizontalLocked || arm == DownArm.DISARMED
+                )
+            }
+
+            // 6 consecutive pull-down -> retract-to-origin cycles without lifting, with realistic 20..42dp thumb drift
+            val driftDpPerCycle = listOf(20f, -26f, 32f, -38f, 42f, -18f)
+            for ((idx, driftDp) in driftDpPerCycle.withIndex()) {
+                val driftPx = driftDp * d
+                // Pull down into cone and cross D
+                step(driftPx * 0.3f, dThresh * 0.55f)
+                assertEquals(DownArm.PULLING, arm)
+                step(driftPx * 0.5f, dThresh * 1.15f)
+                assertEquals("Cycle ${idx + 1} must reach ARMED at density=$d", DownArm.ARMED, arm)
+
+                if (idx == 2) {
+                    // Fast single-frame retract jumping straight from ARMED past origin (dy < 0) with thumb drift
+                    step(driftPx, -8f * d)
+                    assertEquals("Fast retract past origin must reset to IDLE, not DISARMED", DownArm.IDLE, arm)
+                } else {
+                    // Gradual retract through 0.78D back to origin with natural thumb drift (> 16dp, < 48dp)
+                    step(driftPx * 0.7f, dThresh * 0.75f)
+                    assertTrue(arm == DownArm.PULLING || arm == DownArm.IDLE)
+                    step(driftPx, 4f * d)
+                    assertEquals(DownArm.IDLE, arm)
+                    step(driftPx, -4f * d)
+                    assertEquals(DownArm.IDLE, arm)
+                }
+
+                // Releasing while retracted or pushing far up must NEVER trash
+                val retractBounce = DownSlingGestureModel.resolveRelease(
+                    ReleaseSample(
+                        rawDx = driftPx, rawDy = -80f * d, logicalDx = driftPx * 0.28f, logicalDy = -80f * d,
+                        vx = 0f, vy = -1100f * d, hThreshold = hThresh, vThreshold = vThresh,
+                        downThreshold = dThresh, hasPreviousPhoto = false, density = d,
+                        downEligible = true, horizontalLocked = horizontalLocked, downWasEverArmed = downWasEverArmed
+                    ),
+                    arm = arm
+                )
+                assertEquals(ReleaseAction.BOUNCE, retractBounce.action)
+                assertFalse("Cycle ${idx + 1} thumb drift ${driftDp}dp must not false-lock horizontal", horizontalLocked)
+                assertEquals(1f, dampingCap, 0.001f)
+            }
+
+            // Final pull down after 6 retract cycles still arms, fires haptic edge, and slingshots on release (first card!)
+            step(24f * d, dThresh * 1.2f)
+            assertEquals(DownArm.ARMED, arm)
+            assertEquals(7, enteredArmedCount)
+            val finalDecision = DownSlingGestureModel.resolveRelease(
+                ReleaseSample(
+                    rawDx = 24f * d, rawDy = dThresh * 1.2f, logicalDx = 24f * d * 0.28f, logicalDy = dThresh * 1.2f,
+                    vx = 0f, vy = 0f, hThreshold = hThresh, vThreshold = vThresh,
+                    downThreshold = dThresh, hasPreviousPhoto = false, density = d,
+                    downEligible = true, horizontalLocked = horizontalLocked, downWasEverArmed = downWasEverArmed
+                ),
+                arm = arm
+            )
+            assertEquals(ReleaseAction.COMMIT_UP, finalDecision.action)
+            assertEquals(TrashLaunchMode.DOWN_SLINGSHOT, finalDecision.launch)
+        }
+    }
+
+    @Test
+    fun `post-arm deliberate horizontal lock or lateral escape disables arming and exits damping smoothly`() {
+        val d = 3.25f
+        val dThresh = 100f * d
+        val hThresh = 50f * d
+        val vThresh = 55f * d
+
+        // Case 1: Armed -> retract to origin -> deliberate horizontal swipe (>= 48dp) locks permanently & zeroes damping immediately
+        assertFalse(DownSlingGestureModel.isHorizontalLockTriggered(47.5f * d, 4f * d, d, downWasEverArmed = true))
+        assertTrue(DownSlingGestureModel.isHorizontalLockTriggered(48f * d, 4f * d, d, downWasEverArmed = true))
+        assertTrue(DownSlingGestureModel.isHorizontalLockTriggered(-52f * d, 10f * d, d, downWasEverArmed = true))
+        // Pre-arm 16dp horizontal lock remains strictly unchanged
+        assertTrue(DownSlingGestureModel.isHorizontalLockTriggered(16f * d, 0f, d, downWasEverArmed = false))
+
+        val lockedArm = DownSlingGestureModel.nextDownArm(DownArm.IDLE, -52f * d, 10f * d, dThresh, blocked = true)
+        assertEquals(DownArm.DISARMED, lockedArm)
+        val capAtLock = DownSlingGestureModel.nextDownDampingCap(
+            previousCap = 1f, rawDx = -52f * d, rawDy = 10f * d,
+            stepDistancePx = 5f * d, threshold = dThresh, downDisabled = true
+        )
+        assertEquals(0f, capAtLock, 0.001f)
+        // Subsequent downward pull after horizontal lock has zero rubber-band damping and cannot re-arm
+        assertEquals(DownArm.DISARMED, DownSlingGestureModel.nextDownArm(lockedArm, 0f, dThresh * 1.4f, dThresh, blocked = true))
+        val rawDownY = dThresh * 1.4f
+        assertEquals(
+            rawDownY,
+            DownSlingGestureModel.visualDownY(rawDownY, 0f, rawDownY, dThresh, downEligible = true, upLocked = false, dampingCap = capAtLock),
+            0.001f
+        )
+
+        // Case 2: Armed lateral escape past 0.50 hold cone while > 0.78D disarms permanently & exits damping continuously
+        val rawDy = dThresh * 1.1f
+        val escapedArm = DownSlingGestureModel.nextDownArm(DownArm.ARMED, rawDy * 0.51f, rawDy, dThresh, blocked = false)
+        assertEquals(DownArm.DISARMED, escapedArm)
+
+        var cap = 1f
+        var prevVisualY = DownSlingGestureModel.visualDownY(rawDy, rawDy * 0.50f, rawDy, dThresh, true, false, dampingCap = cap)
+        var maxJump = 0f
+        // Pull straight back inward from 0.51 -> 0.0 over 40 small steps: damping must smoothly decay to 0 without snap jump
+        val startX = rawDy * 0.51f
+        val steps = 40
+        for (i in 1..steps) {
+            val curX = startX * (1f - i.toFloat() / steps)
+            val stepPx = startX / steps
+            cap = DownSlingGestureModel.nextDownDampingCap(cap, curX, rawDy, stepPx, dThresh, downDisabled = true)
+            val visY = DownSlingGestureModel.visualDownY(rawDy, curX, rawDy, dThresh, true, false, dampingCap = cap)
+            maxJump = maxOf(maxJump, abs(visY - prevVisualY))
+            prevVisualY = visY
+        }
+        assertTrue("Damping exit after DISARMED must stay continuous, maxJump=$maxJump", maxJump <= 8f)
+        assertEquals("Damping cap must reach 0 after 0.35D travel while DISARMED", 0f, cap, 0.001f)
+        assertEquals("Final visualDownY must match raw 1:1 follow once damping exited", rawDy, prevVisualY, 0.01f)
+
+        val releaseAfterEscape = DownSlingGestureModel.resolveRelease(
+            ReleaseSample(
+                rawDx = 0f, rawDy = rawDy, logicalDx = 0f, logicalDy = rawDy,
+                vx = 0f, vy = 0f, hThreshold = hThresh, vThreshold = vThresh,
+                downThreshold = dThresh, hasPreviousPhoto = true, density = d,
+                downEligible = true, horizontalLocked = false, downWasEverArmed = true
+            ),
+            arm = escapedArm
+        )
+        assertEquals(ReleaseAction.BOUNCE, releaseAfterEscape.action)
+    }
 }

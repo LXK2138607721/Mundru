@@ -439,6 +439,7 @@ fun CardStack(
                     var downWasEverArmed = false
                     var horizontalLocked = false
                     var upLocked = false
+                    var downDampingCap = 1f
                     var downThresholdNow = DownSlingGestureModel.downThresholdPx(
                         viewportHeightPx = stageHeightRef[0],
                         density = latestDensity
@@ -465,7 +466,13 @@ fun CardStack(
 
                         val dNow = latestDensity
                         downThresholdNow = DownSlingGestureModel.downThresholdPx(stageHeightRef[0], dNow)
-                        if (!horizontalLocked && DownSlingGestureModel.isHorizontalLockTriggered(rawDx, rawDy, dNow)) {
+                        if (!horizontalLocked && DownSlingGestureModel.isHorizontalLockTriggered(
+                                rawDx = rawDx,
+                                rawDy = rawDy,
+                                density = dNow,
+                                downWasEverArmed = downWasEverArmed
+                            )
+                        ) {
                             horizontalLocked = true
                         }
                         if (!upLocked && !downWasEverArmed && rawDy < -touchSlop &&
@@ -501,6 +508,14 @@ fun CardStack(
                         }
                         val isDownActive = !downBlocked && (downArm == DownArm.PULLING || downArm == DownArm.ARMED)
                         val downPull = DownSlingGestureModel.downDragPull(rawDx, rawDy, downThresholdNow, isDownActive)
+                        downDampingCap = DownSlingGestureModel.nextDownDampingCap(
+                            previousCap = downDampingCap,
+                            rawDx = rawDx,
+                            rawDy = rawDy,
+                            stepDistancePx = kotlin.math.hypot(stepDx, stepDy),
+                            threshold = downThresholdNow,
+                            downDisabled = downBlocked || downArm == DownArm.DISARMED
+                        )
 
                         val hThresh = latestHThreshold
                         val vThresh = latestVThreshold
@@ -514,7 +529,8 @@ fun CardStack(
                             rawDy = rawDy,
                             threshold = downThresholdNow,
                             downEligible = downEligible,
-                            upLocked = upLocked
+                            upLocked = upLocked,
+                            dampingCap = downDampingCap
                         )
                         if (newX > 0f && motionController.exitingLeftPhotoId != null) {
                             motionController.cancelExitingLeftGlide()
