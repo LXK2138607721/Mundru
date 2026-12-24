@@ -229,9 +229,18 @@ internal class DeckEnrichmentController(
         dHashIndexJob = scope.launch(Dispatchers.IO) {
             waitForDeckIdle(DeckIdleWorkPolicy.DHASH_INDEX_IDLE_MS)
             if (!isActive) return@launch
+            val resolvedDHashes = if (dHashMap.isNotEmpty() || activePhotos.isEmpty()) {
+                dHashMap
+            } else {
+                val loaded = HashMap<Long, Long>()
+                for (row in photoDao.getActivePhotoStates()) {
+                    row.dHash?.let { loaded[row.id] = it }
+                }
+                loaded
+            }
             val candidates = PerceptualHash.findTimeNeighborCandidates(
                 photos = activePhotos,
-                existingDHashes = dHashMap,
+                existingDHashes = resolvedDHashes,
                 maxCandidates = DeckIdleWorkPolicy.DHASH_MAX_PER_IDLE_BURST,
                 skipIds = if (failedHashVersions.isEmpty()) emptySet() else {
                     activePhotos.mapNotNullTo(HashSet()) { photo ->

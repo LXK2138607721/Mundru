@@ -196,6 +196,7 @@ internal fun MainScreenHost(
     var showBatchEmptySheet by remember { mutableStateOf(false) }
     var availableQuarters by remember { mutableStateOf<List<QuarterBucket>>(emptyList()) }
     var availableQuartersZoneId by remember { mutableStateOf<String?>(null) }
+    var latestBatchDHashMap by remember { mutableStateOf<Map<Long, Long>>(emptyMap()) }
     val quarterSheetRequestRef = remember { intArrayOf(0) }
     val latestTrashIds by rememberUpdatedState(trashPhotoIds)
     val latestActiveScreen by rememberUpdatedState(activeScreen)
@@ -396,7 +397,9 @@ internal fun MainScreenHost(
     }
 
     LaunchedEffect(activeScreen) {
-        if (activeScreen == ActiveScreen.SETTINGS) {
+        if (activeScreen == ActiveScreen.MAIN) {
+            markDeckInteraction()
+        } else if (activeScreen == ActiveScreen.SETTINGS) {
             reviewCoalescer.flushNow()
             photoWrites.awaitPendingWrites()
             totalReviewedCount = withContext(Dispatchers.IO) { photoDao.getTotalReviewedCount() ?: 0L }
@@ -508,6 +511,7 @@ internal fun MainScreenHost(
                     }
                 )
 
+                latestBatchDHashMap = preparedHashes
                 enrichmentController.launchBackgroundEnrichment(
                     scope = coroutineScope,
                     batch = preparedBatch,
@@ -591,6 +595,7 @@ internal fun MainScreenHost(
                 }
                 isLoading = false
 
+                latestBatchDHashMap = result.dHashMap
                 enrichmentController.launchBackgroundEnrichment(
                     scope = coroutineScope,
                     batch = result.batch,
@@ -663,15 +668,16 @@ internal fun MainScreenHost(
                 scope = coroutineScope,
                 batch = sessionState.visibleDeck,
                 activePhotos = allLibraryPhotos,
-                dHashMap = emptyMap(),
+                dHashMap = latestBatchDHashMap,
                 allowBatchScan = false
             )
         } else if (prevStyle == MotionStyle.SIMPLE) {
+            markDeckInteraction()
             enrichmentController.launchBackgroundEnrichment(
                 scope = coroutineScope,
                 batch = sessionState.visibleDeck,
                 activePhotos = allLibraryPhotos,
-                dHashMap = emptyMap(),
+                dHashMap = latestBatchDHashMap,
                 allowBatchScan = true
             )
         }
