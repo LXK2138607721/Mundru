@@ -200,10 +200,11 @@ internal fun MainScreenHost(
     val latestActiveScreen by rememberUpdatedState(activeScreen)
 
     fun syncQuarterZoneIfNeeded() {
+        val currentBucket = selectedQuarterBucket ?: return
         val nowZone = ZoneId.systemDefault()
         if (quarterZoneId != nowZone.id) {
             quarterZoneId = nowZone.id
-            selectedQuarterBucket = selectedQuarterBucket?.recomputeForZone(nowZone)
+            selectedQuarterBucket = currentBucket.recomputeForZone(nowZone)
         }
     }
 

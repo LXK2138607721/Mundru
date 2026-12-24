@@ -42,6 +42,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.RectangleShape
@@ -53,6 +54,7 @@ import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.CompositingStrategy as LayerCompositingStrategy
 import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.rememberGraphicsLayer
@@ -92,8 +94,54 @@ import com.lumina.cleaner.ui.glass.rememberLiquidBackdropState
 import com.lumina.cleaner.ui.motion.MotionPhotoPlayer
 import com.lumina.cleaner.ui.motion.MotionScaleType
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.floor
+import kotlin.math.hypot
 import kotlin.math.roundToInt
+
+private const val SHADOW_ATLAS_SIDE = 48
+private const val SHADOW_ATLAS_BORDER = 22
+private const val SHADOW_ATLAS_CORE_END = SHADOW_ATLAS_SIDE - SHADOW_ATLAS_BORDER
+
+/**
+ * 进程级共享 9KB 真 2D 高斯柔和外投影 9-Slice 纹理：
+ * - 四边与四角共享同一纹理，Skia 自动合批为单次 GPU DrawCall，彻底消除冷启 16+ 渐变着色器编译与每帧管线切换；
+ * - 严格按 8 个外围切片绘制于相纸外框外侧，内照片区 0 Overdraw，且四边四角 C1 连续无缝衔接。
+ */
+private val RearSoftShadowAtlas: ImageBitmap by lazy(LazyThreadSafetyMode.PUBLICATION) {
+    val bmp = Bitmap.createBitmap(SHADOW_ATLAS_SIDE, SHADOW_ATLAS_SIDE, Bitmap.Config.ARGB_8888)
+    val pixels = IntArray(SHADOW_ATLAS_SIDE * SHADOW_ATLAS_SIDE)
+    val coreMin = SHADOW_ATLAS_BORDER.toFloat()
+    val coreMax = SHADOW_ATLAS_CORE_END.toFloat()
+    val borderF = SHADOW_ATLAS_BORDER.toFloat()
+    for (y in 0 until SHADOW_ATLAS_SIDE) {
+        val py = y + 0.5f
+        val dy = maxOf(coreMin - py, py - coreMax, 0f)
+        val rowOff = y * SHADOW_ATLAS_SIDE
+        for (x in 0 until SHADOW_ATLAS_SIDE) {
+            val px = x + 0.5f
+            val dx = maxOf(coreMin - px, px - coreMax, 0f)
+            val u = (hypot(dx, dy) / borderF).coerceIn(0f, 1f)
+            val alphaF = if (u >= 0.985f) 0f else (exp(-3.4f * u * u) * (1f - u * u)).coerceIn(0f, 1f)
+            val a = (alphaF * 255f).roundToInt().coerceIn(0, 255)
+            pixels[rowOff + x] = a shl 24
+        }
+    }
+    bmp.setPixels(pixels, 0, SHADOW_ATLAS_SIDE, 0, 0, SHADOW_ATLAS_SIDE, SHADOW_ATLAS_SIDE)
+    bmp.asImageBitmap()
+}
+
+private val SHADOW_SRC_TL_OFF = IntOffset(0, 0)
+private val SHADOW_SRC_TOP_OFF = IntOffset(SHADOW_ATLAS_BORDER + 1, 0)
+private val SHADOW_SRC_TR_OFF = IntOffset(SHADOW_ATLAS_CORE_END, 0)
+private val SHADOW_SRC_LEFT_OFF = IntOffset(0, SHADOW_ATLAS_BORDER + 1)
+private val SHADOW_SRC_RIGHT_OFF = IntOffset(SHADOW_ATLAS_CORE_END, SHADOW_ATLAS_BORDER + 1)
+private val SHADOW_SRC_BL_OFF = IntOffset(0, SHADOW_ATLAS_CORE_END)
+private val SHADOW_SRC_BOT_OFF = IntOffset(SHADOW_ATLAS_BORDER + 1, SHADOW_ATLAS_CORE_END)
+private val SHADOW_SRC_BR_OFF = IntOffset(SHADOW_ATLAS_CORE_END, SHADOW_ATLAS_CORE_END)
+private val SHADOW_SRC_CORNER_SZ = IntSize(SHADOW_ATLAS_BORDER, SHADOW_ATLAS_BORDER)
+private val SHADOW_SRC_HEDGE_SZ = IntSize(2, SHADOW_ATLAS_BORDER)
+private val SHADOW_SRC_VEDGE_SZ = IntSize(SHADOW_ATLAS_BORDER, 2)
 
 class DeckCardGeometrySlot {
     internal var geometry: PaperGeometry? = null
@@ -106,6 +154,7 @@ private class BakedDepthBlurState {
     var targetWidth: Int = -1
     var targetHeight: Int = -1
     var resumeEpoch: Int = -1
+    var isDarkTheme: Boolean = false
     var baked: Boolean = false
 }
 
@@ -197,9 +246,9 @@ internal fun buildDeckCardImageRequest(
         .build()
 }
 
-// 在本地坐标缓存移动主卡及其 18dp 投影：32dp 外扩留白兼顾投影完整不裁切与显著缩小离屏纹理占用。
+// 在本地坐标缓存移动主卡及其 18dp 投影：36dp 外扩留白确保投影完整零裁切，同时显著低于旧版 48dp 离屏纹理占用。
 private val MovingCardLayer: Modifier = Modifier.layout { measurable, constraints ->
-    val gutter = 32.dp.roundToPx()
+    val gutter = 36.dp.roundToPx()
     val layer = measurable.measure(constraints.offset(gutter * 2, gutter * 2))
     layout(layer.width - gutter * 2, layer.height - gutter * 2) { layer.place(-gutter, -gutter) }
 }.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
@@ -210,7 +259,7 @@ private val MovingCardLayer: Modifier = Modifier.layout { measurable, constraint
             }
         } else Modifier
     )
-    .padding(32.dp)
+    .padding(36.dp)
 
 /** 先在直角相片纸本地坐标中生成 1.25px 透明抗锯齿边缘，旋转与倾斜时保持丝滑锐利无阶梯锯齿。 */
 private val SmoothPhotoOutlineMask: Modifier = Modifier.drawWithCache {
@@ -261,7 +310,9 @@ fun DeckCard(
     depthScrimAlpha: () -> Float = { 0f },
     trashGlowAlpha: () -> Float = { 0f },
     enableTrashGlow: Boolean = true,
+    mayNeedDepthBlur: Boolean = true,
     cardShadowElevationDp: Float = 18f,
+    rearSoftShadowDp: Float = 0f,
     blurResumeEpoch: () -> Int = { 0 },
     smoothOutline: Boolean = false,
     cacheMovingCard: Boolean = false,
@@ -354,19 +405,19 @@ fun DeckCard(
     val fastBlurImageBitmap = remember(eligibleFastBlurBitmap) {
         eligibleFastBlurBitmap?.asImageBitmap()
     }
-    val canUseFastBakedBlur = allowDepthBlur && !isSimpleMode && depthLayer == null &&
+    val canUseFastBakedBlur = mayNeedDepthBlur && allowDepthBlur && !isSimpleMode && depthLayer == null &&
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
         eligibleFastBlurBitmap != null && fastBlurImageBitmap != null
 
-    // 1/4 分辨率单次烘焙景深层（仅在开启景深且 API 31+ 分配，单卡仅 ~0.35 MB，滑动全程零高斯模糊重算）
-    val tinyBlurSourceLayer = if (allowDepthBlur && !isSimpleMode && depthLayer == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+    // 1/4 分辨率单次烘焙景深层（仅在后排或可能回退模糊的卡片按需分配，冷启首卡零额外 RenderNode，滑动全程零高斯模糊重算）
+    val tinyBlurSourceLayer = if (mayNeedDepthBlur && allowDepthBlur && !isSimpleMode && depthLayer == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         rememberGraphicsLayer()
     } else null
-    val tinyBlurBakedLayer = if (allowDepthBlur && !isSimpleMode && depthLayer == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+    val tinyBlurBakedLayer = if (mayNeedDepthBlur && allowDepthBlur && !isSimpleMode && depthLayer == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         rememberGraphicsLayer()
     } else null
     val bakedBlurState = remember(photo.id, cardCacheKey) { BakedDepthBlurState() }
-    val staticQuarterBlurEffect = if (allowDepthBlur && !isSimpleMode && depthLayer == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+    val staticQuarterBlurEffect = if (mayNeedDepthBlur && allowDepthBlur && !isSimpleMode && depthLayer == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         remember(density.density) {
             val qPx = (14f * density.density * 0.25f).coerceAtLeast(1.5f)
             android.graphics.RenderEffect.createBlurEffect(
@@ -376,7 +427,7 @@ fun DeckCard(
     } else null
 
     // 兜底动态模糊缓存（仅服务 HDR / GIF / 首帧尚未落位位图；量化步进减少 RenderEffect 抖动）
-    val fallbackBlurCache = if (allowDepthBlur && !canUseFastBakedBlur && depthLayer == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+    val fallbackBlurCache = if (mayNeedDepthBlur && allowDepthBlur && !canUseFastBakedBlur && depthLayer == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         remember {
             DeckBlurCache { px ->
                 android.graphics.RenderEffect.createBlurEffect(
@@ -584,6 +635,7 @@ fun DeckCard(
         canUseFastBakedBlur && tinyBlurSourceLayer != null && tinyBlurBakedLayer != null && staticQuarterBlurEffect != null -> {
             val bmp = eligibleFastBlurBitmap!!
             val imgBmp = fastBlurImageBitmap!!
+            val bakedPhotoDimAlpha = if (isDarkTheme) 0.125f else 0.045f
             Modifier.drawWithContent {
                 val blurDp = if (cacheFixedBlur) retainedDeckBlurDp else depthBlurRadiusDp()
                 if (blurDp <= 0.5f || size.width < 2f || size.height < 2f || bmp.isRecycled) {
@@ -592,6 +644,10 @@ fun DeckCard(
                 }
                 val t = (blurDp / 12f).coerceIn(0f, 1f)
                 val blurAlpha = t * t * (3f - 2f * t)
+                if (blurAlpha <= 0.02f) {
+                    drawContent()
+                    return@drawWithContent
+                }
                 val dstW = (size.width * 0.25f).roundToInt().coerceIn(32, 320)
                 val dstH = (size.height * 0.25f).roundToInt().coerceIn(32, 560)
                 val epoch = latestBlurResumeEpoch()
@@ -599,7 +655,8 @@ fun DeckCard(
                     bakedBlurState.sourceBitmap !== bmp ||
                     bakedBlurState.targetWidth != dstW ||
                     bakedBlurState.targetHeight != dstH ||
-                    bakedBlurState.resumeEpoch != epoch
+                    bakedBlurState.resumeEpoch != epoch ||
+                    bakedBlurState.isDarkTheme != isDarkTheme
                 ) {
                     val crop = computeCenterCropMapping(
                         sourceWidth = bmp.width.toFloat(),
@@ -620,6 +677,9 @@ fun DeckCard(
                             dstSize = IntSize(drawW, drawH),
                             filterQuality = FilterQuality.Low
                         )
+                        drawRect(
+                            color = Color.Black.copy(alpha = bakedPhotoDimAlpha)
+                        )
                     }
                     tinyBlurBakedLayer.compositingStrategy = LayerCompositingStrategy.Offscreen
                     tinyBlurBakedLayer.clip = true
@@ -630,12 +690,14 @@ fun DeckCard(
                     bakedBlurState.targetWidth = dstW
                     bakedBlurState.targetHeight = dstH
                     bakedBlurState.resumeEpoch = epoch
+                    bakedBlurState.isDarkTheme = isDarkTheme
                     bakedBlurState.baked = true
                 }
-                if (blurAlpha < 0.995f) {
+                val opaqueBlur = blurAlpha >= 0.985f
+                if (!opaqueBlur) {
                     drawContent()
                 }
-                tinyBlurBakedLayer.alpha = blurAlpha
+                tinyBlurBakedLayer.alpha = if (opaqueBlur) 1f else blurAlpha
                 scale(
                     scaleX = size.width / dstW.toFloat(),
                     scaleY = size.height / dstH.toFloat(),
@@ -648,11 +710,18 @@ fun DeckCard(
         fallbackBlurCache != null -> {
             Modifier
                 .then(
-                    if (cacheFixedBlur || cacheVortexBlur) {
+                    if ((cacheFixedBlur || cacheVortexBlur) && (badgeImageReady || showLoadingSurface)) {
                         Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                     } else Modifier
                 )
                 .graphicsLayer {
+                    if (!badgeImageReady && !showLoadingSurface) {
+                        renderEffect = null
+                        clip = true
+                        shape = RectangleShape
+                        compositingStrategy = CompositingStrategy.Auto
+                        return@graphicsLayer
+                    }
                     val blurDp = if (cacheFixedBlur) retainedDeckBlurDp else depthBlurRadiusDp()
                     val rawPx = with(density) { blurDp.dp.toPx() }
                     val quantizedPx = if (blurDp > 0.5f && rawPx > 1f) ((rawPx / 3f).roundToInt().coerceAtLeast(1) * 3f) else 0f
@@ -676,12 +745,21 @@ fun DeckCard(
         else -> Modifier
     }
 
-    val drawFineCraft = !isSimpleMode && (isFront || enableTrashGlow)
+    // 满血保留所有可见卡片的实体相纸工艺（哑光纵向色调、内凹微阴影、四边斜面高光与底影、后排柔和外投影，晋升零跳变）
+    val drawFineCraft = !isSimpleMode
+    val useFullCraftGradients = !isSimpleMode && (isFront || enableTrashGlow)
+    val isOpaquePhotoFormat = photo.displayName.endsWith(".jpg", ignoreCase = true) ||
+        photo.displayName.endsWith(".jpeg", ignoreCase = true) ||
+        photo.displayName.endsWith(".heic", ignoreCase = true) ||
+        photo.displayName.endsWith(".heif", ignoreCase = true)
+    val effectiveSoftShadowDp = if (isSimpleMode || cardShadowElevationDp > 0.01f) 0f else rearSoftShadowDp.coerceAtLeast(0f)
 
     val contentBoxModifier = Modifier.fillMaxSize()
         .drawWithCache {
             val w = size.width.coerceAtLeast(1f)
             val h = size.height.coerceAtLeast(1f)
+            val wInt = w.roundToInt().coerceAtLeast(1)
+            val hInt = h.roundToInt().coerceAtLeast(1)
             val geom = activeGeomSlot.geometry
             val sidePx = (geom?.insetSidePx ?: (DEFAULT_PAPER_SIDE_INSET_DP * density.density).roundToInt()).toFloat()
                 .coerceIn(0f, w * 0.45f)
@@ -693,8 +771,35 @@ fun DeckCard(
             val innerH = (h - topPx - bottomPx).coerceAtLeast(1f)
             val innerTopLeft = Offset(sidePx, topPx)
             val innerSize = Size(innerW, innerH)
+            val topStripSize = Size(w, topPx)
+            val bottomStripTopLeft = Offset(0f, topPx + innerH)
+            val bottomStripSize = Size(w, (h - topPx - innerH).coerceAtLeast(0f))
+            val leftStripTopLeft = Offset(0f, topPx)
+            val leftStripSize = Size(sidePx, innerH)
+            val rightStripTopLeft = Offset(sidePx + innerW, topPx)
+            val rightStripSize = Size((w - sidePx - innerW).coerceAtLeast(0f), innerH)
 
-            val paperBrush = if (drawFineCraft) {
+            // 后排卡片真 2D 高斯 8 切片柔和外投影几何（零着色器分配、自动合批为单次 GPU DrawCall）
+            val shadowSpreadInt = if (effectiveSoftShadowDp > 0.5f) effectiveSoftShadowDp.dp.toPx().roundToInt().coerceAtLeast(2) else 0
+            val shadowPeakAlpha = if (shadowSpreadInt > 0) {
+                val depthRatio = (effectiveSoftShadowDp / 14f).coerceIn(0.6f, 1f)
+                (if (isDarkTheme) 0.44f else 0.15f) * depthRatio
+            } else 0f
+            val shadowCornerDstSz = IntSize(shadowSpreadInt, shadowSpreadInt)
+            val shadowTopDstOff = IntOffset(0, -shadowSpreadInt)
+            val shadowTopDstSz = IntSize(wInt, shadowSpreadInt)
+            val shadowBotDstOff = IntOffset(0, hInt)
+            val shadowBotDstSz = IntSize(wInt, shadowSpreadInt)
+            val shadowLeftDstOff = IntOffset(-shadowSpreadInt, 0)
+            val shadowLeftDstSz = IntSize(shadowSpreadInt, hInt)
+            val shadowRightDstOff = IntOffset(wInt, 0)
+            val shadowRightDstSz = IntSize(shadowSpreadInt, hInt)
+            val shadowTLDstOff = IntOffset(-shadowSpreadInt, -shadowSpreadInt)
+            val shadowTRDstOff = IntOffset(wInt, -shadowSpreadInt)
+            val shadowBLDstOff = IntOffset(-shadowSpreadInt, hInt)
+            val shadowBRDstOff = IntOffset(wInt, hInt)
+
+            val paperBrush = if (useFullCraftGradients) {
                 Brush.verticalGradient(
                     colors = listOf(paperColors.surfaceTop, paperColors.surfaceBottom),
                     startY = 0f,
@@ -702,20 +807,24 @@ fun DeckCard(
                 )
             } else null
             val recessBandPx = maxOf(1.5.dp.toPx(), 1.5f)
-            val topRecessBrush = if (drawFineCraft) {
+            val topRecessBrush = if (useFullCraftGradients) {
                 Brush.verticalGradient(
                     colors = listOf(paperColors.innerRecessShadow, Color.Transparent),
                     startY = topPx,
                     endY = topPx + recessBandPx
                 )
             } else null
-            val leftRecessBrush = if (drawFineCraft) {
+            val leftRecessBrush = if (useFullCraftGradients) {
                 Brush.horizontalGradient(
                     colors = listOf(paperColors.innerRecessShadow.copy(alpha = paperColors.innerRecessShadow.alpha * 0.65f), Color.Transparent),
                     startX = sidePx,
                     endX = sidePx + recessBandPx
                 )
             } else null
+            val rearTopRecessColor = paperColors.innerRecessShadow.copy(alpha = paperColors.innerRecessShadow.alpha * 0.55f)
+            val rearLeftRecessColor = paperColors.innerRecessShadow.copy(alpha = paperColors.innerRecessShadow.alpha * 0.36f)
+            val topRecessSize = Size(innerW, minOf(recessBandPx, innerH))
+            val leftRecessSize = Size(minOf(recessBandPx, innerW), innerH)
 
             val borderWidthPx = if (isSimpleMode) 1.dp.toPx() else 0.75.dp.toPx()
             val borderInset = borderWidthPx * 0.5f
@@ -727,11 +836,52 @@ fun DeckCard(
 
             onDrawWithContent {
                 val frameAlpha = latestPaperFrameAlpha().coerceIn(0f, 1f)
+                val depthDim = if (isSimpleMode) 0f else depthScrimAlpha().coerceIn(0f, 1f)
+                val veilAlpha = if (depthDim > 0.005f) {
+                    depthDim * (if (isDarkTheme) 0.62f else 0.24f) * frameAlpha
+                } else 0f
+                val bakeDimIntoPaper = !isSimpleMode && !useFullCraftGradients && canUseFastBakedBlur && depthDim > 0.005f
+                val dimPaperStripsOnly = !isSimpleMode && canUseFastBakedBlur && depthDim > 0.005f
+                val useDisjointStrips = !showLoadingSurface && isOpaquePhotoFormat &&
+                    (ready != null || (badgeImageReady && !animatedFace))
+
+                // 0. 后排卡片单纹理真 2D 高斯柔和外投影（8 切片自动合批为单次 DrawCall，零内区 Overdraw）
+                if (frameAlpha > 0.01f && shadowSpreadInt > 0) {
+                    val sa = (shadowPeakAlpha * frameAlpha).coerceIn(0f, 1f)
+                    val atlas = RearSoftShadowAtlas
+                    drawImage(atlas, SHADOW_SRC_TOP_OFF, SHADOW_SRC_HEDGE_SZ, shadowTopDstOff, shadowTopDstSz, alpha = sa, filterQuality = FilterQuality.Low)
+                    drawImage(atlas, SHADOW_SRC_BOT_OFF, SHADOW_SRC_HEDGE_SZ, shadowBotDstOff, shadowBotDstSz, alpha = sa, filterQuality = FilterQuality.Low)
+                    drawImage(atlas, SHADOW_SRC_LEFT_OFF, SHADOW_SRC_VEDGE_SZ, shadowLeftDstOff, shadowLeftDstSz, alpha = sa, filterQuality = FilterQuality.Low)
+                    drawImage(atlas, SHADOW_SRC_RIGHT_OFF, SHADOW_SRC_VEDGE_SZ, shadowRightDstOff, shadowRightDstSz, alpha = sa, filterQuality = FilterQuality.Low)
+                    drawImage(atlas, SHADOW_SRC_TL_OFF, SHADOW_SRC_CORNER_SZ, shadowTLDstOff, shadowCornerDstSz, alpha = sa, filterQuality = FilterQuality.Low)
+                    drawImage(atlas, SHADOW_SRC_TR_OFF, SHADOW_SRC_CORNER_SZ, shadowTRDstOff, shadowCornerDstSz, alpha = sa, filterQuality = FilterQuality.Low)
+                    drawImage(atlas, SHADOW_SRC_BL_OFF, SHADOW_SRC_CORNER_SZ, shadowBLDstOff, shadowCornerDstSz, alpha = sa, filterQuality = FilterQuality.Low)
+                    drawImage(atlas, SHADOW_SRC_BR_OFF, SHADOW_SRC_CORNER_SZ, shadowBRDstOff, shadowCornerDstSz, alpha = sa, filterQuality = FilterQuality.Low)
+                }
+
                 if (frameAlpha > 0.01f) {
                     if (paperBrush != null) {
-                        drawRect(brush = paperBrush, alpha = frameAlpha)
+                        if (useDisjointStrips) {
+                            if (topStripSize.height > 0f) drawRect(color = paperColors.surfaceTop, topLeft = Offset.Zero, size = topStripSize, alpha = frameAlpha)
+                            if (bottomStripSize.height > 0f) drawRect(color = paperColors.surfaceBottom, topLeft = bottomStripTopLeft, size = bottomStripSize, alpha = frameAlpha)
+                            if (leftStripSize.width > 0f) drawRect(brush = paperBrush, topLeft = leftStripTopLeft, size = leftStripSize, alpha = frameAlpha)
+                            if (rightStripSize.width > 0f) drawRect(brush = paperBrush, topLeft = rightStripTopLeft, size = rightStripSize, alpha = frameAlpha)
+                        } else {
+                            drawRect(brush = paperBrush, alpha = frameAlpha)
+                        }
                     } else {
-                        drawRect(color = paperColors.surface, alpha = frameAlpha)
+                        val dimT = if (bakeDimIntoPaper) veilAlpha.coerceIn(0f, 1f) else 0f
+                        val topCol = if (dimT > 0f) lerp(paperColors.surfaceTop, Color.Black, dimT) else paperColors.surfaceTop
+                        val botCol = if (dimT > 0f) lerp(paperColors.surfaceBottom, Color.Black, dimT) else paperColors.surfaceBottom
+                        val midCol = if (dimT > 0f) lerp(paperColors.surface, Color.Black, dimT) else paperColors.surface
+                        if (useDisjointStrips) {
+                            if (topStripSize.height > 0f) drawRect(color = topCol, topLeft = Offset.Zero, size = topStripSize, alpha = frameAlpha)
+                            if (bottomStripSize.height > 0f) drawRect(color = botCol, topLeft = bottomStripTopLeft, size = bottomStripSize, alpha = frameAlpha)
+                            if (leftStripSize.width > 0f) drawRect(color = midCol, topLeft = leftStripTopLeft, size = leftStripSize, alpha = frameAlpha)
+                            if (rightStripSize.width > 0f) drawRect(color = midCol, topLeft = rightStripTopLeft, size = rightStripSize, alpha = frameAlpha)
+                        } else {
+                            drawRect(color = midCol, alpha = frameAlpha)
+                        }
                     }
                 }
                 drawContent()
@@ -739,18 +889,11 @@ fun DeckCard(
 
                 if (frameAlpha > 0.01f) {
                     if (topRecessBrush != null && leftRecessBrush != null) {
-                        drawRect(
-                            brush = topRecessBrush,
-                            topLeft = innerTopLeft,
-                            size = Size(innerW, minOf(recessBandPx, innerH)),
-                            alpha = frameAlpha
-                        )
-                        drawRect(
-                            brush = leftRecessBrush,
-                            topLeft = innerTopLeft,
-                            size = Size(minOf(recessBandPx, innerW), innerH),
-                            alpha = frameAlpha
-                        )
+                        drawRect(brush = topRecessBrush, topLeft = innerTopLeft, size = topRecessSize, alpha = frameAlpha)
+                        drawRect(brush = leftRecessBrush, topLeft = innerTopLeft, size = leftRecessSize, alpha = frameAlpha)
+                    } else if (drawFineCraft) {
+                        drawRect(color = rearTopRecessColor, topLeft = innerTopLeft, size = topRecessSize, alpha = frameAlpha)
+                        drawRect(color = rearLeftRecessColor, topLeft = innerTopLeft, size = leftRecessSize, alpha = frameAlpha)
                     }
                     drawRect(
                         color = paperColors.innerMatBorder,
@@ -761,11 +904,17 @@ fun DeckCard(
                     )
                 }
 
-                // 后排堆叠自然压暗层：仅在景深后卡 (scrim > 0) 施加极轻纸面投影感，晋升至前卡时平滑归零
-                val depthDim = depthScrimAlpha().coerceIn(0f, 1f)
-                if (!isSimpleMode && depthDim > 0.005f && frameAlpha > 0.01f) {
-                    val veilAlpha = depthDim * (if (isDarkTheme) 0.62f else 0.24f) * frameAlpha
-                    drawRect(color = Color.Black.copy(alpha = veilAlpha))
+                // 后排堆叠压暗：静态后卡已直接融合至四边纸色与 1/4 烘焙层实现 0 额外混合，仅在回退模糊或前卡回看态补绘
+                if (!isSimpleMode && !bakeDimIntoPaper && veilAlpha > 0.003f && frameAlpha > 0.01f) {
+                    val veilColor = Color.Black.copy(alpha = veilAlpha)
+                    if (dimPaperStripsOnly) {
+                        if (topStripSize.height > 0f) drawRect(color = veilColor, topLeft = Offset.Zero, size = topStripSize)
+                        if (bottomStripSize.height > 0f) drawRect(color = veilColor, topLeft = bottomStripTopLeft, size = bottomStripSize)
+                        if (leftStripSize.width > 0f) drawRect(color = veilColor, topLeft = leftStripTopLeft, size = leftStripSize)
+                        if (rightStripSize.width > 0f) drawRect(color = veilColor, topLeft = rightStripTopLeft, size = rightStripSize)
+                    } else {
+                        drawRect(color = veilColor)
+                    }
                 }
 
                 if (frameAlpha > 0.01f && (isSimpleMode || !hideRimStroke())) {
@@ -810,8 +959,8 @@ fun DeckCard(
             }
         }
 
-    // 零额外开销的直角裁剪外框（替代重型 Material3 Surface，保留严格外裁切杜绝边缘色块）
-    Box(modifier = cardFrameModifier.clipToBounds()) {
+    // 零额外开销直角外框（内照片区保持严格 clipToBounds 杜绝四边色块，外框省去旋转态全卡解析裁切）
+    Box(modifier = cardFrameModifier) {
         Layout(
             modifier = contentBoxModifier,
             content = {

@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import com.lumina.cleaner.BuildConfig
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -179,8 +180,8 @@ fun rememberLiquidBackdropState(shareTopBlur: Boolean = false): LiquidBackdropSt
     }
     if (allowGlass) {
         val lifecycleOwner = LocalLifecycleOwner.current
-        val windowInfo = LocalWindowInfo.current
-        val lifecycleResumeTick = remember(state) { mutableIntStateOf(0) }
+        val windowFocused = LocalWindowInfo.current.isWindowFocused
+        val recoveryTick = remember(state) { mutableIntStateOf(0) }
         DisposableEffect(lifecycleOwner, state) {
             var wasPausedOrStopped = false
             val observer = LifecycleEventObserver { _, event ->
@@ -197,7 +198,7 @@ fun rememberLiquidBackdropState(shareTopBlur: Boolean = false): LiquidBackdropSt
                         if (wasPausedOrStopped) {
                             wasPausedOrStopped = false
                             state.markNeedsResumeRefresh()
-                            lifecycleResumeTick.intValue += 1
+                            recoveryTick.intValue += 1
                         }
                     }
                     else -> Unit
@@ -206,20 +207,22 @@ fun rememberLiquidBackdropState(shareTopBlur: Boolean = false): LiquidBackdropSt
             lifecycleOwner.lifecycle.addObserver(observer)
             onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
         }
-        // 锁屏/后台恢复次帧兜底：部分系统重建 HWUI Window Surface 略晚于 ON_RESUME，隔 1 帧再重录一次确保离屏纹理 100% 非空，静置期零开销。
-        LaunchedEffect(lifecycleResumeTick.intValue, state) {
-            if (lifecycleResumeTick.intValue > 0) {
-                withFrameNanos { }
-                state.markNeedsResumeRefresh()
+        val focusStateRef = remember(state) { booleanArrayOf(false, false) }
+        SideEffect {
+            if (windowFocused) {
+                if (focusStateRef[1]) {
+                    focusStateRef[1] = false
+                    state.markNeedsResumeRefresh()
+                    recoveryTick.intValue += 1
+                }
+                focusStateRef[0] = true
+            } else if (focusStateRef[0]) {
+                focusStateRef[1] = true
             }
         }
-        val lostFocusRef = remember(state) { booleanArrayOf(false) }
-        LaunchedEffect(windowInfo.isWindowFocused, state) {
-            if (!windowInfo.isWindowFocused) {
-                lostFocusRef[0] = true
-            } else if (lostFocusRef[0]) {
-                lostFocusRef[0] = false
-                state.markNeedsResumeRefresh()
+        // 锁屏/失焦恢复次帧兜底：仅在真正经历后台/息屏恢复后才按需启动 1 帧协程，冷启动零协程开销。
+        if (recoveryTick.intValue > 0) {
+            LaunchedEffect(recoveryTick.intValue, state) {
                 withFrameNanos { }
                 state.markNeedsResumeRefresh()
             }
@@ -507,6 +510,14 @@ private const val LIQUID_GLASS_AGSL = """
     }
 """
 
+// RenderEffect.createRuntimeShaderEffect 会在创建瞬间快照 uniform；主线程共享单实例可将首帧 4~5 次 SkSL 解析压减为 1 次。
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private var sharedLiquidGlassShader: RuntimeShader? = null
+
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private fun acquireSharedLiquidGlassShader(): RuntimeShader =
+    sharedLiquidGlassShader ?: RuntimeShader(LIQUID_GLASS_AGSL).also { sharedLiquidGlassShader = it }
+
 private class CachedGlassEffect {
     var usesSharedBlur = false
     var keyW: Int = -1
@@ -605,7 +616,7 @@ fun LiquidGlassSurface(
     var relativeToBackdrop by remember { mutableStateOf<Offset?>(null) }
     val selfCoordsRef = remember { arrayOfNulls<LayoutCoordinates>(1) }
     val agslShader = if (backdrop != null && useAgslShader) {
-        remember { RuntimeShader(LIQUID_GLASS_AGSL) }
+        remember { acquireSharedLiquidGlassShader() }
     } else null
     val lens = if (Build.VERSION.SDK_INT >= 33 && useSharedBlurredStrip && staticBackdropCache &&
         perfTier == DevicePerformanceTier.HIGH && backdrop?.glassGraph != null &&

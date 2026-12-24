@@ -321,8 +321,11 @@ internal fun Modifier.deckRoleLayerTransform(
             )
         }
     }
-    compositingStrategy = if (flattenVortexCards && latestVortexActiveProvider() &&
-        visualSlot in 1..2 && bloom < 1f && alpha < 1f
+    compositingStrategy = if (!simpleMode && (
+        (visualSlot == 3 && alpha > 0.001f && alpha < 0.999f) ||
+            (visualSlot in 1..2 && (flattenVortexCards || latestVortexActiveProvider()) &&
+                bloom < 1f && alpha > 0.001f && alpha < 0.999f)
+        )
     ) {
         CompositingStrategy.ModulateAlpha
     } else {

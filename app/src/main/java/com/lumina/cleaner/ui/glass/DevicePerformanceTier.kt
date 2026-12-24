@@ -93,15 +93,43 @@ object DevicePerformanceClassifier {
 
     /** Called from Application.onCreate, before the first composition. */
     internal fun initialize(context: Context, scope: CoroutineScope) {
-        val signals = readSignals(context.applicationContext)
+        val appContext = context.applicationContext
+        val prefs = appContext.getSharedPreferences("mundru_prefs", Context.MODE_PRIVATE)
+        val fp = Build.FINGERPRINT.orEmpty()
+        val cachedName = if (prefs.getString("perf_tier_fp", null) == fp) {
+            prefs.getString("perf_tier_val", null)
+        } else null
+        val cachedHit = cachedName?.let { name -> DevicePerformanceTier.entries.firstOrNull { it.name == name } }
+        if (cachedHit != null) {
+            cachedTier.value = cachedHit
+            scope.launch(Dispatchers.IO) {
+                val signals = readSignals(appContext)
+                var resolved = classify(signals)
+                if (resolved == DevicePerformanceTier.MEDIUM && signals.cpuCores >= 8 && signals.totalRamMb >= 6800L) {
+                    val frequency = readMaxCpuFreqMHz(signals.cpuCores)
+                    if (classify(signals.copy(maxCpuFreqMHz = frequency)) == DevicePerformanceTier.HIGH) {
+                        resolved = DevicePerformanceTier.HIGH
+                    }
+                }
+                if (resolved != cachedHit) {
+                    prefs.edit().putString("perf_tier_fp", fp).putString("perf_tier_val", resolved.name).apply()
+                    withContext(Dispatchers.Main) { cachedTier.value = resolved }
+                }
+            }
+            return
+        }
+
+        val signals = readSignals(appContext)
         val baseline = classify(signals)
         cachedTier.value = baseline
+        prefs.edit().putString("perf_tier_fp", fp).putString("perf_tier_val", baseline.name).apply()
         if (baseline != DevicePerformanceTier.MEDIUM || signals.cpuCores < 8 || signals.totalRamMb < 6800L) return
 
         scope.launch(Dispatchers.Main) {
             val frequency = withContext(Dispatchers.IO) { readMaxCpuFreqMHz(signals.cpuCores) }
             if (classify(signals.copy(maxCpuFreqMHz = frequency)) == DevicePerformanceTier.HIGH) {
                 cachedTier.value = DevicePerformanceTier.HIGH
+                prefs.edit().putString("perf_tier_fp", fp).putString("perf_tier_val", DevicePerformanceTier.HIGH.name).apply()
             }
         }
     }

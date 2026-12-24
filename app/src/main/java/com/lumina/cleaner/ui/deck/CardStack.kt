@@ -52,6 +52,8 @@ enum class CardSwipeAction {
     DELETE
 }
 
+private val FullPaperAlpha: () -> Float = { 1f }
+
 /**
  * Mundru 卡片主舞台 (CardStack)
  * 品牌释义：Mundru 源自格陵兰语（Greenlandic），意为「擦掉 / 擦除」。
@@ -1054,6 +1056,9 @@ fun CardStack(
             } else emptyList()
         } else emptyList()
 
+        val blurResumeEpochProvider: () -> Int = remember(backdropState) {
+            { backdropState?.resumeEpoch ?: 0 }
+        }
         for ((role, photo) in layers) key(photo.id) {
             // The same card moves between layers; its loaded painter stays alive at handoff.
             val isFront = role == DeckRole.FRONT
@@ -1102,7 +1107,7 @@ fun CardStack(
             val cardPaperAlphaProvider: () -> Float = if (isViewingThisCard) {
                 { stagePaperAlphaForViewerProgress(viewerProgressProvider()) }
             } else {
-                { 1f }
+                FullPaperAlpha
             }
             val lockCardGeometry = isFront && (
                 isPointerDraggingState.value ||
@@ -1117,9 +1122,16 @@ fun CardStack(
                 val slotShadowDp = when {
                     isSimpleMode -> 0f
                     isVisualFront || isExitingLeft -> 18f
-                    visualSlot == 1 -> 10f
                     else -> 0f
                 }
+                val rearSoftShadowDp = when {
+                    isSimpleMode || isVisualFront || isExitingLeft -> 0f
+                    visualSlot == 1 -> 14f
+                    visualSlot == 2 -> 10f
+                    else -> 0f
+                }
+                val mayNeedDepthBlur = !isSimpleMode && renderPolicy.allowDepthBlur &&
+                    (visualSlot >= 1 || (visualSlot == 0 && activeFrontHasPrev))
                 DeckCard(
                     photo = photo,
                     showFileSize = showFileSize,
@@ -1128,8 +1140,10 @@ fun CardStack(
                     isVortexActive = isFront && isVortexActive,
                     hideRimStroke = hideVortexRims,
                     enableTrashGlow = isVisualFront,
+                    mayNeedDepthBlur = mayNeedDepthBlur,
                     cardShadowElevationDp = slotShadowDp,
-                    blurResumeEpoch = { backdropState?.resumeEpoch ?: 0 },
+                    rearSoftShadowDp = rearSoftShadowDp,
+                    blurResumeEpoch = blurResumeEpochProvider,
                     smoothOutline = !isSimpleMode && (isFront || isExitingLeft || isSettlingReturn),
                     cacheFixedBlur = !isSimpleMode && (visualSlot == 2 || (visualSlot == 3 && !isVortexActive)) && photo.canReuseDeckBitmap(),
                     cacheVortexBlur = !isSimpleMode && visualSlot == 1 && isVortexActive && photo.canReuseDeckBitmap(),

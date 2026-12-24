@@ -137,6 +137,7 @@ class MainActivity : ComponentActivity() {
 
     private var inventoryRevision by mutableIntStateOf(0)
     private var permissionWarmup: Job? = null
+    private var hasCompletedInitialResume: Boolean = false
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -170,8 +171,19 @@ class MainActivity : ComponentActivity() {
 
         deleteController.restoreInstanceState(savedInstanceState)
 
-        updatePermissionStatus()
-        hasManageMediaSettingsEntry = resolveManageMediaIntent() != null
+        updatePermissionStatus(includeManageMedia = false)
+        lifecycleScope.launch(Dispatchers.IO) {
+            val manageGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching { MediaStore.canManageMedia(this@MainActivity) }.getOrDefault(false)
+            } else {
+                false
+            }
+            val manageEntryAvailable = resolveManageMediaIntent() != null
+            kotlinx.coroutines.withContext(Dispatchers.Main) {
+                canManageMedia = manageGranted
+                hasManageMediaSettingsEntry = manageEntryAvailable
+            }
+        }
 
         val prefs = getSharedPreferences("mundru_prefs", Context.MODE_PRIVATE)
         isBackgroundBlurEnabled = prefs.getBoolean("background_blur_enabled", true)
@@ -411,9 +423,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        val wasPartialAccess = isPartialAccess
-        updatePermissionStatus()
-        if (hasPermission && (wasPartialAccess || isPartialAccess)) inventoryRevision++
+        if (hasCompletedInitialResume) {
+            val wasPartialAccess = isPartialAccess
+            updatePermissionStatus(includeManageMedia = true)
+            if (hasPermission && (wasPartialAccess || isPartialAccess)) inventoryRevision++
+        } else {
+            hasCompletedInitialResume = true
+        }
         deleteController.suppressPrivacyCurtainForModal = false
         isAppPaused = false
         applySecurityFlags(isBackgroundBlurEnabled)
@@ -435,7 +451,7 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun updatePermissionStatus() {
+    private fun updatePermissionStatus(includeManageMedia: Boolean = true) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val full = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
             val partial = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
@@ -448,10 +464,12 @@ class MainActivity : ComponentActivity() {
             hasPermission = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
             isPartialAccess = false
         }
-        canManageMedia = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            runCatching { MediaStore.canManageMedia(this) }.getOrDefault(false)
-        } else {
-            false
+        if (includeManageMedia) {
+            canManageMedia = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching { MediaStore.canManageMedia(this) }.getOrDefault(false)
+            } else {
+                false
+            }
         }
     }
 
