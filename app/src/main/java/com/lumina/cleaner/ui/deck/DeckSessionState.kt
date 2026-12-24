@@ -17,7 +17,8 @@ data class DeckSessionState(
     val initialBatchCount: Int = 0,
     val trashedInBatchCount: Int = 0,
     val trashedBytesInBatch: Long = 0L,
-    val batchGeneration: Int = 0
+    val batchGeneration: Int = 0,
+    val initialBatchOrder: List<Long> = emptyList()
 ) {
     val currentPhoto: PhotoItem?
         get() = visibleDeck.getOrNull(currentIndex)
@@ -67,19 +68,33 @@ data class DeckSessionState(
     }
 
     /**
-     * 当移入回收站数据库事务失败时按批次与照片 ID 精准补偿：
+     * 当移入回收站数据库事务失败时按批次原始稳定顺序 [initialBatchOrder] 与照片 ID 精准补偿：
      * - 若用户已切入新批次或该照片已在牌堆中，幂等跳过绝不污染新批次；
+     * - 连续多笔入桶均失败、交错成功/失败或回调乱序到达时，严格按批次初始顺序插回，杜绝卡片顺序颠倒；
      * - 若用户在失败回调到达前已继续向后滑卡，在原位补回照片并同步右移 [currentIndex]，绝不覆盖或打断后续滑动；
      * - 同步回退本轮回收计数与体积统计。
      */
     fun restoreFailedTrash(
         photo: PhotoItem,
         expectedBatchGeneration: Int,
-        originalIndex: Int
+        originalIndex: Int = 0
     ): DeckSessionState {
         if (batchGeneration != expectedBatchGeneration) return this
         if (visibleDeck.any { it.id == photo.id }) return this
-        val insertPos = originalIndex.coerceIn(0, visibleDeck.size)
+        val targetOrderPos = initialBatchOrder.indexOf(photo.id)
+        val insertPos = if (targetOrderPos >= 0) {
+            val orderRank = HashMap<Long, Int>(initialBatchOrder.size * 2)
+            for (i in initialBatchOrder.indices) {
+                orderRank[initialBatchOrder[i]] = i
+            }
+            val firstAfter = visibleDeck.indexOfFirst { existing ->
+                val rank = orderRank[existing.id]
+                rank != null && rank > targetOrderPos
+            }
+            if (firstAfter >= 0) firstAfter else visibleDeck.size
+        } else {
+            originalIndex.coerceIn(0, visibleDeck.size)
+        }
         val updated = visibleDeck.toMutableList().apply { add(insertPos, photo) }
         val nextIndex = if (insertPos < currentIndex) {
             (currentIndex + 1).coerceAtMost(updated.size)
@@ -147,7 +162,8 @@ data class DeckSessionState(
             initialBatchCount = batch.size,
             trashedInBatchCount = 0,
             trashedBytesInBatch = 0L,
-            batchGeneration = batchGeneration
+            batchGeneration = batchGeneration,
+            initialBatchOrder = batch.map { it.id }
         )
     }
 }

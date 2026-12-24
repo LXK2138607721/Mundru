@@ -257,4 +257,79 @@ class DeckSessionStateTest {
         val nextBatch = DeckSessionState.startBatch(listOf(p3, p4), batchGeneration = 8)
         assertEquals(nextBatch, nextBatch.restoreFailedTrash(p2, expectedBatchGeneration = 7, originalIndex = origIdx))
     }
+
+    @Test
+    fun `restoreFailedTrash preserves original batch order across consecutive, interleaved and out-of-order failures`() {
+        val p1 = photo(1, 100L)
+        val p2 = photo(2, 200L)
+        val p3 = photo(3, 300L)
+        val p4 = photo(4, 400L)
+
+        // 1. 连续两笔入桶均失败（FIFO 顺序 1、2 回调）：两笔抢滑前 originalIndex 均为 0，恢复后必须保持 [1, 2, 3, 4] 且当前卡为 1
+        var twoFail = DeckSessionState.startBatch(listOf(p1, p2, p3, p4), batchGeneration = 21)
+        val idx1 = twoFail.visibleDeck.indexOfFirst { it.id == p1.id }
+        twoFail = twoFail.trashPhoto(p1)
+        val idx2 = twoFail.visibleDeck.indexOfFirst { it.id == p2.id }
+        assertEquals(0, idx1)
+        assertEquals(0, idx2)
+        twoFail = twoFail.trashPhoto(p2)
+        twoFail = twoFail.restoreFailedTrash(p1, expectedBatchGeneration = 21, originalIndex = idx1)
+        twoFail = twoFail.restoreFailedTrash(p2, expectedBatchGeneration = 21, originalIndex = idx2)
+        assertEquals(listOf(p1, p2, p3, p4), twoFail.visibleDeck)
+        assertEquals(p1, twoFail.currentPhoto)
+        assertEquals(0, twoFail.currentIndex)
+        assertEquals(0, twoFail.trashedInBatchCount)
+        assertEquals(0L, twoFail.trashedBytesInBatch)
+
+        // 2. 两笔失败前用户又继续保留了第 3 张（当前停在第 4 张）：当前卡保持为 4，且右滑回看顺序严格为 4 -> 3 -> 2 -> 1
+        var twoFailKeep = DeckSessionState.startBatch(listOf(p1, p2, p3, p4), batchGeneration = 21)
+            .trashPhoto(p1)
+            .trashPhoto(p2)
+            .keepCurrent()
+        assertEquals(p4, twoFailKeep.currentPhoto)
+        twoFailKeep = twoFailKeep.restoreFailedTrash(p1, expectedBatchGeneration = 21, originalIndex = 0)
+        twoFailKeep = twoFailKeep.restoreFailedTrash(p2, expectedBatchGeneration = 21, originalIndex = 0)
+        assertEquals(listOf(p1, p2, p3, p4), twoFailKeep.visibleDeck)
+        assertEquals(p4, twoFailKeep.currentPhoto)
+        assertEquals(p3, twoFailKeep.returnToPrevious().currentPhoto)
+        assertEquals(p2, twoFailKeep.returnToPrevious().returnToPrevious().currentPhoto)
+        assertEquals(p1, twoFailKeep.returnToPrevious().returnToPrevious().returnToPrevious().currentPhoto)
+
+        // 3. 先失败后成功：1 失败恢复，2 留在回收站
+        var failThenOk = DeckSessionState.startBatch(listOf(p1, p2, p3, p4), batchGeneration = 21)
+            .trashPhoto(p1)
+            .trashPhoto(p2)
+        failThenOk = failThenOk.restoreFailedTrash(p1, expectedBatchGeneration = 21, originalIndex = 0)
+        assertEquals(listOf(p1, p3, p4), failThenOk.visibleDeck)
+        assertEquals(p1, failThenOk.currentPhoto)
+        assertEquals(1, failThenOk.trashedInBatchCount)
+        assertEquals(200L, failThenOk.trashedBytesInBatch)
+
+        // 4. 先成功后失败：1 留在回收站，2 失败恢复至 [2, 3, 4] 且当前卡为 2
+        var okThenFail = DeckSessionState.startBatch(listOf(p1, p2, p3, p4), batchGeneration = 21)
+            .trashPhoto(p1)
+            .trashPhoto(p2)
+        okThenFail = okThenFail.restoreFailedTrash(p2, expectedBatchGeneration = 21, originalIndex = 0)
+        assertEquals(listOf(p2, p3, p4), okThenFail.visibleDeck)
+        assertEquals(p2, okThenFail.currentPhoto)
+        assertEquals(1, okThenFail.trashedInBatchCount)
+        assertEquals(100L, okThenFail.trashedBytesInBatch)
+
+        // 5. 乱序失败回调（2 先回调，1 后回调）：依然严格恢复为 [1, 2, 3, 4] 且当前卡为 1
+        var outOfOrder = DeckSessionState.startBatch(listOf(p1, p2, p3, p4), batchGeneration = 21)
+            .trashPhoto(p1)
+            .trashPhoto(p2)
+        outOfOrder = outOfOrder.restoreFailedTrash(p2, expectedBatchGeneration = 21, originalIndex = 0)
+        outOfOrder = outOfOrder.restoreFailedTrash(p1, expectedBatchGeneration = 21, originalIndex = 0)
+        assertEquals(listOf(p1, p2, p3, p4), outOfOrder.visibleDeck)
+        assertEquals(p1, outOfOrder.currentPhoto)
+
+        // 6. 跨批次切新队列：两笔过期回调均被忽略
+        val switched = DeckSessionState.startBatch(listOf(p4, p3, p2, p1), batchGeneration = 22)
+        assertEquals(
+            switched,
+            switched.restoreFailedTrash(p1, expectedBatchGeneration = 21, originalIndex = 0)
+                .restoreFailedTrash(p2, expectedBatchGeneration = 21, originalIndex = 0)
+        )
+    }
 }

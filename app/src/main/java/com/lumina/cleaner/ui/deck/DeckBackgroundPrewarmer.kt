@@ -31,6 +31,7 @@ import com.lumina.cleaner.domain.sampling.SamplingEngine
 import com.lumina.cleaner.domain.sampling.hasKnownFileSize
 import com.lumina.cleaner.ui.glass.DeckRenderPolicy
 import com.lumina.cleaner.ui.glass.MotionStyle
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -60,9 +61,18 @@ internal class DeckEnrichmentController(
     private val isVortexActiveProvider: () -> Boolean,
     private val isMainScreenActiveProvider: () -> Boolean,
     private val currentFrontPhotoProvider: () -> PhotoItem?,
-    private val onApplyPhotoMetadata: (PhotoItem) -> Unit
+    private val onApplyPhotoMetadata: (PhotoItem) -> Unit,
+    private val onDHashesCommitted: (Map<Long, Long>) -> Unit = {},
+    private val dHashComputer: (PhotoItem) -> Long? = { photo ->
+        PerceptualHash.computeFromUri(context.contentResolver, photo.uri)
+    },
+    private val nowElapsedMsProvider: () -> Long = { SystemClock.elapsedRealtime() },
+    private val hashStepPauseMs: Long = DeckIdleWorkPolicy.DHASH_STEP_PAUSE_MS,
+    private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main
 ) {
     private val contentResolver get() = context.contentResolver
+    // 会话内已确认落库的 dHash 版本缓存（photoId -> (dateModified, dHash)），避免切回常规模式对未变更照片重复计算与写库
+    private val persistedDHashVersions = ConcurrentHashMap<Long, Pair<Long, Long>>()
 
     var enrichBatchJob: Job? = null
         private set
@@ -102,7 +112,7 @@ internal class DeckEnrichmentController(
                 continue
             }
             val remain = DeckIdleWorkPolicy.remainingIdleDelayMs(
-                nowElapsedMs = SystemClock.elapsedRealtime(),
+                nowElapsedMs = nowElapsedMsProvider(),
                 lastInteractionElapsedMs = lastDeckInteractionMsRef[0],
                 requiredIdleMs = requiredIdleMs
             )
@@ -132,7 +142,7 @@ internal class DeckEnrichmentController(
             // 阶段 A：用户停留在当前首图 >=450ms 时优先识别当前顶卡角标（低功耗仍保留前卡必要识别）
             waitForDeckIdle(DeckIdleWorkPolicy.FRONT_METADATA_IDLE_MS)
             if (!isActive) return@launch
-            val currentFront = withContext(Dispatchers.Main) { currentFrontPhotoProvider() }
+            val currentFront = withContext(mainDispatcher) { currentFrontPhotoProvider() }
             if (currentFront != null && !currentFront.isLivePhoto && currentFront.motionVideoLength == 0L) {
                 val mediaMeta = MotionPhotoParser.parse(
                     context = context,
@@ -159,7 +169,7 @@ internal class DeckEnrichmentController(
                         motionVideoLength = finalLength,
                         isHdr = isHdr
                     )
-                    withContext(Dispatchers.Main) {
+                    withContext(mainDispatcher) {
                         onApplyPhotoMetadata(enriched)
                     }
                 }
@@ -213,7 +223,7 @@ internal class DeckEnrichmentController(
                 }
             }
             if (isActive && uiEnriched.isNotEmpty()) {
-                withContext(Dispatchers.Main) {
+                withContext(mainDispatcher) {
                     for (item in uiEnriched) {
                         onApplyPhotoMetadata(item)
                     }
@@ -229,8 +239,8 @@ internal class DeckEnrichmentController(
         dHashIndexJob = scope.launch(Dispatchers.IO) {
             waitForDeckIdle(DeckIdleWorkPolicy.DHASH_INDEX_IDLE_MS)
             if (!isActive) return@launch
-            val resolvedDHashes = if (dHashMap.isNotEmpty() || activePhotos.isEmpty()) {
-                dHashMap
+            val resolvedDHashes = if (dHashMap.isNotEmpty() || persistedDHashVersions.isNotEmpty() || activePhotos.isEmpty()) {
+                mergeKnownDHashes(activePhotos, dHashMap, persistedDHashVersions)
             } else {
                 val loaded = HashMap<Long, Long>()
                 for (row in photoDao.getActivePhotoStates()) {
@@ -238,7 +248,7 @@ internal class DeckEnrichmentController(
                 }
                 loaded
             }
-            val candidates = PerceptualHash.findTimeNeighborCandidates(
+            val initialCandidates = PerceptualHash.findTimeNeighborCandidates(
                 photos = activePhotos,
                 existingDHashes = resolvedDHashes,
                 maxCandidates = DeckIdleWorkPolicy.DHASH_MAX_PER_IDLE_BURST,
@@ -248,31 +258,82 @@ internal class DeckEnrichmentController(
                     }
                 }
             )
+            if (initialCandidates.isEmpty()) return@launch
+            // 等待前置排队写库完成后，仅对本次 <=8 个候选 ID 做小范围主键核验，绝不读全库，也绝不对已入库照片重算重写
+            photoWrites.awaitPendingWrites()
+            if (!isActive) return@launch
+            val dbExistingRows = photoDao.getDHashesByIds(initialCandidates.map { it.id })
+            val dbExistingMap = HashMap<Long, Long>(dbExistingRows.size * 2)
+            if (dbExistingRows.isNotEmpty()) {
+                val candidateVersionById = HashMap<Long, Long>(initialCandidates.size * 2)
+                for (candidate in initialCandidates) {
+                    candidateVersionById[candidate.id] = candidate.dateModified
+                }
+                for (row in dbExistingRows) {
+                    dbExistingMap[row.id] = row.dHash
+                    candidateVersionById[row.id]?.let { modified ->
+                        persistedDHashVersions[row.id] = modified to row.dHash
+                    }
+                }
+                onDHashesCommitted(dbExistingMap)
+            }
+            val candidates = if (dbExistingMap.isEmpty()) {
+                initialCandidates
+            } else {
+                initialCandidates.filter { it.id !in dbExistingMap }
+            }
             if (candidates.isEmpty()) return@launch
-            val computed = ArrayList<Pair<Long, Long>>(candidates.size)
+
+            val computed = ArrayList<Triple<Long, Long, Long>>(candidates.size)
             try {
                 for (candidate in candidates) {
                     if (!isActive) break
                     waitForDeckIdle(DeckIdleWorkPolicy.DHASH_INDEX_IDLE_MS)
                     if (!isActive) break
-                    val hash = PerceptualHash.computeFromUri(contentResolver, candidate.uri)
+                    val hash = dHashComputer(candidate)
                     if (hash != null) {
-                        computed.add(candidate.id to hash)
+                        computed.add(Triple(candidate.id, candidate.dateModified, hash))
                         failedHashVersions.remove(candidate.id)
                     } else {
                         failedHashVersions[candidate.id] = candidate.dateModified
                     }
-                    delay(DeckIdleWorkPolicy.DHASH_STEP_PAUSE_MS)
+                    if (hashStepPauseMs > 0L) delay(hashStepPauseMs)
                 }
             } finally {
                 if (computed.isNotEmpty()) {
-                    val snapshot = ArrayList(computed)
+                    val entries = ArrayList(computed)
+                    val snapshot = entries.map { it.first to it.third }
                     photoMutationEpoch.incrementAndGet()
-                    photoWrites.enqueue { photoDao.updateDHashBatch(snapshot) }
+                    photoWrites.enqueue {
+                        photoDao.updateDHashBatch(snapshot)
+                        val committedMap = HashMap<Long, Long>(entries.size * 2)
+                        for ((id, modified, hash) in entries) {
+                            persistedDHashVersions[id] = modified to hash
+                            committedMap[id] = hash
+                        }
+                        onDHashesCommitted(committedMap)
+                    }
                 }
             }
         }
     }
+}
+
+internal fun mergeKnownDHashes(
+    activePhotos: List<PhotoItem>,
+    callerDHashMap: Map<Long, Long>,
+    persistedVersions: Map<Long, Pair<Long, Long>>
+): Map<Long, Long> {
+    if (persistedVersions.isEmpty()) return callerDHashMap
+    val merged = HashMap<Long, Long>((callerDHashMap.size + persistedVersions.size).coerceAtLeast(16))
+    merged.putAll(callerDHashMap)
+    for (photo in activePhotos) {
+        val cached = persistedVersions[photo.id] ?: continue
+        if (cached.first == photo.dateModified) {
+            merged[photo.id] = cached.second
+        }
+    }
+    return merged
 }
 
 /**

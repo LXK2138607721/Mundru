@@ -10,6 +10,11 @@ import com.lumina.cleaner.core.model.PhotoItem
 import com.lumina.cleaner.core.model.PhotoReviewState
 import kotlinx.coroutines.flow.Flow
 
+data class PhotoDHashRow(
+    val id: Long,
+    val dHash: Long
+)
+
 data class MotionHdrUpdate(
     val id: Long,
     val isLivePhoto: Boolean,
@@ -132,6 +137,12 @@ interface PhotoDao {
      */
     @Query("UPDATE photos SET isLivePhoto = :isLivePhoto, motionVideoOffset = :offset, motionVideoLength = :length, isHdr = :isHdr WHERE id = :id")
     suspend fun updateMotionAndHdrMetadata(id: Long, isLivePhoto: Boolean, offset: Long, length: Long, isHdr: Boolean)
+
+    /**
+     * 按候选 ID 集合小范围主键查询已落库的 dHash（仅核验 <=8 个候选项，避免模式切换读全库）
+     */
+    @Query("SELECT id, dHash FROM photos WHERE id IN (:ids) AND dHash IS NOT NULL")
+    suspend fun getDHashesByIds(ids: List<Long>): List<PhotoDHashRow>
 
     /**
      * 异步持久化纯本地计算的 64-bit 差异感知哈希 (dHash)

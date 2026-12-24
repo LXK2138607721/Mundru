@@ -296,6 +296,13 @@ internal fun MainScreenHost(
             currentFrontPhotoProvider = { deckSession.session.currentPhoto },
             onApplyPhotoMetadata = { enriched ->
                 deckSession.session = deckSession.session.updatePhotoMetadata(enriched)
+            },
+            onDHashesCommitted = { committed ->
+                if (committed.isNotEmpty()) {
+                    coroutineScope.launch(Dispatchers.Main) {
+                        latestBatchDHashMap = latestBatchDHashMap + committed
+                    }
+                }
             }
         )
     }

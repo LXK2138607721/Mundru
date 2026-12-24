@@ -81,6 +81,12 @@ class QuarterBucketsTest {
         assertFalse(recomputedForNy.containsTime(instantMs))
         assertEquals(quarterRange(2026, 1, nyZone).startMillis, recomputedForNy.startMillis)
         assertEquals(quarterRange(2026, 1, nyZone).endMillis, recomputedForNy.endMillis)
+
+        // 连续两次跨时区切换（SG -> NY -> UTC -> SG）回切原时区后边界与归属严格还原
+        val roundTrip = recomputedForNy.recomputeForZone(utcZone).recomputeForZone(sgZone)
+        assertEquals(sgBucket.startMillis, roundTrip.startMillis)
+        assertEquals(sgBucket.endMillis, roundTrip.endMillis)
+        assertTrue(roundTrip.containsTime(instantMs))
     }
 
     @Test
