@@ -320,8 +320,7 @@ fun DeckCard(
     trashGlowAlpha: () -> Float = { 0f },
     enableTrashGlow: Boolean = true,
     mayNeedDepthBlur: Boolean = true,
-    cardShadowElevationDp: Float = 18f,
-    rearSoftShadowDp: Float = 0f,
+    softShadowLevel: () -> Float = { DeckDepthModel.FRONT_SOFT_SHADOW_LEVEL },
     blurResumeEpoch: () -> Int = { 0 },
     smoothOutline: Boolean = false,
     cacheMovingCard: Boolean = false,
@@ -344,6 +343,7 @@ fun DeckCard(
     val interactiveDraw by rememberUpdatedState(onInteractiveDraw)
     val latestPaperFrameAlpha by rememberUpdatedState(paperFrameAlphaProvider)
     val latestBlurResumeEpoch by rememberUpdatedState(blurResumeEpoch)
+    val latestSoftShadowLevel by rememberUpdatedState(softShadowLevel)
     val renderPolicy = LocalDeckRenderPolicy.current
     val isSimpleMode = renderPolicy.style == MotionStyle.SIMPLE
     val allowDepthBlur = renderPolicy.allowDepthBlur
@@ -610,27 +610,66 @@ fun DeckCard(
         }
     } else Modifier
 
+    // 全卡统一真 2D 高斯 8 切片柔和外投影（单纹理合批 1 次 DrawCall，内照片区 0 Overdraw，
+    // 绘制期连续读取 softShadowLevel，彻底消除前卡离屏层吞阴影及晋升/回看瞬间跳变闪动）：
+    // - 启用 MovingCardLayer + SmoothPhotoOutlineMask 的前卡在清边后以 DstOver 紧贴抗锯齿边绘入 36dp 留白缓存；
+    // - 非缓存前卡与后排卡片在内容绘制前以 SrcOver 绘制，低功耗模式完全零开销跳过。
+    val softPaperShadowModifier = if (isSimpleMode) {
+        Modifier
+    } else {
+        val drawShadowWithDstOver = reuseMovingLayer && applySmoothOutline
+        val shadowEdgeInsetPx = if (applySmoothOutline) 1 else 0
+        val shadowBaseAlpha = if (isDarkTheme) 0.48f else 0.18f
+        Modifier.drawWithCache {
+            val wInt = size.width.roundToInt().coerceAtLeast(1)
+            val hInt = size.height.roundToInt().coerceAtLeast(1)
+            val maxSpreadPx = 18.dp.toPx()
+            val x0 = shadowEdgeInsetPx.coerceAtMost((wInt - 1) / 2)
+            val y0 = shadowEdgeInsetPx.coerceAtMost((hInt - 1) / 2)
+            val x1 = (wInt - x0).coerceAtLeast(x0 + 1)
+            val y1 = (hInt - y0).coerceAtLeast(y0 + 1)
+            val spanW = x1 - x0
+            val spanH = y1 - y0
+            val shadowBlend = if (drawShadowWithDstOver) BlendMode.DstOver else BlendMode.SrcOver
+
+            fun androidx.compose.ui.graphics.drawscope.DrawScope.drawUnifiedSoftShadow() {
+                val frameAlpha = latestPaperFrameAlpha().coerceIn(0f, 1f)
+                if (frameAlpha <= 0.01f) return
+                if (MundruPerfTrace.skipVortexCardShadow && hideRimStroke()) return
+                val level = latestSoftShadowLevel().coerceIn(0f, 1f)
+                if (level <= 0.01f) return
+                val spreadPx = (maxSpreadPx * level).roundToInt().coerceAtLeast(2)
+                val sa = (shadowBaseAlpha * level * frameAlpha).coerceIn(0f, 1f)
+                if (sa <= 0.002f) return
+                val atlas = RearSoftShadowAtlas
+                val cornerSz = IntSize(spreadPx, spreadPx)
+                drawImage(atlas, SHADOW_SRC_TOP_OFF, SHADOW_SRC_HEDGE_SZ, IntOffset(x0, y0 - spreadPx), IntSize(spanW, spreadPx), alpha = sa, blendMode = shadowBlend, filterQuality = FilterQuality.Low)
+                drawImage(atlas, SHADOW_SRC_BOT_OFF, SHADOW_SRC_HEDGE_SZ, IntOffset(x0, y1), IntSize(spanW, spreadPx), alpha = sa, blendMode = shadowBlend, filterQuality = FilterQuality.Low)
+                drawImage(atlas, SHADOW_SRC_LEFT_OFF, SHADOW_SRC_VEDGE_SZ, IntOffset(x0 - spreadPx, y0), IntSize(spreadPx, spanH), alpha = sa, blendMode = shadowBlend, filterQuality = FilterQuality.Low)
+                drawImage(atlas, SHADOW_SRC_RIGHT_OFF, SHADOW_SRC_VEDGE_SZ, IntOffset(x1, y0), IntSize(spreadPx, spanH), alpha = sa, blendMode = shadowBlend, filterQuality = FilterQuality.Low)
+                drawImage(atlas, SHADOW_SRC_TL_OFF, SHADOW_SRC_CORNER_SZ, IntOffset(x0 - spreadPx, y0 - spreadPx), cornerSz, alpha = sa, blendMode = shadowBlend, filterQuality = FilterQuality.Low)
+                drawImage(atlas, SHADOW_SRC_TR_OFF, SHADOW_SRC_CORNER_SZ, IntOffset(x1, y0 - spreadPx), cornerSz, alpha = sa, blendMode = shadowBlend, filterQuality = FilterQuality.Low)
+                drawImage(atlas, SHADOW_SRC_BL_OFF, SHADOW_SRC_CORNER_SZ, IntOffset(x0 - spreadPx, y1), cornerSz, alpha = sa, blendMode = shadowBlend, filterQuality = FilterQuality.Low)
+                drawImage(atlas, SHADOW_SRC_BR_OFF, SHADOW_SRC_CORNER_SZ, IntOffset(x1, y1), cornerSz, alpha = sa, blendMode = shadowBlend, filterQuality = FilterQuality.Low)
+            }
+
+            onDrawWithContent {
+                if (drawShadowWithDstOver) {
+                    drawContent()
+                    drawUnifiedSoftShadow()
+                } else {
+                    drawUnifiedSoftShadow()
+                    drawContent()
+                }
+            }
+        }
+    }
+
     val cardFrameModifier = modifier
         .then(paperLayoutModifier)
         .then(trashGlowOverlayModifier)
         .then(if (reuseMovingLayer && !isSimpleMode) MovingCardLayer else Modifier)
-        .then(
-            if (isSimpleMode || cardShadowElevationDp <= 0.01f) {
-                Modifier
-            } else {
-                val ambientAlpha = if (isDarkTheme) 0.30f else 0.09f
-                val spotAlpha = if (isDarkTheme) 0.44f else 0.17f
-                Modifier.graphicsLayer {
-                    val frameAlpha = latestPaperFrameAlpha().coerceIn(0f, 1f)
-                    val skipShadow = (MundruPerfTrace.skipVortexCardShadow && hideRimStroke()) || frameAlpha <= 0.01f
-                    shadowElevation = if (skipShadow) 0f else cardShadowElevationDp.dp.toPx() * frameAlpha
-                    shape = RectangleShape
-                    clip = false
-                    ambientShadowColor = Color.Black.copy(alpha = ambientAlpha * frameAlpha)
-                    spotShadowColor = Color.Black.copy(alpha = spotAlpha * frameAlpha)
-                }
-            }
-        )
+        .then(softPaperShadowModifier)
         .then(
             if (isSimpleMode || !applySmoothOutline) Modifier
             else if (reuseMovingLayer) SmoothPhotoOutlineMask
@@ -768,18 +807,15 @@ fun DeckCard(
         else -> Modifier
     }
 
-    // 满血保留所有可见卡片的实体相纸工艺（哑光纵向色调、内凹微阴影、四边斜面高光与底影、后排柔和外投影，晋升零跳变）
+    // 满血保留所有可见卡片的实体相纸工艺（哑光纵向色调、内凹微阴影、四边斜面高光与底影，晋升零跳变）
     val drawFineCraft = !isSimpleMode
     val useFullCraftGradients = !isSimpleMode && (isFront || enableTrashGlow)
     val isOpaquePhotoFormat = photo.isOpaquePaperPhoto()
-    val effectiveSoftShadowDp = if (isSimpleMode || cardShadowElevationDp > 0.01f) 0f else rearSoftShadowDp.coerceAtLeast(0f)
 
     val contentBoxModifier = Modifier.fillMaxSize()
         .drawWithCache {
             val w = size.width.coerceAtLeast(1f)
             val h = size.height.coerceAtLeast(1f)
-            val wInt = w.roundToInt().coerceAtLeast(1)
-            val hInt = h.roundToInt().coerceAtLeast(1)
             val geom = activeGeomSlot.geometry
             val sidePx = (geom?.insetSidePx ?: (DEFAULT_PAPER_SIDE_INSET_DP * density.density).roundToInt()).toFloat()
                 .coerceIn(0f, w * 0.45f)
@@ -798,26 +834,6 @@ fun DeckCard(
             val leftStripSize = Size(sidePx, innerH)
             val rightStripTopLeft = Offset(sidePx + innerW, topPx)
             val rightStripSize = Size((w - sidePx - innerW).coerceAtLeast(0f), innerH)
-
-            // 后排卡片真 2D 高斯 8 切片柔和外投影几何（零着色器分配、自动合批为单次 GPU DrawCall）
-            val shadowSpreadInt = if (effectiveSoftShadowDp > 0.5f) effectiveSoftShadowDp.dp.toPx().roundToInt().coerceAtLeast(2) else 0
-            val shadowPeakAlpha = if (shadowSpreadInt > 0) {
-                val depthRatio = (effectiveSoftShadowDp / 14f).coerceIn(0.6f, 1f)
-                (if (isDarkTheme) 0.44f else 0.15f) * depthRatio
-            } else 0f
-            val shadowCornerDstSz = IntSize(shadowSpreadInt, shadowSpreadInt)
-            val shadowTopDstOff = IntOffset(0, -shadowSpreadInt)
-            val shadowTopDstSz = IntSize(wInt, shadowSpreadInt)
-            val shadowBotDstOff = IntOffset(0, hInt)
-            val shadowBotDstSz = IntSize(wInt, shadowSpreadInt)
-            val shadowLeftDstOff = IntOffset(-shadowSpreadInt, 0)
-            val shadowLeftDstSz = IntSize(shadowSpreadInt, hInt)
-            val shadowRightDstOff = IntOffset(wInt, 0)
-            val shadowRightDstSz = IntSize(shadowSpreadInt, hInt)
-            val shadowTLDstOff = IntOffset(-shadowSpreadInt, -shadowSpreadInt)
-            val shadowTRDstOff = IntOffset(wInt, -shadowSpreadInt)
-            val shadowBLDstOff = IntOffset(-shadowSpreadInt, hInt)
-            val shadowBRDstOff = IntOffset(wInt, hInt)
 
             val paperBrush = if (useFullCraftGradients) {
                 Brush.verticalGradient(
@@ -864,20 +880,6 @@ fun DeckCard(
                 val dimPaperStripsOnly = !isSimpleMode && canUseFastBakedBlur && depthDim > 0.005f
                 val useDisjointStrips = !showLoadingSurface && isOpaquePhotoFormat &&
                     (ready != null || (badgeImageReady && !animatedFace))
-
-                // 0. 后排卡片单纹理真 2D 高斯柔和外投影（8 切片自动合批为单次 DrawCall，零内区 Overdraw）
-                if (frameAlpha > 0.01f && shadowSpreadInt > 0) {
-                    val sa = (shadowPeakAlpha * frameAlpha).coerceIn(0f, 1f)
-                    val atlas = RearSoftShadowAtlas
-                    drawImage(atlas, SHADOW_SRC_TOP_OFF, SHADOW_SRC_HEDGE_SZ, shadowTopDstOff, shadowTopDstSz, alpha = sa, filterQuality = FilterQuality.Low)
-                    drawImage(atlas, SHADOW_SRC_BOT_OFF, SHADOW_SRC_HEDGE_SZ, shadowBotDstOff, shadowBotDstSz, alpha = sa, filterQuality = FilterQuality.Low)
-                    drawImage(atlas, SHADOW_SRC_LEFT_OFF, SHADOW_SRC_VEDGE_SZ, shadowLeftDstOff, shadowLeftDstSz, alpha = sa, filterQuality = FilterQuality.Low)
-                    drawImage(atlas, SHADOW_SRC_RIGHT_OFF, SHADOW_SRC_VEDGE_SZ, shadowRightDstOff, shadowRightDstSz, alpha = sa, filterQuality = FilterQuality.Low)
-                    drawImage(atlas, SHADOW_SRC_TL_OFF, SHADOW_SRC_CORNER_SZ, shadowTLDstOff, shadowCornerDstSz, alpha = sa, filterQuality = FilterQuality.Low)
-                    drawImage(atlas, SHADOW_SRC_TR_OFF, SHADOW_SRC_CORNER_SZ, shadowTRDstOff, shadowCornerDstSz, alpha = sa, filterQuality = FilterQuality.Low)
-                    drawImage(atlas, SHADOW_SRC_BL_OFF, SHADOW_SRC_CORNER_SZ, shadowBLDstOff, shadowCornerDstSz, alpha = sa, filterQuality = FilterQuality.Low)
-                    drawImage(atlas, SHADOW_SRC_BR_OFF, SHADOW_SRC_CORNER_SZ, shadowBRDstOff, shadowCornerDstSz, alpha = sa, filterQuality = FilterQuality.Low)
-                }
 
                 if (frameAlpha > 0.01f) {
                     if (paperBrush != null) {

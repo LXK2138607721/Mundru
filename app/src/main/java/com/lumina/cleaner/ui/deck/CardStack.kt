@@ -56,6 +56,8 @@ enum class CardSwipeAction {
 }
 
 private val FullPaperAlpha: () -> Float = { 1f }
+private val FullSoftShadowLevel: () -> Float = { DeckDepthModel.FRONT_SOFT_SHADOW_LEVEL }
+private val ZeroSoftShadowLevel: () -> Float = { 0f }
 
 /**
  * Mundru 卡片主舞台 (CardStack)
@@ -1169,16 +1171,24 @@ fun CardStack(
                 modifier = Modifier.fillMaxWidth().zIndex(role.ordinal.toFloat()).then(layerModifier),
                 contentAlignment = Alignment.Center
             ) {
-                val slotShadowDp = when {
-                    isSimpleMode -> 0f
-                    isVisualFront || isExitingLeft -> 18f
-                    else -> 0f
-                }
-                val rearSoftShadowDp = when {
-                    isSimpleMode || isVisualFront || isExitingLeft -> 0f
-                    visualSlot == 1 -> 14f
-                    visualSlot == 2 -> 10f
-                    else -> 0f
+                val useMovingCardCache = !isSimpleMode && !isViewingThisCard &&
+                    ((isFront && motion.returnStart == null) || isExitingLeft)
+                val softShadowLevelProvider: () -> Float = if (isSimpleMode) {
+                    ZeroSoftShadowLevel
+                } else if (useMovingCardCache) {
+                    // 移动主卡与左飞卡恒定为 1.0 满幅柔和阴影，零状态读取保证 MovingCardLayer 离屏缓存全程不失效
+                    FullSoftShadowLevel
+                } else {
+                    {
+                        computeDeckRoleSoftShadowLevel(
+                            visualSlot = visualSlot,
+                            photoId = photo.id,
+                            currentPhotoId = currentPhoto.id,
+                            promotedRoleOffset = promotedRoleOffset,
+                            activeFrontMotion = activeFrontMotion,
+                            controller = motionController
+                        )
+                    }
                 }
                 val mayNeedDepthBlur = !isSimpleMode && renderPolicy.allowDepthBlur &&
                     (visualSlot >= 1 || (visualSlot == 0 && activeFrontHasPrev))
@@ -1191,15 +1201,13 @@ fun CardStack(
                     hideRimStroke = hideVortexRims,
                     enableTrashGlow = isVisualFront,
                     mayNeedDepthBlur = mayNeedDepthBlur,
-                    cardShadowElevationDp = slotShadowDp,
-                    rearSoftShadowDp = rearSoftShadowDp,
+                    softShadowLevel = softShadowLevelProvider,
                     blurResumeEpoch = blurResumeEpochProvider,
                     smoothOutline = !isSimpleMode && (isFront || isExitingLeft || isSettlingReturn),
                     cacheFixedBlur = !isSimpleMode && (visualSlot == 2 || (visualSlot == 3 && !isVortexActive)) && photo.canReuseDeckBitmap(),
                     cacheVortexBlur = !isSimpleMode && visualSlot == 1 && isVortexActive && photo.canReuseDeckBitmap(),
                     depthLayer = if (Build.VERSION.SDK_INT >= 31) groupedCard?.depth(visualSlot >= 2) else null,
-                    cacheMovingCard = !isSimpleMode && !isViewingThisCard &&
-                        ((isFront && motion.returnStart == null) || isExitingLeft),
+                    cacheMovingCard = useMovingCardCache,
                     deferImage = role == DeckRole.FOURTH && promotedRoleOffset == 0 && (isVortexActive || !gesturesEnabled),
                     showLoadingSurface = photo.id in startupPlaceholderIds,
                     lockGeometry = lockCardGeometry,

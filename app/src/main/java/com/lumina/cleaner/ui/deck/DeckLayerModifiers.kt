@@ -287,23 +287,19 @@ internal fun Modifier.deckRoleLayerTransform(
                     val progress = activeFrontMotion.returnProgress.value
                     translationX = DeckReturnModel.previousX(progress, hiddenBaseOffset + returning.x, returning.vx)
                     alpha = DeckReturnModel.previousAlpha(progress, returning)
-                    shadowElevation = if (simpleMode) 0f else with(density) { DeckReturnModel.previousShadowDp(progress, returning).dp.toPx() }
+                    shadowElevation = 0f
                 } else {
                     translationX = hiddenBaseOffset + activeFrontMotion.currentOffsetX
                     val isSwipingRight = activeFrontMotion.currentOffsetX > 0f
                     alpha = if (isSwipingRight) 1f else 0.001f
-                    shadowElevation = if (!simpleMode && isSwipingRight) with(density) { 16.dp.toPx() } else 0f
+                    shadowElevation = 0f
                 }
-                ambientShadowColor = Color.Black.copy(alpha = 0.08f)
-                spotShadowColor = Color.Black.copy(alpha = 0.18f)
                 shape = CardCornerShape
                 clip = false
             } else if (promotedRoleOffset == 1 && role == DeckRole.FRONT && activeFrontMotion.currentOffsetX > 0f) {
                 translationX = hiddenBaseOffset + activeFrontMotion.currentOffsetX
                 alpha = 1f
-                shadowElevation = if (simpleMode) 0f else with(density) { 16.dp.toPx() }
-                ambientShadowColor = Color.Black.copy(alpha = 0.08f)
-                spotShadowColor = Color.Black.copy(alpha = 0.18f)
+                shadowElevation = 0f
                 shape = CardCornerShape
                 clip = false
             } else {
@@ -599,6 +595,46 @@ internal fun computeDeckRoleDepthScrimAlpha(
             }
         }
         visualSlot == 0 -> if (activeFrontMotion.returnStart == null) 0f else DeckReturnModel.scrimAlpha(activeFrontMotion.returnProgress.value)
+        else -> 0f
+    }
+}
+
+/**
+ * 绘制期连续外投影强度系数（0f..1f）：
+ * 与景深缩放、位移、压暗保持完全一致的槽位与交接曲线，彻底消除前卡无阴影与晋升/回看瞬间阴影跳变闪动。
+ */
+internal fun computeDeckRoleSoftShadowLevel(
+    visualSlot: Int,
+    photoId: Long,
+    currentPhotoId: Long,
+    promotedRoleOffset: Int,
+    activeFrontMotion: DeckCardMotionState,
+    controller: DeckStageMotionController
+): Float {
+    return when {
+        visualSlot < 0 -> DeckDepthModel.FRONT_SOFT_SHADOW_LEVEL
+        visualSlot == 0 -> if (activeFrontMotion.returnStart == null) {
+            DeckDepthModel.FRONT_SOFT_SHADOW_LEVEL
+        } else {
+            DeckReturnModel.softShadowLevel(activeFrontMotion.returnProgress.value)
+        }
+        visualSlot == 1 -> {
+            val keepSettled = controller.flushedPhotoId == currentPhotoId && promotedRoleOffset == 0
+            val targetShadow = nextLayerMetricsFor(activeFrontMotion, keepSettled).softShadowLevel
+            val settleStart = if (controller.settlingReturnPhotoId == photoId) controller.settlingReturnStart else null
+            if (settleStart != null) {
+                val t = controller.settlingReturnProgress.value.coerceIn(0f, 1f)
+                settleStart.softShadowLevel + (targetShadow - settleStart.softShadowLevel) * t
+            } else {
+                targetShadow
+            }
+        }
+        visualSlot == 2 || visualSlot == 3 -> {
+            val keepSettled = controller.flushedPhotoId == currentPhotoId && promotedRoleOffset == 0
+            val progress = if (keepSettled) 1f else activeFrontMotion.currentDepthProgress
+            if (visualSlot == 2) DeckDepthModel.interpolateThirdLayer(progress).softShadowLevel
+            else DeckDepthModel.interpolateFourthLayer(progress).softShadowLevel
+        }
         else -> 0f
     }
 }

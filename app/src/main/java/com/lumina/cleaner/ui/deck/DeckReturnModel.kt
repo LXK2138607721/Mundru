@@ -15,7 +15,8 @@ internal data class DeckReturnCardMetrics(
     val y: Float,
     val rotation: Float,
     val blurDp: Float,
-    val scrimAlpha: Float
+    val scrimAlpha: Float,
+    val softShadowLevel: Float = DeckDepthModel.SECOND_REST_SOFT_SHADOW_LEVEL
 )
 
 /** 右滑回看：当前卡片先收拢，滑入上一张下方，再展开为新的第二层。 */
@@ -77,12 +78,15 @@ internal object DeckReturnModel {
             y = mix(start.y, targetY, travel) + tangent(start.vy, limit) * carry,
             rotation = mix(if (start.x < 0f) start.x * 0.035f else start.x * 0.012f, targetRot, travel),
             blurDp = secondRest.blurDp * travel,
-            scrimAlpha = secondRest.scrimAlpha * travel
+            scrimAlpha = secondRest.scrimAlpha * travel,
+            softShadowLevel = mix(DeckDepthModel.FRONT_SOFT_SHADOW_LEVEL, secondRest.softShadowLevel, travel)
         )
     }
 
     fun blurDp(progress: Float) = secondRest.blurDp * smooth(progress)
     fun scrimAlpha(progress: Float) = secondRest.scrimAlpha * smooth(progress)
+    fun softShadowLevel(progress: Float) =
+        mix(DeckDepthModel.FRONT_SOFT_SHADOW_LEVEL, secondRest.softShadowLevel, smooth(progress))
 
     fun previousX(progress: Float, initialX: Float, vx: Float = 0f): Float {
         if (initialX == 0f) return 0f
@@ -115,7 +119,8 @@ internal object DeckReturnModel {
             scale = mix(start.scale, thirdRest.scale, retreat),
             offsetYDp = mix(start.offsetYDp, thirdRest.offsetYDp, retreat),
             blurDp = mix(start.blurDp, thirdRest.blurDp, retreat),
-            scrimAlpha = mix(start.scrimAlpha, thirdRest.scrimAlpha, retreat)
+            scrimAlpha = mix(start.scrimAlpha, thirdRest.scrimAlpha, retreat),
+            softShadowLevel = mix(start.softShadowLevel, thirdRest.softShadowLevel, retreat)
         )
     }
 

@@ -108,6 +108,60 @@ class DeckDepthModelTest {
         assertEquals(secondP0.offsetYDp, thirdP1.offsetYDp, 0.001f)
         assertEquals(secondP0.blurDp, thirdP1.blurDp, 0.001f)
         assertEquals(secondP0.scrimAlpha, thirdP1.scrimAlpha, 0.001f)
+        assertEquals(secondP0.softShadowLevel, thirdP1.softShadowLevel, 0.001f)
+
+        // 验证全卡柔和外投影连续契约：4->3、3->2、2->1 交接零跳变，且 1 号前卡满幅可见
+        val fourthP0 = DeckDepthModel.interpolateFourthLayer(0f)
+        val fourthP1 = DeckDepthModel.interpolateFourthLayer(1f)
+        assertEquals(DeckDepthModel.FRONT_SOFT_SHADOW_LEVEL, secondP1.softShadowLevel, 0.001f)
+        assertEquals(thirdP0.softShadowLevel, fourthP1.softShadowLevel, 0.001f)
+        assertTrue(fourthP0.softShadowLevel in 0.35f..thirdP0.softShadowLevel)
+        assertTrue(secondP0.softShadowLevel < DeckDepthModel.FRONT_SOFT_SHADOW_LEVEL)
+        assertTrue(thirdP0.softShadowLevel < secondP0.softShadowLevel)
+    }
+
+    @Test
+    fun `unified soft shadow level stays continuous across left promotion, fast handoff and right return`() = runBlocking {
+        val controller = DeckStageMotionController(this, null)
+        try {
+            val frontMotion = controller.motionFor(1L)
+
+            // 1. 静息态：前卡满幅 1.0，次卡 0.78，三卡 0.56，四卡 0.42
+            frontMotion.depthProgress.snapTo(0f)
+            assertEquals(1.00f, computeDeckRoleSoftShadowLevel(0, 1L, 1L, 0, frontMotion, controller), 0.001f)
+            assertEquals(1.00f, computeDeckRoleSoftShadowLevel(-1, 0L, 1L, 0, frontMotion, controller), 0.001f)
+            assertEquals(0.78f, computeDeckRoleSoftShadowLevel(1, 2L, 1L, 0, frontMotion, controller), 0.001f)
+            assertEquals(0.56f, computeDeckRoleSoftShadowLevel(2, 3L, 1L, 0, frontMotion, controller), 0.001f)
+            assertEquals(0.42f, computeDeckRoleSoftShadowLevel(3, 4L, 1L, 0, frontMotion, controller), 0.001f)
+
+            // 2. 左滑推进至 p=1.0（晋升前最后一帧）：精确对齐晋升后的新槽位静息值，零跳变
+            frontMotion.depthProgress.snapTo(1f)
+            assertEquals(1.00f, computeDeckRoleSoftShadowLevel(1, 2L, 1L, 0, frontMotion, controller), 0.001f)
+            assertEquals(0.78f, computeDeckRoleSoftShadowLevel(2, 3L, 1L, 0, frontMotion, controller), 0.001f)
+            assertEquals(0.56f, computeDeckRoleSoftShadowLevel(3, 4L, 1L, 0, frontMotion, controller), 0.001f)
+
+            // 3. 抢滑 flushed 瞬间（重组未落帧前 depthProgress 可能被重置）：后卡锁在 1.0 交接态，绝不 1 帧闪回
+            frontMotion.depthProgress.snapTo(0f)
+            controller.flushedPhotoId = 1L
+            assertEquals(1.00f, computeDeckRoleSoftShadowLevel(1, 2L, 1L, 0, frontMotion, controller), 0.001f)
+            assertEquals(0.78f, computeDeckRoleSoftShadowLevel(2, 3L, 1L, 0, frontMotion, controller), 0.001f)
+            assertEquals(0.56f, computeDeckRoleSoftShadowLevel(3, 4L, 1L, 0, frontMotion, controller), 0.001f)
+            controller.flushedPhotoId = null
+
+            // 4. 右滑回看（returnProgress 0 -> 1）：旧前卡 1.00 -> 0.78，旧次卡 0.78 -> 0.56，旧前一张 1.00 恒定
+            frontMotion.returnStart = DeckReturnStart(x = 180f, y = 0f, depth = 0f)
+            frontMotion.returnProgress.snapTo(0f)
+            assertEquals(1.00f, computeDeckRoleSoftShadowLevel(-1, 0L, 1L, 0, frontMotion, controller), 0.001f)
+            assertEquals(1.00f, computeDeckRoleSoftShadowLevel(0, 1L, 1L, 0, frontMotion, controller), 0.001f)
+            assertEquals(0.78f, computeDeckRoleSoftShadowLevel(1, 2L, 1L, 0, frontMotion, controller), 0.001f)
+
+            frontMotion.returnProgress.snapTo(1f)
+            assertEquals(1.00f, computeDeckRoleSoftShadowLevel(-1, 0L, 1L, 0, frontMotion, controller), 0.001f)
+            assertEquals(0.78f, computeDeckRoleSoftShadowLevel(0, 1L, 1L, 0, frontMotion, controller), 0.001f)
+            assertEquals(0.56f, computeDeckRoleSoftShadowLevel(1, 2L, 1L, 0, frontMotion, controller), 0.001f)
+        } finally {
+            controller.dispose()
+        }
     }
 
     @Test

@@ -33,7 +33,8 @@ data class DeckDepthMetrics(
     val scale: Float,
     val offsetYDp: Float,
     val blurDp: Float,
-    val scrimAlpha: Float
+    val scrimAlpha: Float,
+    val softShadowLevel: Float = DeckDepthModel.SECOND_REST_SOFT_SHADOW_LEVEL
 )
 
 /**
@@ -56,7 +57,8 @@ data class DeckFourthMetrics(
     val offsetYDp: Float,
     val blurDp: Float,
     val scrimAlpha: Float,
-    val alpha: Float
+    val alpha: Float,
+    val softShadowLevel: Float = DeckDepthModel.FOURTH_REST_SOFT_SHADOW_LEVEL
 )
 
 /**
@@ -94,6 +96,12 @@ object DeckDepthModel {
     internal const val SECOND_LAYER_SCATTER_WEIGHT = 1.0f
     internal const val THIRD_LAYER_SCATTER_WEIGHT = 1.45f
     internal const val FOURTH_LAYER_SCATTER_WEIGHT = 1.80f
+
+    // 全卡统一真 2D 高斯柔和外投影强度系数（乘以基准 18dp 扩散与基准透明度的连续缩放因子，槽位晋升零跳变）
+    internal const val FRONT_SOFT_SHADOW_LEVEL = 1.00f
+    internal const val SECOND_REST_SOFT_SHADOW_LEVEL = 0.78f
+    internal const val THIRD_REST_SOFT_SHADOW_LEVEL = 0.56f
+    internal const val FOURTH_REST_SOFT_SHADOW_LEVEL = 0.42f
 
     private fun mixHash(value: Long): Long {
         var z = value + -7046029254386353131L
@@ -263,7 +271,8 @@ object DeckDepthModel {
             scale = 0.95f + 0.05f * p,
             offsetYDp = 14f * (1f - p),
             blurDp = 12f * (1f - p),
-            scrimAlpha = 0.18f * (1f - p)
+            scrimAlpha = 0.18f * (1f - p),
+            softShadowLevel = SECOND_REST_SOFT_SHADOW_LEVEL + (FRONT_SOFT_SHADOW_LEVEL - SECOND_REST_SOFT_SHADOW_LEVEL) * p
         )
     }
 
@@ -278,7 +287,8 @@ object DeckDepthModel {
             scale = 0.90f + 0.05f * p,
             offsetYDp = 28f - 14f * p,
             blurDp = 16f - 4f * p,
-            scrimAlpha = 0.26f - 0.08f * p
+            scrimAlpha = 0.26f - 0.08f * p,
+            softShadowLevel = THIRD_REST_SOFT_SHADOW_LEVEL + (SECOND_REST_SOFT_SHADOW_LEVEL - THIRD_REST_SOFT_SHADOW_LEVEL) * p
         )
     }
 
@@ -297,7 +307,8 @@ object DeckDepthModel {
             offsetYDp = 42f - 14f * p,
             blurDp = 22f - 6f * p,
             scrimAlpha = 0.34f - 0.08f * p,
-            alpha = smoothAlpha
+            alpha = smoothAlpha,
+            softShadowLevel = FOURTH_REST_SOFT_SHADOW_LEVEL + (THIRD_REST_SOFT_SHADOW_LEVEL - FOURTH_REST_SOFT_SHADOW_LEVEL) * p
         )
     }
 
